@@ -97,6 +97,20 @@ def test_one_cpu_restart_waits_for_a_real_slot(tmp_path):
     assert runs.run(root, budget=budget, stop_after="init")["stage"] == "init"
 
 
+def test_a_new_budget_counts_an_already_large_interpreter(monkeypatch):
+    # A previous workload can leave arenas resident after its threads exit.
+    # Another process ending cannot free the caller's own baseline.
+    monkeypatch.setattr(resources, "_process_bytes", lambda pid: 803*MIB)
+    monkeypatch.setattr(resources, "_tree_bytes", lambda: 803*MIB)
+    node = NodeBudget.application(1, "1GiB")
+    assert node.capacity == 221*MIB
+    with _workload(node, 1, node.capacity, 10.) as caller:
+        with pytest.raises(MemoryError), caller.setup(workspace=300*MIB):
+            pytest.fail("the caller cannot fit this allocation")
+        with caller.setup(workspace=128*MIB):
+            assert node.snapshot().cpus == 1
+
+
 def test_application_tracks_runtime_growth_and_retains_child_pressure(monkeypatch):
     parent = 128 * MIB
     child = 0
@@ -117,6 +131,68 @@ def test_application_tracks_runtime_growth_and_retains_child_pressure(monkeypatc
         node._next_sample = 0
         assert caller.take(32 * MIB)
         caller.release(32 * MIB)
+
+
+def test_monitored_active_claim_is_charged_once_and_expires_on_release(monkeypatch):
+    # Start with 256 MiB in an unrelated process, 128 MiB parked separately
+    # and 256 MiB of active work. The other 384 MiB remain available.
+    tree = 256 * MIB
+    monkeypatch.setattr(resources, "_tree_bytes", lambda: tree)
+    monkeypatch.setattr(resources, "_headroom", lambda limits: (1024 * MIB) - tree)
+    node = NodeBudget(4, 1024 * MIB, resident_bytes=0, monitor_processes=True)
+    with _workload(node, 4, node.capacity, 5) as client:
+        assert client.reserve(128 * MIB)
+        tree += 128 * MIB
+        node._next_sample = 0.
+        assert client.take(256 * MIB)
+        tree += 256 * MIB
+        node._next_sample = 0.
+        assert not client.take(385 * MIB)
+        assert client.take(384 * MIB)
+        # The last 384 MiB has yet to be touched. Releasing the first
+        # allocation must not transfer that credit to the new one.
+        client.release(256 * MIB)
+        assert not client.take(1)
+        # Even a new PSS sample can still see the released buffer.
+        node._next_sample = 0.
+        assert not client.take(1)
+        tree -= 256 * MIB
+        node._next_sample = 0.
+        assert client.take(256 * MIB)
+        assert not client.take(1)
+        client.release(256 * MIB)
+        client.release(384 * MIB)
+        client.retired(128 * MIB)
+
+
+@pytest.mark.parametrize("observed", [True, False])
+def test_exception_cannot_donate_resident_bytes_to_the_next_caller(monkeypatch, observed):
+    tree = 256 * MIB
+    monkeypatch.setattr(resources, "_tree_bytes", lambda: tree)
+    monkeypatch.setattr(resources, "_headroom", lambda limits: 1024*MIB-tree)
+    node = NodeBudget(4, 1024*MIB, resident_bytes=0, monitor_processes=True)
+    with _workload(node, 4, node.capacity, 5) as reader:
+        with pytest.raises(OSError, match="writer"):
+            with _workload(node, 4, node.capacity, 5) as writer:
+                assert writer.take(256*MIB)
+                if observed:
+                    tree += 256*MIB
+                    node._next_sample = 0.
+                assert reader.take(512*MIB)
+                if not observed:
+                    # The writer touches the pages between tree samples.
+                    tree += 256*MIB
+                raise OSError("writer failed")
+        # The writer's traceback still holds the result. The reader
+        # has not touched its allocation, even on the first fresh scan.
+        node._next_sample = 0.
+        assert not reader.take(1)
+        tree -= 256*MIB
+        node._next_sample = 0.
+        assert reader.take(256*MIB)
+        reader.release(256*MIB)
+        reader.release(512*MIB)
+    assert node.snapshot().reserved_bytes == 0
 
 
 def test_native_published_package_before_init_ack(tmp_path, monkeypatch):
@@ -295,6 +371,32 @@ def test_uncommitted_intent_is_recoverable_after_exit(tmp_path, monkeypatch):
     assert runs.status(root)["code"]["evidence"] == "new"
 
 
+def test_evidence_change_is_visible_before_opening_a_saved_product(tmp_path, monkeypatch):
+    from haploom.api import Results
+
+    root = tmp_path / "job"
+    runs.run(package(tmp_path / "sample", ["x", "y"]), output=root, cores=1, stop_after="evidence")
+    result = Results(root)
+    original = result.product_identity("evidence", "x")
+    size = result.record_bytes("evidence", "x")
+    assert original and size > 0 and result.stage_present("evidence")
+    current = runs._current_code
+    monkeypatch.setattr(runs, "_current_code", lambda frozen: current(frozen) | {"evidence": "next"})
+    with pytest.raises(ValueError, match="evidence code"):
+        with result.observations("x"):
+            pass
+    assert result.status()["state"] == "error"
+    assert not result.stage_present("evidence", "x") and not result.stage_present("evidence")
+    assert result.product_identity("evidence", "x") is None
+    assert result.record_bytes("evidence", "x") == size
+    with pytest.warns(UserWarning, match="equivalence"):
+        runs.run(root, cores=1, stop_after="evidence", reuse_records=["evidence"])
+        assert result.product_identity("evidence", "x") == original
+        assert result.stage_present("evidence")
+        with result.observations("x") as record:
+            assert record.sites == 3
+
+
 def test_copy_cannot_omit_damaged_first_header(tmp_path):
     root = tmp_path / "job"
     runs.run(package(tmp_path / "source", ["x"]), output=root, stop_after="evidence", cores=1)
@@ -420,9 +522,10 @@ def test_two_maps_can_drain_one_simulation_at_a_time(tmp_path, monkeypatch, live
     options["sites"]["count"] = 12000
     plan = Experiment(options)
     prepare(simulation_tasks(plan), NodeBudget.application(2, "2GiB"))
-    retained, _ = map_memory(path, plan.contigs)
+    retained, _ = simulator._plan_space(config)
+    metadata = retained - map_memory(path, plan.contigs)[0]
     largest = max(drawing._reservation(plan, c)[0] for c in plan.contigs)
-    # Both setup calls fit. With two retained maps the first draw cannot.
+    # Both setup calls fit. With two retained plans the first draw cannot.
     grant = 384 * MIB + largest + retained + retained // 2
     if live:
         import weakref
@@ -439,7 +542,10 @@ def test_two_maps_can_drain_one_simulation_at_a_time(tmp_path, monkeypatch, live
             return obj
 
         def available():
-            return largest + 480000 - sum(m.storage_bytes for ref in maps if (m := ref()) is not None)
+            # Include the newly charged pedigree as well as map storage.
+            # One fits, two exceed the same physical working margin.
+            return largest + retained + retained//2 - sum(
+                m.storage_bytes + metadata for ref in maps if (m := ref()) is not None)
 
         monkeypatch.setattr(experiment, "load_map", load)
         monkeypatch.setattr(genetic_map, "load_map", load)
@@ -449,9 +555,13 @@ def test_two_maps_can_drain_one_simulation_at_a_time(tmp_path, monkeypatch, live
     original = simulator._draw_package
     both = Barrier(2)
 
-    def ready(*args):
-        both.wait(10)
-        return original(*args)
+    def ready(root, work, settings, client, progress, acquire, resume, scratch):
+        def arrive(reopen, needed=0):
+            result = acquire(reopen, needed)
+            if not reopen:
+                both.wait(10)
+            return result
+        return original(root, work, settings, client, progress, arrive, resume, scratch)
 
     monkeypatch.setattr(simulator, "_draw_package", ready)
     with ThreadPoolExecutor(2) as pool:
@@ -462,6 +572,37 @@ def test_two_maps_can_drain_one_simulation_at_a_time(tmp_path, monkeypatch, live
     for first, second in zip(*(read_variants(p / "observations.bcf", genetic_map=plan.genetic_map)
                                for p in (a, b)), strict=True):
         np.testing.assert_array_equal(first.ad, second.ad)
+
+
+def test_relatedness_resume_checks_the_included_and_excluded_axes_once(tmp_path, monkeypatch):
+    from haploom import records
+
+    root = tmp_path / "joint"
+    runs.run(package(tmp_path / "source", ["x", "y"]), output=root, stop_after="relatedness",
+             exclude=["y"], cores=1)
+    checks = []
+    original = records._checked
+    payload = {}
+    for path in (root / "checkpoints").glob("*.ad"):
+        with observation_reader(path) as reader:
+            for tile in reader._data():
+                for entry in tile:
+                    payload[path.stat().st_ino, int(entry[0])] = reader.contig
+
+    def count(fd, entry):
+        key = os.fstat(fd).st_ino, int(entry[0])
+        if key in payload:
+            checks.append(key)
+        return original(fd, entry)
+
+    monkeypatch.setattr(records, "_checked", count)
+    complete = []
+    result = runs.run(root, stop_after="relatedness", cores=1,
+                      progress=lambda name, sites, done: complete.append((name, sites, done)))
+    assert set(payload.values()) == {"x", "y"}
+    assert sorted(complete) == [("x", 3, True), ("y", 3, True)]
+    assert result["written"] == {}
+    assert sorted(checks) == sorted(payload)
 
 
 def test_completed_run_verifies_once_and_does_not_skip_excluded_requests(tmp_path, monkeypatch):
@@ -513,6 +654,110 @@ def test_completed_run_verifies_once_and_does_not_skip_excluded_requests(tmp_pat
     assert runs.run(root, cores=1, contigs=["x"])["state"] == "complete"
 
 
+def test_scattered_wait_renews_on_owner_progress_but_bounds_silence(tmp_path, monkeypatch):
+    # Drive the production wait loop over two claims on the same inode.
+    # A synthetic monotonic clock excludes machine-load noise.
+    clock = [0.]
+    samples = []
+    node = NodeBudget(1, 64*MIB, resident_bytes=0)
+    with _workload(node, 1, node.capacity, 1) as writer, ExitStack() as owner:
+        monkeypatch.setattr(runs, "monotonic", lambda: clock[0])
+        owner.enter_context(runs._exclusive(tmp_path, 1, client=writer))
+        stamp = (tmp_path/runs._LOCK).stat().st_mtime_ns
+
+        def advance(_):
+            clock[0] += .4
+            with writer.setup():
+                pass
+            samples.append(clock[0])
+            if len(samples) == 7:
+                owner.close()
+
+        # Inject a continually advancing file clock while retaining the
+        # actual flock protocol and progress callback.
+        touch = os.utime
+        def update(fd):
+            ns = stamp + int(clock[0]*1e9)
+            touch(fd, ns=(ns, ns))
+        monkeypatch.setattr(runs.os, "utime", update)
+        monkeypatch.setattr(runs, "sleep", advance)
+        with runs._exclusive(tmp_path, 1) as delay:
+            assert delay > 2 and len(samples) == 7
+        assert writer.pulse is None
+        monkeypatch.setattr(runs, "sleep", lambda dt: clock.__setitem__(0, clock[0]+dt))
+        with runs._exclusive(tmp_path), pytest.raises(TimeoutError, match="writer"), runs._exclusive(tmp_path, 1):
+            pytest.fail("stalled owner released")
+
+
+def test_a_deferred_writer_only_renews_its_own_wait(tmp_path, monkeypatch):
+    clock = [0.]
+    waiting = {}
+    monkeypatch.setattr(runs, "monotonic", lambda: clock[0])
+    node = NodeBudget(1, 1 << 28, resident_bytes=0)
+    (tmp_path/"other").mkdir()
+    with ExitStack() as stack:
+        client = stack.enter_context(_workload(node, 1, node.capacity, 1))
+        stack.enter_context(runs._exclusive(tmp_path, client=client))
+        stack.enter_context(runs._exclusive(tmp_path/"other"))
+        real_touch = os.utime
+        def advance(fd):
+            real_touch(fd, ns=(10**18, 10**18+int(clock[0]*1e9)))
+        monkeypatch.setattr(runs.os, "utime", advance)
+        def wait_for(path):
+            with pytest.raises(runs._WriterBusy) as exc, runs._exclusive(path):
+                pytest.fail("the other writer still owns this directory")
+            exc.value.defer(waiting, path, 1.)
+        wait_for(tmp_path/"other")
+        for tick in range(6):
+            clock[0] = tick*.4
+            client.progress()
+            wait_for(tmp_path)
+        with pytest.raises(TimeoutError, match="another writer"):
+            wait_for(tmp_path/"other")
+        clock[0] += 1.5
+        with pytest.raises(TimeoutError, match="another writer"):
+            wait_for(tmp_path)
+
+
+def test_writer_group_prices_the_live_reader_and_releases_its_handles(tmp_path, monkeypatch):
+    node = NodeBudget(1, 256*MIB, resident_bytes=0)
+    products = {c: (tmp_path/c, c) for c in ("a", "b")}
+    with (_workload(node, 1, node.capacity, 2) as owner, _workload(node, 1, node.capacity, 2) as peer):
+        cost = [4*MIB]
+        groups = staging._groups(products, 1, ("u",), owner, lambda: (cost[0], 1, cost[0]))
+        first = next(groups)
+        assert len(first) == 1 and owner.writers is first and owner.held
+        monkeypatch.setattr(resources.resource, "getrlimit", lambda _: (16, 16))
+        with peer.file_capacity(writers={}) as room:
+            assert room == 0
+        # Reader setup widened its batch after the initial reservation.
+        # A new group must reject an impossible packet without a long wait.
+        cost[0] = node.capacity
+        with pytest.raises(MemoryError, match="packet"):
+            next(groups)
+        assert not first and not owner.held and not owner.writers
+        with pytest.raises(OSError, match="observation writer"), peer.file_capacity(writers={}):
+            pytest.fail("a closed publisher cannot free any more handles")
+
+
+def test_activation_leaves_user_eviction_outside_the_admission_lock():
+    pressure = [0]
+    node = NodeBudget(1, 128*MIB, resident_bytes=0, available_bytes=lambda: pressure[0])
+    with _workload(node, 1, node.capacity, 1) as client, ThreadPoolExecutor(1) as pool:
+        def reclaim():
+            # A cooperating consumer may need the grant lock to free pages.
+            pool.submit(node.snapshot).result(timeout=2)
+            pressure[0] = 64*MIB
+            return pressure[0]
+        node.register_evictor(reclaim)
+        with client.file_capacity():
+            assert not client.reserve_pool(1, 16*MIB, 0)
+        assert node.eviction_calls == 0
+        assert client.reserve(16*MIB, 1*MIB)
+        client.retired(16*MIB)
+        assert node.eviction_calls == 1
+
+
 def test_writer_claim_survives_retry_and_shards_share_only_their_revision(tmp_path):
     root = tmp_path / "study"
     root.mkdir()
@@ -539,9 +784,76 @@ def test_writer_claim_survives_retry_and_shards_share_only_their_revision(tmp_pa
     assert runs._state(home)["pending_assembly"] == "later"
 
 
+@pytest.mark.parametrize("name", ["storage.json", "layout.json"])
+def test_initializer_resumes_pending_json_but_refuses_foreign_files(tmp_path, name):
+    home = tmp_path / "checkpoints"
+    home.mkdir()
+    parent = home if name == "layout.json" else tmp_path
+    pending = parent / (f".haploom-{name}." + "d"*32)
+    pending.write_text('{"foreign":')
+    with pytest.raises(FileExistsError):
+        runs._start(tmp_path, None, 1)
+    assert pending.read_text() == '{"foreign":'
+    pending.write_text('{"')
+    assert runs._start(tmp_path, None, 1) == home
+
+
 def test_writer_claim_does_not_hide_unrelated_files(tmp_path):
     (tmp_path / "notes").write_text("observations")
     with pytest.raises(FileExistsError, match="new or empty"):
         runs._start(tmp_path, None, 1)
     assert (tmp_path / "notes").read_text() == "observations"
     assert not (tmp_path / "storage.json").exists()
+
+
+def test_nested_work_on_the_same_budget_renews_the_initializer(tmp_path, monkeypatch):
+    clock = [0.]
+    node = NodeBudget(1, 64*MIB, resident_bytes=0)
+    other = NodeBudget(1, 64*MIB, resident_bytes=0)
+    monkeypatch.setattr(runs, "monotonic", lambda: clock[0])
+    ticks = []
+    monkeypatch.setattr(runs.os, "utime", lambda fd: ticks.append(clock[0]))
+    with _workload(node, 1, node.capacity, 1) as owner, runs._exclusive(tmp_path, 1, client=owner):
+        clock[0] += 1.
+        with _workload(other, 1, other.capacity, 1) as independent, independent.setup():
+            pass
+        assert not ticks
+        with _workload(node, 1, node.capacity, 1) as operation, operation.setup():
+            pass
+        assert len(ticks) == 1
+    assert owner.pulse is None
+
+
+def test_remaining_chromosome_does_not_repeat_complete_verification(tmp_path, monkeypatch):
+    from haploom import records
+
+    root = tmp_path / "joint"
+    runs.run(package(tmp_path / "source", ["x", "y"]), output=root, stop_after="evidence",
+             contigs=["x"], cores=2)
+    path, = (root/"checkpoints").glob("*.ad")
+    with observation_reader(path) as reader:
+        offsets = {int(e[0]) for tile in reader._data() for e in tile}
+    targets = []
+    check = records._checked
+    inode = path.stat().st_ino
+
+    def count(fd, entry):
+        if int(entry[0]) in offsets and os.fstat(fd).st_ino == inode:
+            targets.append(int(entry[0]))
+        return check(fd, entry)
+
+    # Count the input stage and its report. The ensuing QC fit is
+    # entitled to read the depth data again for its own calculations.
+    from haploom import quality_stage
+
+    fit = quality_stage._publish
+
+    def enter_quality(*args, **kwargs):
+        monkeypatch.setattr(records, "_checked", check)
+        return fit(*args, **kwargs)
+
+    monkeypatch.setattr(quality_stage, "_publish", enter_quality)
+    monkeypatch.setattr(records, "_checked", count)
+    result = runs.run(root, cores=2, stop_after="quality")
+    assert result["state"] == "complete"
+    assert offsets and sorted(targets) == sorted(offsets)

@@ -1,5 +1,6 @@
 """Recover the actual local row hypotheses used by chromosome assembly."""
 
+from scipy.special import logit
 import csv
 import json
 from dataclasses import replace
@@ -20,7 +21,7 @@ def _close(actual, expected):
 def _rows(calls):
     calls = np.asarray(calls, np.int8)
     alt = np.where(calls < 0, .5, np.where(calls == 1, .999, .001))
-    return chromosome._Selected(calls, alt, np.ones_like(alt),
+    return chromosome._Selected(calls, logit(alt), logit(np.ones_like(alt)),
                                 np.broadcast_to(np.arange(len(calls))[:, None], calls.shape),
                                 np.zeros(calls.shape[1]))
 
@@ -204,14 +205,13 @@ def test_soft_only_refresh_is_scored_but_roundoff_keeps_the_original_rows(tmp_pa
     raw = local._release(local_input, None, 0., .01)
     assert len(raw.calls) == 2
 
-    def fit(delta):
-        p = .5 + (1.-delta)*(raw.alt_probability-.5)
-        old = replace(raw, alt_probability=p, calibrated_alt_probability=p)
+    def fit(odds):
+        old = replace(raw, bit_log_odds=odds)
         block = local.LocalResult(0, 4, np.arange(4), None, old)
         result = chromosome._assemble(data, [block], [0], np.zeros(4), .01, map, 2)
         return old, result
 
-    old, changed = fit(.4)
+    old, changed = fit(logit(.2+.6*raw.alt_probability))
     active, = changed.reselections
     np.testing.assert_array_equal(active.calls, old.calls)
     np.testing.assert_array_equal(active.original, [0, 1])
@@ -223,7 +223,13 @@ def test_soft_only_refresh_is_scored_but_roundoff_keeps_the_original_rows(tmp_pa
     assert sum(e["operation"] == "initial" for e in changed.history) == 1
     np.testing.assert_array_equal(changed.origin, np.where(changed.calls < 0, 0, chromosome.LOCAL))
 
-    old, steady = fit(1.e-13)
+    # A tiny additive probability can be a large change in likelihood
+    # for a deep opposing observation. Test rounding in the actual
+    # evidence coordinates and retain the material tail as a separate case.
+    tail = .5 + (1.-1.e-13)*(raw.alt_probability-.5)
+    _, changed_tail = fit(logit(tail))
+    assert len(changed_tail.reselections) == 1
+    old, steady = fit(raw.bit_log_odds + 1.e-13)
     assert not steady.reselections
     assert sum(e["operation"] == "initial" for e in steady.history) == 1
     assert [event["changed"] for event in steady.history if event["operation"] == "selection"] == [0]
@@ -231,7 +237,7 @@ def test_soft_only_refresh_is_scored_but_roundoff_keeps_the_original_rows(tmp_pa
     resolved = _save(tmp_path, steady).local_rows(original)[0]
     assert resolved.release is old
     assert np.shares_memory(resolved.calls, old.calls)
-    assert np.shares_memory(resolved.alt_probability, old.alt_probability)
+    assert np.shares_memory(resolved.bit_log_odds, old.bit_log_odds)
     _close(resolved.calibrated_alt_probability, old.calibrated_alt_probability)
     np.testing.assert_array_equal(resolved.original, [0, 1])
 
@@ -322,7 +328,7 @@ def test_feedback_resolves_unobserved_half_probabilities_in_canonical_order(monk
     for flip in (np.zeros(6, bool), np.ones(6, bool)):
         data = replace(_observations(bits ^ flip), swapped=flip)
         scored = replace(_rows(np.full_like(bits, -1)),
-                         alt_probability=np.where(flip, 1-p, p).repeat(2, axis=0))
+                         bit_log_odds=logit(np.where(flip, 1-p, p).repeat(2, axis=0)))
         block = local.LocalResult(0, 6, np.arange(6), None, scored)
         grid = path_search.prepare(data, [block], np.linspace(0., .002, 6), .01, map)
         panel = SimpleNamespace(paths=np.zeros((len(grid.starts), 1), int))
@@ -343,7 +349,7 @@ def test_selection_keeps_the_incumbent_before_and_after_a_feedback_round(monkeyp
     raw = local._release(data.block(np.arange(width), map, None), None, 0., .01)
     winner = raw.search.candidates[0].panel
     assert raw.tied == 1 and len(winner) == 2
-    changed = chromosome._Selected(raw.calls, raw.alt_probability, raw.row_orientation,
+    changed = chromosome._Selected(raw.calls, raw.bit_log_odds, raw.orientation_log_odds,
                                    raw.orientation_groups, raw.failure_probability, winner)
     active = []
     original = local._release
@@ -364,6 +370,28 @@ def test_selection_keeps_the_incumbent_before_and_after_a_feedback_round(monkeyp
         template, incumbent = active[-1]
         np.testing.assert_array_equal(template, winner[:1])
         np.testing.assert_array_equal(incumbent, winner)
+
+
+def test_resumed_feedback_charges_saved_words_independently_of_live_width(tmp_path):
+    from haploom.local_release import _archive_room
+
+    panel = np.tile([[0, 1], [1, 0]], (1, 6))
+    block = _observations(panel).raw
+    fit = local._release(block, None, .002, .01)
+    width = max(len(c.panel) for c in fit.search.candidates)
+    archive = _archive_room(fit.search, panel.shape[1])
+    assert archive > width
+    path = tmp_path/"assembled"
+    with path_store.writing(path, "resume", progress_minutes=0) as writer:
+        writer.save([({"iteration": 0}, {0: fit})], None)
+    with path_store.writing(path, "resume") as writer:
+        with pytest.raises(local.LargerPanel) as error:
+            writer.resume(local.PanelRoom(width, archive-1))
+        assert error.value.required == local.PanelRoom(width, archive)
+        writer.reload()
+        history, search = writer.resume(local.PanelRoom(width, archive))
+        assert search is None
+        np.testing.assert_array_equal(history[0][1][0].calls, fit.calls)
 
 
 def test_resume_charges_the_stored_rosters_including_rivals(tmp_path):
@@ -408,6 +436,19 @@ def test_resume_charges_the_stored_rosters_including_rivals(tmp_path):
     assert first.paths is stage.root.settled[0].paths is stage.root.retained[0]
     assert independent.paths is not first.paths
     np.testing.assert_array_equal(wide.paths, rival.paths)
+
+
+def test_replanning_before_the_progress_interval_retains_feedback(tmp_path):
+    path = tmp_path/"part"
+    with path_store.writing(path, "fit", progress_minutes=60) as writer:
+        rounds = [({"iteration": 0, "changed": 0}, {})]
+        assert not writer.save(rounds, None)
+        assert not path_store.pending(path)
+        writer.reload()
+        saved, search = writer.resume(32)
+        assert search is None and saved == rounds
+        assert writer.stats["feedback_reused"] == 1
+        assert writer.stats["progress_bytes_written"] > 0
 
 
 def test_deferred_root_checkpoint_freezes_the_completed_start(tmp_path, monkeypatch):
@@ -569,7 +610,7 @@ def test_replay_every_feedback_and_panel_boundary_once(tmp_path, monkeypatch):
     sites = np.arange(4)
     raw = local._release(data.block(sites, map, None), None, 0., .01)
     softened = .2 + .6*raw.alt_probability
-    initial = replace(raw, alt_probability=softened, calibrated_alt_probability=softened)
+    initial = replace(raw, bit_log_odds=logit(softened))
     blocks = [local.LocalResult(0, 4, sites, None, initial)]
 
     def fit(writer, room=32):

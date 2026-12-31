@@ -38,6 +38,57 @@ def _reject_then_publish(root, valid, invalid):
             np.testing.assert_array_equal(package.truth(name)["positions_bp"], [1, 5, 11, 20])
 
 
+def test_stock_parent_workspace_is_admitted_before_drawing(tmp_path, monkeypatch):
+    from haploom import simulator
+    from haploom.resources import NodeBudget
+
+    design = _design()
+    design["stocks"]["base"].update(size=5000, generations=200)
+    settings = dict(input=dict(kind="simulation", contigs=["x", "y"]), simulation=design)
+    node = NodeBudget(1, 6 << 20, resident_bytes=0)
+    monkeypatch.setattr(simulator, "Experiment", lambda *a, **kw: pytest.fail("unadmitted parent array"))
+    with pytest.raises(MemoryError):
+        simulate_to_directory(settings, tmp_path/"draw", budget=node, cpus=1)
+    assert node.snapshot().reserved_bytes == 0 and not simulator._work(tmp_path/"draw").exists()
+
+
+def test_numeric_stock_truth_and_listed_sites_survive_reuse(tmp_path):
+    from haploom.sites import listed_count, listed_positions
+
+    path = tmp_path/"sites.txt"
+    # One token straddles the bounded text reader's buffer boundary.
+    path.write_text("1 5 " + " "*16379 + "11  20")
+    assert listed_count(path) == 4
+    np.testing.assert_array_equal(listed_positions(path), [1, 5, 11, 20])
+    design = _design()
+    design["stocks"]["base"].update(size=32, generations=3)
+    design["sites"]["positions"] = str(path)
+    settings = dict(input=dict(kind="simulation", contigs=["x", "y"]), simulation=design)
+    expected = Experiment(design).stocks.stocks[0].parents
+    directory = simulate_to_directory(settings, tmp_path/"generated", cpus=1)
+    reused = simulate_to_directory(settings, tmp_path/"reused", cpus=1, reuse=directory)
+    for package in (directory, reused):
+        with VerifiedSimulation(package) as source:
+            assert source.manifest["stocks"][0]["parents"] == "stock_0"
+            assert source.stock_parents("base").dtype == np.int32
+            np.testing.assert_array_equal(source.stock_parents("base"), expected)
+            with pytest.raises(ValueError, match="unknown stock"):
+                source.stock_parents("absent")
+
+
+def test_bad_bcf_contig_name_keeps_the_same_destination_reusable(tmp_path):
+    invalid = _design()
+    invalid["genome"] = dict(contigs=["x", "LG 1"], length_bp={"x": 40, "LG 1": 20})
+    target = tmp_path / "sim"
+    with pytest.raises(ValueError, match="contig name"):
+        simulate_to_directory(dict(input=dict(kind="simulation", contigs=["x", "LG 1"]), simulation=invalid),
+                              target, cpus=1)
+    assert not (tmp_path / ".sim.simulating").exists()
+    simulate_to_directory(dict(input=dict(kind="simulation", contigs=["x", "y"]), simulation=_design()),
+                          target, cpus=1)
+    assert simulation_status(target)["state"] == "complete"
+
+
 def test_second_contig_layout_is_checked_before_first_contig_is_saved(tmp_path):
     valid = _design()
     # The two y intervals touch at 9. A half-open end of 21 is legal on y,

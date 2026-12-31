@@ -49,11 +49,11 @@ def test_older_memory_request_allows_parked_chromosome_to_drain():
 
 
 class _DelayedPreparation(Experiment):
-    def _prepare(self, name, size):
+    def _prepare(self, name, size, **options):
         # Bounded stand-in for a blocking template read on shared storage.
         time.sleep(3)
         self.finished.touch()
-        return super()._prepare(name, size)
+        return super()._prepare(name, size, **options)
 
 
 @pytest.mark.skipif(len(os.sched_getaffinity(0)) < 2, reason="process dispatch")
@@ -116,10 +116,10 @@ def test_recognize_relocated_inputs_on_resume_and_reuse(tmp_path):
 @pytest.mark.skipif(len(os.sched_getaffinity(0)) < 2, reason="thread dispatch")
 def test_unresponsive_thread_holds_the_budget_until_the_caller_discards_it():
     class Hold(Experiment):
-        def _prepare(self, name, size):
+        def _prepare(self, name, size, **options):
             started.set()
             assert release.wait(3)
-            return super()._prepare(name, size)
+            return super()._prepare(name, size, **options)
 
     started, release = Event(), Event()
     plan = Hold(_options() | dict(cohorts=[4], sites=dict(count=30)))
@@ -132,3 +132,23 @@ def test_unresponsive_thread_holds_the_budget_until_the_caller_discards_it():
         release.set()
     with pytest.raises(RuntimeError, match="discard"):
         plan.draw("x", cpus=1, budget=node)
+
+
+@pytest.mark.parametrize("cpus", [1, 2])
+def test_stock_descent_renews_only_the_preparing_chromosome(cpus, monkeypatch):
+    from haploom import stocks
+
+    design = _options() | dict(cohorts=[8], sites=dict(count=24))
+    design["stocks"]["base"].update(size=5, generations=2)
+    plan = Experiment(design)
+    reference = plan.draw("x", cpus=cpus)[0]
+    original = stocks.gamete
+
+    def slow(*args, **kwargs):
+        time.sleep(.03)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(stocks, "gamete", slow)
+    # Twenty completed gametes span more than two timeout windows.
+    observed, _ = plan.draw("x", cpus=cpus, timeout_s=.25)
+    np.testing.assert_array_equal(observed.ad, reference.ad)

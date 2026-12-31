@@ -11,14 +11,14 @@ from pathlib import Path
 from time import monotonic
 
 from . import chromosome, local_stage, local_store, records, runs
-from .local import LargerPanel
+from .local import LargerPanel, PanelRoom
 from .local_release import _archive_room
 from .path_hierarchy import Child, Continuation
 from .path_mesh import LargerMesh
 from .path_search import FirstStart, Panel
 from .quality_store import _metadata
 
-_VERSION = b"HLPTH005"
+_VERSION = b"HLPTH006"
 
 
 def path(home, state, contig):
@@ -204,13 +204,13 @@ def _saved_rows(rounds, search):
     The admission plan charges the source blocks and progress descriptors
     separately. Retained ties can occupy more than the displayed width.
     """
-    needed = 0
+    needed = archive = 0
     for _, changes in rounds:
         for row in changes.values():
             needed = max(needed, len(row.calls))
             if row.search.candidates:
-                needed = max(needed, _archive_room(row.search, row.calls.shape[1]),
-                             max(len(c.panel) for c in row.search.candidates))
+                archive = max(archive, _archive_room(row.search, row.calls.shape[1]))
+                needed = max(needed, max(len(c.panel) for c in row.search.candidates))
     if isinstance(search, Continuation):
         for child in chain(search.children, (c for c, _, _ in search.completed)):
             needed = max(needed, len(child.frequency), *(p.shape[1] for p in child.family))
@@ -223,7 +223,7 @@ def _saved_rows(rounds, search):
         winner, _, rivals = search
         needed = max(needed, len(winner.frequency),
                      max((len(r.frequency) for r in rivals), default=0))
-    return needed
+    return needed, archive
 
 
 class _Writer:
@@ -239,10 +239,12 @@ class _Writer:
         self.snapshot = snapshot
         self.entries = entries
         self.distribute = distribute
-        self.required_rows = 0  # Live replan only. Saved generations carry their own capacity.
+        self.deferred = None
+        self.required = PanelRoom(0, 0)  # Live only. Each saved generation carries its own needs.
 
     def reload(self):
         """Recover the completed prefix while retaining the same writer claim."""
+        self._flush()
         self.snapshot, self.entries = _snapshot(self.file, self.snapshot.key)
         self.file.seek(self.snapshot.bytes)
         self.__dict__.pop("components", None)
@@ -260,9 +262,11 @@ class _Writer:
         for slot in self.pending:
             try:
                 with slot.open("rb") as file:
-                    needed, body = _pending_index(file, self.snapshot)
-                    if room is not None and needed > room:
-                        raise LargerPanel(needed)
+                    (rows, archive), body = _pending_index(file, self.snapshot)
+                    if room is not None:
+                        admitted = PanelRoom.limits(room)
+                        if not admitted.covers(rows, archive):
+                            raise LargerPanel(rows, archive=archive)
                     raw = records._load(body, file.fileno(), self.distribute)
             except ValueError as error:
                 warnings.warn(f"Ignoring unusable assembly progress at {slot} ({error})")
@@ -293,21 +297,22 @@ class _Writer:
     @contextmanager
     def levels(self, rounds, resume):
         """Use the clock normally. Before readmission, release no unsaved level."""
-        unsaved = None
-
-        def checkpoint(state):
-            nonlocal unsaved
-            unsaved = None if self.save(rounds, state) else state
-
         try:
-            yield dict(resume=resume, checkpoint=checkpoint)
+            yield dict(resume=resume, checkpoint=lambda state: self.save(rounds, state))
         except (LargerPanel, LargerMesh):
-            if unsaved is not None:
-                self._publish(rounds, unsaved)
+            self._flush()
             raise
 
+    def _flush(self):
+        if self.deferred is not None:
+            self._publish(*self.deferred)
+
     def save(self, rounds, search):
+        # A new checkpoint supersedes the previous one. A memory replan
+        # must preserve the latest complete round or level even before
+        # the normal publication interval.
         if monotonic()-self.last < self.interval:
+            self.deferred = rounds, search
             return False
         self._publish(rounds, search)
         return True
@@ -316,7 +321,7 @@ class _Writer:
         latest, previous = _slots(self.path)
         # On recovery from the previous generation, never rotate a damaged
         # latest file onto the sole usable copy.
-        rows = _saved_rows(rounds, search)
+        rows, archive = _saved_rows(rounds, search)
         # A named level record distinguishes a continuation from the
         # complete (winner, events, rivals) tuple in the same two slots.
         if isinstance(search, Continuation):
@@ -324,14 +329,16 @@ class _Writer:
             if search["root"] is not None:
                 search["root"], width = _start_record(search["root"])
                 rows = max(rows, width)
-        key = self.snapshot.key, self.snapshot.components, rows
+        key = self.snapshot.key, self.snapshot.components, (rows, archive)
         value = key, _metadata((rounds, search), writing=True)
         self.stats["progress_bytes_written"] += records.write_payload(
             latest, value, backup=previous if self.latest_valid else None)
+        self.deferred = None
         self.latest_valid = True
         self.last = monotonic()
 
     def _retire(self):
+        self.deferred = None
         if self.latest_valid or self.pending:
             for slot in _slots(self.path):
                 slot.unlink(missing_ok=True)
@@ -372,11 +379,11 @@ class _Writer:
 
 
 @contextmanager
-def writing(path, key, *, threads=1, progress_minutes=5):
+def writing(path, key, *, threads=1, progress_minutes=5, client=None):
     """Acquire the publication claim before inspecting the recoverable prefix."""
     path = Path(path)
     path.parent.mkdir(exist_ok=True, parents=True)
-    with runs._exclusive(path.parent), records._team(threads) as distribute:
+    with runs._exclusive(path.parent, client=client), records._team(threads) as distribute:
         with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o666), "r+b") as file:
             snapshot, entries = _snapshot(file, key)
             file.seek(snapshot.bytes)

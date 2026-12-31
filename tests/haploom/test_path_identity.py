@@ -1,5 +1,6 @@
 """Identifiable continuations, duplicate tracts and correlated competitors."""
 
+from scipy.special import logit
 from itertools import combinations
 
 import numpy as np
@@ -251,7 +252,7 @@ def test_tied_origin_ignores_only_consistent_local_renaming(order):
 
     calls = np.array([[1, 0, 1], [1, 0, 1], [0, 1, 0]], np.int8)
     groups = np.broadcast_to(np.arange(3)[:, None], calls.shape).copy()
-    marks = chromosome._Selected(calls, .1+.8*calls, np.ones_like(calls, float),
+    marks = chromosome._Selected(calls, logit(.1+.8*calls), logit(np.ones_like(calls, float)),
                                  groups, np.zeros(3), witness=np.ones_like(calls, bool))
     end = np.array([[0, 0], [0, 1], [1, 0], [1, 1]], np.int8)
     blocks = [SimpleNamespace(selected=marks), SimpleNamespace(selected=SimpleNamespace(calls=end))]
@@ -277,14 +278,14 @@ def test_tied_origin_ignores_only_consistent_local_renaming(order):
     marks.witness[0, 0] = False
     assert not equivalent(y)
     marks.witness[0, 0] = True
-    marks.alt_probability[1, 0] -= .001
+    marks.bit_log_odds[1, 0] -= .001
     assert not equivalent(y)
-    marks.alt_probability[1, 0] += .001
+    marks.bit_log_odds[1, 0] += .001
     groups[0] = groups[2]
     assert equivalent(y)  # Fixed orientations have no shared sign uncertainty.
-    marks.row_orientation.fill(.8)
+    marks.orientation_log_odds.fill(logit(.8))
     assert not equivalent(y)
-    marks.row_orientation.fill(1.)
+    marks.orientation_log_odds.fill(np.inf)
     grid.transfer[0, 1, 0] = .001
     assert not equivalent(y)
     grid.transfer[0, 1, 0] = 1.e-13

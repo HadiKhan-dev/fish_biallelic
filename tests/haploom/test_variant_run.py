@@ -18,6 +18,25 @@ EXAMPLES = ROOT / "docs" / "examples"
 DEMO = EXAMPLES / "observed.toml"
 
 
+def test_header_axis_keeps_unpopulated_scaffolds_through_resume(tmp_path):
+    rows = (EXAMPLES/"observed.vcf").read_text().splitlines()
+    header = next(i for i, line in enumerate(rows) if line.startswith("#CHROM"))
+    rows.insert(header, "##contig=<ID=unplaced,length=84000>")
+    (tmp_path/"subset.vcf").write_text("\n".join(rows)+"\n")
+    cfg = tmp_path/"subset.toml"
+    cfg.write_text('[input]\nkind="vcf"\nvcf="subset.vcf"\n')
+    root = tmp_path/"run"
+    result = runs.run(cfg, output=root, stop_after="evidence", cores=1)
+    assert result["included"][-1] == "unplaced"
+    with runs.observations(root, "unplaced") as empty:
+        assert empty.complete and empty.sites == 0
+    assert not runs.run(cfg, output=root, stop_after="evidence", cores=1)["written"]
+    with cfg.open("a") as stream:
+        stream.write('contigs=["chr1", "unplaced"]\n')
+    with pytest.raises(ValueError, match="no indexed records for unplaced"):
+        runs.run(cfg, output=tmp_path/"explicit", stop_after="init", cores=1)
+
+
 def test_external_commands_run_from_another_directory(tmp_path):
     def cli(*args):
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH" and not k.startswith(("SLURM_", "NODEQ_"))}
@@ -139,12 +158,21 @@ def test_freeze_shrinks_its_workers_before_opening_input(tmp_path, monkeypatch):
     seen = []
     freeze = runs._freeze
 
-    def observe(source, target, settings, slots):
+    def observe(source, target, settings, slots, **options):
         usage = grant.snapshot()
         seen.append((slots, usage.cpus, usage.active_bytes))
-        return freeze(source, target, settings, slots)
+        return freeze(source, target, settings, slots, **options)
 
     monkeypatch.setattr(runs, "_freeze", observe)
     runs.run(DEMO, output=tmp_path / "data", stop_after="init", budget=grant)
     assert seen == [(2, 2, 12 * mib)]
     assert grant.snapshot().cpus == 0 and grant.snapshot().reserved_bytes == grant.resident_bytes
+
+def test_toml_resume_preserves_explicit_exclusions_unless_replaced(tmp_path):
+    folder = tmp_path/"out"
+    args = dict(output=folder, stop_after="quality", cores=2)
+    expected = ["chr2"]
+    assert runs.run(DEMO, exclude=["chr1"], **args)["included"] == expected
+    assert runs.run(folder, cores=2, stop_after="quality")["included"] == expected
+    assert runs.run(DEMO, **args)["included"] == expected
+    assert runs.run(DEMO, exclude=[], **args)["included"] == ["chr2", "chr1"]

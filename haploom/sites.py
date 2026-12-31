@@ -83,6 +83,27 @@ def _mask_edges(first, stop, fraction, mean, rng):
     return np.asarray(edges, dtype=np.int64)
 
 
+def _overlay(grid, profile, points, shift):
+    """Add two sorted step functions with the same left endpoint.
+
+    At coincident cuts the final value on each input applies. This
+    includes collapsed ancestral intervals and a mask at the first bp.
+    """
+    starts = np.empty(len(grid)+len(points), np.int64)
+    rates = np.empty(len(starts))
+    i = j = used = 0
+    while i < len(grid) or j < len(points):
+        at = grid[i] if j == len(points) or i < len(grid) and grid[i] < points[j] else points[j]
+        while i < len(grid) and grid[i] == at:
+            i += 1
+        while j < len(points) and points[j] == at:
+            j += 1
+        starts[used] = at
+        rates[used] = profile[i-1] + shift[j-1]
+        used += 1
+    return starts[:used], rates[:used]
+
+
 def _profile(axis, kind, sigmas, fraction, mean, rng):
     """Left boundaries and relative log rates, with -inf for masked runs."""
     first, last = axis.first, axis.last
@@ -118,18 +139,30 @@ def _profile(axis, kind, sigmas, fraction, mean, rng):
     if fraction:
         edges = _kernels()[0](first, last + 1, fraction, mean, rng)
         if edges.size:
-            cuts = np.union1d(starts, edges[edges <= last])
-            log_rate = log_rate[np.searchsorted(starts, cuts, side="right") - 1]
-            masked = np.searchsorted(edges, cuts, side="right") % 2
-            log_rate[masked == 1] = -np.inf
-            starts = cuts
+            points = np.r_[first, edges[edges <= last]]
+            shift = np.zeros(len(points))
+            shift[1::2] = -np.inf
+            starts, log_rate = _kernels()[3](starts, log_rate, points, shift)
     return starts, log_rate
 
 
 def _race(widths, log_rate, count, rng):
-    """Only the next arrival in each run can win. Times are stored in log units."""
-    queue = [(np.log(rng.standard_exponential()) - log_rate[i] - math.log(widths[i]), i)
-             for i in range(len(widths))]
+    """A run can win only if its first clock is among the earliest count.
+
+    All later events in a run follow its first clock. Keep ties at
+    the boundary for the same ordered comparison as the heap.
+    """
+    with np.errstate(divide="ignore"):
+        first = np.log(rng.standard_exponential(len(widths))) - log_rate - np.log(widths)
+    n = min(count, len(first))
+    if not n:
+        return np.zeros_like(widths)
+    bound = np.partition(first, n-1)[n-1]
+    return _kernels()[1](widths, log_rate, first, np.flatnonzero(first <= bound), count, rng)
+
+
+def _arrivals(widths, log_rate, first, chosen, count, rng):
+    queue = [(first[i], i) for i in chosen]
     heapq.heapify(queue)
     hits = np.zeros_like(widths)
     for event in range(count):
@@ -180,7 +213,7 @@ def _locations(starts, widths, hits, rng):
 def _kernels():
     from numba import njit
 
-    return tuple(njit(cache=True, nogil=True)(f) for f in (_mask_edges, _race, _locations))
+    return tuple(njit(cache=True, nogil=True)(f) for f in (_mask_edges, _arrivals, _locations, _overlay))
 
 
 def _probabilities(widths, log_rate, target):
@@ -238,7 +271,7 @@ def _sample(starts, log_rate, stop, rng, *, count=None, target=None, exclude=Non
         elif len(widths) == 1:
             hits = np.array([count], dtype=np.int64)
         else:
-            hits = _kernels()[1](widths, log_rate, count, rng)
+            hits = _race(widths, log_rate, count, rng)
     bp = _kernels()[2](starts, widths, hits, rng)
     bp.sort(kind="stable")
     if exclude is not None:
@@ -246,13 +279,35 @@ def _sample(starts, log_rate, stop, rng, *, count=None, target=None, exclude=Non
     return bp
 
 
+def _position_chunks(path):
+    """Split on whitespace without retaining a whole long input line."""
+    tail = ""
+    with Path(path).open() as stream:
+        while text := stream.read(16384):
+            text = tail + text
+            fields = text.split()
+            tail = "" if text[-1].isspace() else fields.pop()
+            yield fields
+    if tail:
+        yield [tail]
+
+
+def listed_count(path):
+    return sum(map(len, _position_chunks(path)))
+
+
+def listed_positions(path):
+    try:
+        return np.fromiter((int(x) for part in _position_chunks(path) for x in part), np.int64)
+    except (OSError, ValueError, OverflowError) as exc:
+        raise ValueError(f"cannot read integer site positions ({exc})") from exc
+
+
 def _listed(positions, axis):
     if isinstance(positions, (str, Path)):
-        try:
-            positions = [int(x) for x in Path(positions).read_text().split()]
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"cannot read integer site positions ({exc})") from exc
-    if isinstance(positions, (list, tuple)) and not positions:
+        positions = listed_positions(positions)
+    if (isinstance(positions, (list, tuple)) and not positions
+            or isinstance(positions, np.ndarray) and positions.shape == (0,)):
         return np.empty(0, dtype=np.int64)
     bp = marker_positions(positions)
     if bp[0] < axis.first or bp[-1] > axis.last:
@@ -342,10 +397,8 @@ def draw_sites(axis, intervals, options, profile_rng, rng):
         keep = weights[np.searchsorted(tree, listed, side="right") - 1] > 0
         sites, dropped = listed[keep], listed[~keep]
     else:
-        starts = np.union1d(tree, grid)
         with np.errstate(divide="ignore"):
-            rates = np.log(weights[np.searchsorted(tree, starts, side="right") - 1])
-        rates += profile[np.searchsorted(grid, starts, side="right") - 1]
+            starts, rates = _kernels()[3](grid, profile, tree, np.log(weights))
         if count is not None:
             extra = int(count * share + half)
             sites = _sample(starts, rates, stop, rng, count=count - extra)

@@ -15,13 +15,13 @@ def test_returned_slot_reaches_ready_chromosome_before_sibling_finishes():
     started, second, release = Event(), Event(), Event()
 
     class Gated(Experiment):
-        def _prepare(self, name, size):
+        def _prepare(self, name, size, **options):
             if name == "a":
                 started.set()
                 assert release.wait(15)
             else:
                 second.set()
-            return super()._prepare(name, size)
+            return super()._prepare(name, size, **options)
 
     plan = Gated(dict(seed=161, cohorts=[8], founders=dict(base=3),
                       genome=dict(contigs=["a", "b"], length_bp=100000), sites=dict(count=10),

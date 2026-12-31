@@ -153,9 +153,9 @@ def test_drawing_longest_first_schedule_preserves_configured_order(tmp_path: Pat
     started_parallel: list[str] = []
     orig_prepare = plan._prepare
 
-    def track_prepare(name, size):
+    def track_prepare(name, size, **options):
         started_parallel.append(name)
-        return orig_prepare(name, size)
+        return orig_prepare(name, size, **options)
 
     plan._prepare = track_prepare
     delivered_par: list[str] = []

@@ -27,6 +27,8 @@ from functools import cache
 import numpy as np
 from scipy.special import ndtri, stdtrit
 
+from ._arrays import readonly as _view
+
 # A 250–500 kb control separates 120 kb spans from multi-Mb regional changes
 # in the physical controls. It does not truncate the measured curve.
 _CONTROL = 250_000
@@ -49,6 +51,8 @@ class ReadDependence:
     all lags. Pooled and pooled_se summarize normalized overlaps by lag.
     Variance propagation includes common geographic deletions through
     both fits and conditions on the estimated reliabilities.
+    The neighbour mass SE is the regional jackknife over contributing
+    lags, holding their selection and confidence offsets fixed.
     """
 
     upper_bp: np.ndarray
@@ -292,13 +296,62 @@ def _neighbours(pos, upper, weights):
 @cache
 def _kernels():
     from numba import njit
-    return tuple(njit(cache=True, nogil=True)(f) for f in (_margins, _sums, _neighbours))
+    return tuple(njit(cache=True, nogil=True)(f) for f in (_margins, _sums, _neighbours, _group_weights))
 
 
-def _view(data, dtype):
-    result = np.ascontiguousarray(data, dtype=dtype).view()
-    result.flags.writeable = False
-    return result
+def lag_groups(bp, upper, weights):
+    """Occupied neighbour intervals per anchor on a bounded discovery block.
+
+    The same open-left, closed-right distance bins as neighbor_weights.
+    A block has many different allele comparisons at fixed coordinates.
+    Keep one index for all libraries and all comparisons. A bin occupies
+    at most one slice on each side, even on a dense long-read block.
+    """
+    lags = np.flatnonzero(weights.any(axis=0))
+    if not len(lags) or not len(bp):
+        return _view(np.zeros(len(bp)+1), np.int64), _view(np.empty((0, 3)), np.int32)
+    lo = np.r_[0, upper[:-1]][lags]
+    hi = upper[lags]
+    width = len(bp)
+
+    def left(x):
+        return np.searchsorted(x, x[:, None] - hi), np.searchsorted(x, x[:, None] - lo)
+
+    a, b = left(bp)
+    c, d = left(bp[-1] - bp[::-1])
+    begin = np.column_stack((a, width - d[::-1]))
+    end = np.column_stack((b, width - c[::-1]))
+    sites, bins = np.nonzero(end > begin)
+    offsets = np.r_[0, np.cumsum(np.bincount(sites, minlength=width))]
+    # Discovery blocks contain at most 800 markers. Bin indices and
+    # offsets here are local indices, never genomic coordinates.
+    ranges = np.column_stack((begin[sites, bins], end[sites, bins], lags[bins % len(lags)]))
+    return _view(offsets, np.int64), _view(ranges, np.int32)
+
+
+def _group_weights(measured, offsets, ranges, weights):
+    """The QC overlap sum on common coordinates, across many masks."""
+    n, width = measured.shape
+    weight = np.ones((n, width))
+    count = np.zeros(width+1, np.int64)
+    for i in range(n):
+        for t in range(width):
+            count[t+1] = count[t] + measured[i, t]
+        for t in range(width):
+            if measured[i, t]:
+                size = 1.
+                for p in range(offsets[t], offsets[t+1]):
+                    other = count[ranges[p, 1]] - count[ranges[p, 0]]
+                    size += weights[i, ranges[p, 2]] * other
+                weight[i, t] = 1. / size
+    return weight
+
+
+def group_exposure(measured, bp, upper, weights):
+    groups = lag_groups(np.asarray(bp, dtype=np.int64), np.asarray(upper, dtype=np.int64), weights)
+    curve = _view(weights, np.float64)
+    mass = _kernels()[3](_view(measured, bool), *groups, curve)
+    return *groups, curve, mass
 
 
 def neighbor_weights(positions_bp, upper_bp, weights):
@@ -519,7 +572,8 @@ def finish_dependence(packets):
     # rules it out. Keep the same eligibility for both kinds of weight.
     added = np.where(tail & positive, np.clip(excess - _quantile(upper, tail) * se, 0., 1.), 0.)
     weights = np.where(fitted, clipped, added)
-    reach = np.max(upper * (weights > 0), axis=1, initial=0)
+    applied = weights > 0.
+    reach = np.max(upper * applied, axis=1, initial=0)
 
     # A bin contributes the mean number of its eligible neighbours times
     # the overlap. Sum delete-one curves before computing mass uncertainty.
@@ -528,7 +582,9 @@ def finish_dependence(packets):
     omitted_se = _se(np.einsum("ik,ijk->ij", neighbours * tail, deleted))
     omitted_upper = np.maximum(0, omitted + ndtri(1 - _ALPHA) * omitted_se)
     mass = (neighbours * weights).sum(1)
-    mass_se = _se(np.einsum("ik,ijk->ij", neighbours * fitted, deleted))
+    # Condition on selection and the fitted tail offsets. A positive
+    # tail weight still varies with its own regional overlap estimate.
+    mass_se = _se(np.einsum("ik,ijk->ij", neighbours * applied, deleted))
     return ReadDependence(
         upper, pairs, exposure, dispersion, noise, join("local_covariance"),
         join("control"), join("control_se"), offset,

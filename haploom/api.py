@@ -1,6 +1,7 @@
 """Isolated execution and read-only result access from Python, without numerical imports."""
 
 import json
+import os
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -11,10 +12,7 @@ def load_settings(path):
     """Load and validate a Haploom TOML configuration or public inference package directory."""
     from .scenario import read_run_config
 
-    target = Path(path).expanduser().resolve()
-    if target.is_dir():
-        target = target / "inference.toml"
-    return read_run_config(target)
+    return read_run_config(path)
 
 
 class Results:
@@ -127,7 +125,7 @@ class Results:
     @contextmanager
     def assembly(self, contig, *, flags_only=False, budget=None, timeout_s=None):
         """Open a budgeted read-only assembled contig (or metadata-only identity flags)."""
-        from . import path_store, records, runs
+        from . import family_stage, path_store, runs
         from .resources import NodeBudget, _workload
 
         home = self.checkpoint_root
@@ -140,7 +138,7 @@ class Results:
                 runs._validate_code(state, state["reuse"], "assembly")
                 if "assembly" not in state["code"]:
                     raise ValueError(f"no committed assembly checkpoint for {contig!r}")
-                binding = records.payload_info(home/"relatedness"/"families")[0]
+                binding = family_stage.binding(home, state, "assembly")
                 path = path_store.path(home, state, contig)
                 key = path_store.key(state, contig, binding, state["assembly_options"])
                 info = path_store.info(path, key)
@@ -170,6 +168,11 @@ def run(source, *, output=None, checkpoints=None, cores=None, memory_limit=None,
     Stop at init, evidence, quality, relatedness, discovery or assembly. The
     last three estimate an outlier rate unless supplied explicitly.
 
+    Discovery and assembly reuse a committed joint fit for a selected
+    subset. Each assembly entry names its own output directory. A full
+    invocation publishes the combined tables. Use the report command
+    to gather completed subsets without fitting.
+
     Return the public command's JSON result as a dictionary. Only explicit
     in_process=True adopts the numerical policy in this interpreter. A
     caller with incompatible preloaded pools must use the default isolation.
@@ -197,8 +200,7 @@ def run(source, *, output=None, checkpoints=None, cores=None, memory_limit=None,
                        reuse_records=reuse_records, profile=profile, outlier_rate=outlier_rate,
                        feedback_rounds=feedback_rounds)
 
-    command = [sys.executable, "-P", str(Path(__file__).resolve().parents[1] / "bin" / "haploom"),
-               "run", str(Path(source).resolve())]
+    command = [sys.executable, "-P", "-m", "haploom", "run", str(Path(source).resolve())]
     for key, value in (("--output", output), ("--checkpoints", checkpoints), ("--cores", cores),
                        ("--memory-limit", memory_limit), ("--stop-after", stop_after), ("--lanes", lanes),
                        ("--outlier-rate", outlier_rate), ("--feedback-rounds", feedback_rounds),
@@ -211,9 +213,15 @@ def run(source, *, output=None, checkpoints=None, cores=None, memory_limit=None,
                            else [key, *value])
     if profile is not None:
         command.append("--profile" if profile else "--no-profile")
-    result = subprocess.run(command, text=True, capture_output=True)
+    # Execute the same importable package even when the caller changes
+    # directory. Never search the user's current directory for __main__.
+    root = str(Path(__file__).resolve().parents[1])
+    paths = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([root, *paths]))
+    result = subprocess.run(command, text=True, capture_output=True, env=env)
     if result.returncode:
-        error = {2: ValueError, 3: OSError, 4: MemoryError, 130: InterruptedError}
+        error = {2: ValueError, 3: OSError, 4: MemoryError, 5: TimeoutError,
+                 6: BlockingIOError, 130: InterruptedError}
         raise error.get(result.returncode, RuntimeError)(result.stderr.strip() or f"exit {result.returncode}")
     if result.stderr:
         sys.stderr.write(result.stderr)

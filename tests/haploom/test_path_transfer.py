@@ -1,5 +1,6 @@
 """Ordered chromosome evidence, tested by explicit tiny state enumeration."""
 
+from tests.haploom.bit_fixtures import ProbabilityRows
 from itertools import product
 from types import SimpleNamespace
 
@@ -14,7 +15,7 @@ def _near(actual, expected):
 
 
 def _panel(p, groups, keep, failure):
-    return SimpleNamespace(alt_probability=np.asarray(p), row_orientation=np.asarray(keep),
+    return ProbabilityRows(alt_probability=np.asarray(p), row_orientation=np.asarray(keep),
                            orientation_groups=np.asarray(groups), failure_probability=np.asarray(failure))
 
 

@@ -91,6 +91,35 @@ def test_full_posterior_cancellation_and_persistent_artefact(latent, unresolved)
     np.testing.assert_allclose(reverse[::-1], observed, **TOL)
 
 
+@pytest.mark.parametrize("size", [2, 3, 4, 63, 64, 65, 66, 101, 256])
+def test_sibling_cycle_has_the_declared_degree_without_duplicate_pairs(size):
+    pairs = [tuple(sorted(rate._siblings.py_func(rank, size))) for rank in range(rate._pairs(size))]
+    assert len(pairs) == len(set(pairs)) and all(0 <= i < j < size for i, j in pairs)
+    degree = min(size-1, rate._PARTNERS)
+    np.testing.assert_array_equal(np.bincount(np.ravel(pairs)), np.full(size, degree))
+    if degree == size-1:
+        assert set(pairs) == set(itertools.combinations(range(size), 2))
+
+
+def test_rate_partner_choice_survives_sample_and_allele_order_with_duplicates():
+    rng = np.random.default_rng(80651)
+    n, m = 71, 24
+    ll = rng.normal(size=(n, m, 3))
+    ll -= ll.max(axis=2, keepdims=True)
+    ll[2:8] = ll[0]
+    labels = np.arange(n)
+    forward = rate._members(labels, ll, None)
+    order = rng.permutation(n)
+    flip = rng.random(m) < .5
+    swap = ll[order].copy()
+    swap[:, flip] = swap[:, flip, ::-1]
+    changed = order[rate._members(labels, swap, flip)]
+    # These are reordered copies, not recomputed probabilities.
+    np.testing.assert_array_equal(ll[changed], ll[forward])
+    reverse = rate._members(labels, ll[:, ::-1], None)
+    np.testing.assert_array_equal(ll[reverse], ll[forward])
+
+
 def _fixture(count=3, *, one_visible=False, rates=5.):
     """Fixed public hypotheses. Independent gamete parity at the supplied rates."""
     rng = np.random.default_rng(82)

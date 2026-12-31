@@ -5,10 +5,8 @@ compute their probabilities. Sharing and library screens require complete
 sample rows and use the same checkpoint in the other direction.
 """
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
-from threading import Lock
-from time import monotonic
+from concurrent.futures import ThreadPoolExecutor, wait
+from itertools import islice
 
 import numpy as np
 
@@ -16,7 +14,7 @@ from . import records
 from .emissions import fit_read_tiles, sparse_bound, sparse_workspace
 from .evidence import Assessment, clean_weights, discovery_support, export_counts, site_support
 from .read_dependence import _edges, finish_dependence, read_margins, read_moments
-from .resources import _ordered, _workers
+from .resources import _Replies
 from .sample_quality import fit_library, merge_sites, private_sites, summarize_samples
 from .site_quality import (
     _CALIBRATION_SITES,
@@ -36,44 +34,81 @@ def _slices(length, width):
         yield slice(first, min(length, first + width))
 
 
-def _map_bounded(pool, fn, items, slots, timeout):
-    """Run fn over items with at most slots concurrent workers (including caller)."""
+def _map_bounded(pool, fn, items, slots, client, *, report=False):
+    """Supervise every admitted item. Work awaiting a slot has no deadline.
+
+    Observe failures immediately and return successes in input order.
+    Only progress on the running item can renew its own deadline. The
+    owner forwards that progress to the controller on the same pipe as
+    every other request, without concurrent sends from worker threads.
+    """
     items = list(items)
     if not items:
         return []
-    if slots <= 1 or len(items) == 1:
-        return [fn(item) for item in items]
-    workers = min(slots, len(items))
+    width = min(slots, len(items))
+    own = pool is None
+    if own:
+        pool = ThreadPoolExecutor(width)
+    replies = _Replies(client, timed=True, name="quality")
+    pending = {}
     results = [None] * len(items)
-    next_idx = iter(range(len(items)))
-    lock = Lock()
-
-    def run_lane():
-        while True:
-            with lock:
-                idx = next(next_idx, None)
-            if idx is None:
-                return
-            results[idx] = fn(items[idx])
-
-    deadline = monotonic() + timeout
-    futures = [pool.submit(run_lane) for _ in range(workers - 1)]
+    next_item = 0
     try:
-        run_lane()
-        for future in futures:
-            if not future.cancel():
-                future.result(timeout=max(0., deadline - monotonic()))
-    except BaseException:
-        for future in futures:
-            future.cancel()
-        for future in futures:
-            if not future.cancelled():
-                try:
-                    future.result(timeout=max(0., min(2., deadline - monotonic())))
-                except BaseException:
-                    pass
+        while pending or next_item < len(items):
+            while next_item < len(items) and len(pending) < width:
+                task = replies.submit(pool, fn, items[next_item], report=report)
+                pending[task] = next_item
+                next_item += 1
+            finished = replies.receive()
+            results[pending.pop(finished)] = finished.result()
+            client.progress()
+        return results
+    except BaseException as error:
+        replies.drain(pending, error)
         raise
-    return results
+    finally:
+        if own:
+            pool.shutdown(wait=not pending, cancel_futures=True)
+
+
+def _solvers(client, pool, fn, specs, scratch, parts):
+    """Share a bounded helper team across optimizers, including the first.
+
+    Each extra optimizer owns all of its term storage. A helper writes
+    just a slice of it and needs one private prefix table. Never wait
+    for a nested task in the same pool that is running its owner.
+    """
+    with client.expand(len(specs), scratch) as fits, client.expand(
+            1 + fits*(parts-1), 2 << 20) as team:
+        helpers = ThreadPoolExecutor(team-1) if team > 1 else None
+
+        def run(spec, advance):
+            def evaluate(score, spans):
+                if helpers is None:
+                    for span in spans:
+                        score(span)
+                else:
+                    replies = []
+                    # This supervised fit owns the helpers, including
+                    # on failure. Keep its lease until all slices stop.
+                    try:
+                        replies.extend(helpers.submit(score, row) for row in spans[1:])
+                        score(spans[0])
+                        for reply in replies:
+                            reply.result()
+                    except BaseException:
+                        for reply in replies:
+                            reply.cancel()
+                        wait([reply for reply in replies if not reply.cancelled()])
+                        raise
+                advance()
+            return fn(spec, evaluate)
+
+        try:
+            return _map_bounded(pool, run, specs, fits, client, report=True)
+        finally:
+            if helpers is not None:
+                helpers.shutdown(wait=False, cancel_futures=True)
 
 
 def switches(quality):
@@ -179,9 +214,29 @@ def _height(length, samples, room, sample):
     return min(records._ROWS, samples, max(1, (room - scratch) // max(8 * length, 1)))
 
 
+def _tiles(pool, client, fn, items, scratch, *, owned=False):
+    """Borrow a new team for each bounded wave of independent tiles.
+
+    Items contain only axis slices. Decode a tile after admission, then
+    consume its output in order while the same grant is held. The read
+    calibration already holds its first tile in the outer fit lease.
+    """
+    items = iter(items)
+    while batch := list(islice(items, client.maximum)):
+        first = 0
+        while first < len(batch):
+            width = len(batch)-first
+            lease = (client.expand(width, scratch) if owned else
+                     client.setup(width, workspace=scratch, extra_slot_bytes=scratch))
+            with lease as slots:
+                stop = first + slots
+                yield from _map_bounded(pool, fn, batch[first:stop], slots, client)
+                first = stop
+
+
 def _marker_batches(pool, client, work, n, count, width):
     scratch = (2 << 20) + 384 * n * min(count, width)
-    return _ordered(pool, client, work, _slices(count, width), scratch)
+    return _tiles(pool, client, work, _slices(count, width), scratch)
 
 
 def _row_bytes(length, height, sample):
@@ -215,19 +270,23 @@ def _work(reader, bp, pool, client):
             size = group.stop - group.start
             data = np.empty((size, length, 2), np.int32)
 
-            def decode(worker):
-                for start in range(worker * records._COLS, length, slots * records._COLS):
-                    part = slice(start, min(start + records._COLS, length))
-                    data[:, part] = reader.read("ad", samples=group, sites=part)
+            def decode(part):
+                data[:, part] = reader.read("ad", samples=group, sites=part)
 
-            _map_bounded(pool, decode, range(slots), slots, client.timeout)
+            _map_bounded(pool, decode, _slices(length, records._COLS), slots, client)
             data.flags.writeable = False
 
             def work(part):
                 span = slice(group.start + part.start, group.start + part.stop)
                 return span, fn(span, data[part])
 
-            return _map_bounded(pool, work, _slices(size, (size+slots-1)//slots), slots, client.timeout)
+            # A long chromosome still reports progress with one slot.
+            batch = min((size+slots-1)//slots, max(1, records._ROWS * records._COLS // max(1, length)))
+            # Margins return chromosome-sized arrays. Consume each wave
+            # before computing another one under the same reservation.
+            todo = iter(_slices(size, batch))
+            while wave := list(islice(todo, slots)):
+                yield from _map_bounded(pool, work, wave, slots, client)
 
         for group in _slices(n, height):
             size = group.stop - group.start
@@ -264,7 +323,7 @@ def resident(samples, length, span):
     return 208 * length + 512 * _sign_windows(length, span) + samples * (8192 + 512 * len(_edges(span)))
 
 
-def workspace(samples, length, span, room, options):
+def workspace(samples, length, span, room, options, deep_cells):
     """Index and map are separate. Account for each phase's largest buffer."""
     retained = resident(samples, length, span)
     if options is None:
@@ -276,9 +335,9 @@ def workspace(samples, length, span, room, options):
     width = _width(samples, room)
     marker = (2 << 20) + 384 * samples * min(width, length)
     row = _row_bytes(length, _height(length, samples, room, sample), sample)
-    # One distinct sparse pair per observed cell is a conservative bound.
-    # Only actual occupied bins are charged in the calibration pass.
-    peak = ((2 << 20) + sparse_bound(samples, length) + 384 * samples
+    # Only deep cells can add sparse keys. Calibration later measures
+    # distinct pairs after filtering, so this is an admission bound.
+    peak = ((2 << 20) + sparse_bound(deep_cells) + 384 * samples
             + _SIGN_SCRATCH * _sign_windows(length, span)) if options["read_calibration"] else 0
     return retained, max(marker, row), peak
 
@@ -318,66 +377,71 @@ def analyze(reader, client, options, count, *, pool=None):
     n = len(reader.samples)
     with client.setup():
         bp = reader.read("positions_bp")
-    pool_ctx = (
-        nullcontext(pool)
-        if pool is not None
-        else _workers(client, ThreadPoolExecutor(max(1, client.maximum)))
-    )
-    with pool_ctx as active_pool:
-        tiles, rows, width = _work(reader, bp, active_pool, client)
-        site, libraries, sharing, extra = _screen(reader, bp, tiles, rows, options, client)
-        with client.setup():
-            clean = clean_weights(libraries, n)
-            kept = np.flatnonzero(site.kept)
-            selected = bp[kept]
-            span = (int(selected[0]), int(selected[-1])) if len(kept) else (1, 1)
-            # A fold must span at least the estimated dependence reach when
-            # the physical input supports more than one such stretch.
-            reach = int(sharing.reach_bp.max(initial=0)) if sharing is not None else 0
-            fold = max(1_000_000, reach)
+    tiles, rows, width = _work(reader, bp, pool, client)
+    site, libraries, sharing, extra = _screen(reader, bp, tiles, rows, options, client)
+    with client.setup():
+        clean = clean_weights(libraries, n)
+        kept = np.flatnonzero(site.kept)
+        selected = bp[kept]
+        span = (int(selected[0]), int(selected[-1])) if len(kept) else (1, 1)
+        # A fold must span at least the estimated dependence reach when
+        # the physical input supports more than one such stretch.
+        reach = int(sharing.reach_bp.max(initial=0)) if sharing is not None else 0
+        fold = max(1_000_000, reach)
 
-        # High-depth entries are known only after scanning passing rows.
-        # Reduce tile width first. Never wait behind other retained fits
-        # for a working set larger than could fit even after workers drain.
-        if options["read_calibration"]:
-            extra = min(extra, sparse_bound(n, len(kept)))
-            extra += _SIGN_SCRATCH * _sign_windows(len(kept), span[1]-span[0])
-        if extra:
-            room = client.limit - client.held
-            if room - extra < (2 << 20) + 384 * n * min(1, len(kept)):
-                raise MemoryError("insufficient space for high-depth calibration, use more RAM")
-            # A later, smaller reader may currently occupy the space.
-            # Narrow the tile and let setup wait for that reader to drain.
-            width = _width(n, min(client.room_after_drain(), room) - extra)
+    # High-depth entries are known only after scanning passing rows.
+    # Reduce tile width first. Never wait behind other retained fits
+    # for a working set larger than could fit even after workers drain.
+    if options["read_calibration"]:
+        extra = min(extra, sparse_bound(n * len(kept)))
+        extra += _SIGN_SCRATCH * _sign_windows(len(kept), span[1]-span[0])
+    if extra:
+        room = client.limit - client.held
+        if room - extra < (2 << 20) + 384 * n * min(1, len(kept)):
+            raise MemoryError("insufficient space for high-depth calibration, use more RAM")
+        # A later, smaller reader may currently occupy the space.
+        # Narrow the tile and let setup wait for that reader to drain.
+        width = _width(n, min(client.room_after_drain(), room) - extra)
 
-        def map_fits(fn, specs, extra_bytes):
-            with client.expand(len(specs), extra_bytes) as slots:
-                return _map_bounded(active_pool, fn, specs, slots, client.timeout)
+    def map_fits(fn, specs, extra_bytes, parts):
+        return _solvers(client, pool, fn, specs, extra_bytes, parts)
 
-        def batches():
-            for span in _slices(len(kept), width):
-                yield reader.read("ad", sites=kept[span]), selected[span]
+    def batches():
+        for span in _slices(len(kept), width):
+            yield kept[span], selected[span]
 
-        with client.setup(workspace=(2 << 20) + extra + 384*n*min(width, len(kept))):
-            bases = reader.read("ref", sites=kept), reader.read("alt", sites=kept)
-            fit = fit_read_tiles(batches, n, read_calibration=options["read_calibration"],
-                                 fold_bp=fold, span=span, map_fits=map_fits, alleles=bases)
-            coding = fit.coding(*bases, selected)
-            active_weight = clean[np.asarray(fit.diagnostics["covered_samples"], bool)].sum()
-            depth = np.empty(len(kept), np.int64)
-            observed_samples = np.empty(len(kept), np.int64)
-            information = np.empty(len(kept))
-            frequencies = np.empty((len(kept), 3))
+    # Ordered replies retain their grants through reduction. The first
+    # tile uses the owner lease. Every other tile borrows from this node.
+    tile = (2 << 20) + 384*n*min(width, len(kept))
 
-        def support(span, ad):
-            return site_support(ad, fit, clean, active_weight, coding=coding[span],
-                                extra_weight=site.weights(kept[span]))
+    def map_tiles(fn, items):
+        def read(item):
+            sites, *axes = item
+            return fn((reader.read("ad", sites=sites), *axes))
 
-        for where, result in tiles(support, kept):
-            depth[where], information[where], frequencies[where], observed_samples[where] = result
-        export = _export(site, bp, reader, clean, tiles, count, client)
-        with client.setup():
-            discovery, information = discovery_support(depth, information)
-            gaps, uncovered = _gaps(reader, kept)
-            return Assessment(reader.input_id, reader.contig, reader.samples, bp, site, libraries, sharing, fit, kept,
-                              gaps, uncovered, discovery, depth, observed_samples, information, frequencies, *export)
+        return _tiles(pool, client, read, items, tile, owned=True)
+
+    with client.setup(workspace=extra + tile):
+        bases = reader.read("ref", sites=kept), reader.read("alt", sites=kept)
+        fit = fit_read_tiles(batches, n, read_calibration=options["read_calibration"],
+                             fold_bp=fold, span=span, map_fits=map_fits, alleles=bases,
+                             map_tiles=map_tiles)
+        coding = fit.coding(*bases, selected)
+        active_weight = clean[np.asarray(fit.diagnostics["covered_samples"], bool)].sum()
+        depth = np.empty(len(kept), np.int64)
+        observed_samples = np.empty(len(kept), np.int64)
+        information = np.empty(len(kept))
+        frequencies = np.empty((len(kept), 3))
+
+    def support(span, ad):
+        return site_support(ad, fit, clean, active_weight, coding=coding[span],
+                            extra_weight=site.weights(kept[span]))
+
+    for where, result in tiles(support, kept):
+        depth[where], information[where], frequencies[where], observed_samples[where] = result
+    export = _export(site, bp, reader, clean, tiles, count, client)
+    with client.setup():
+        discovery, information = discovery_support(depth, information)
+        gaps, uncovered = _gaps(reader, kept)
+        return Assessment(reader.input_id, reader.contig, reader.samples, bp, site, libraries, sharing, fit, kept,
+                          gaps, uncovered, discovery, depth, observed_samples, information, frequencies, *export)

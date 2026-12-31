@@ -190,9 +190,12 @@ def test_csi_density_uses_the_stored_axis_but_never_clips_a_sparse_tail(tmp_path
         tabix_compress(str(source), str(path))
     bcftools.index("--csi", str(path))
     lengths = {"y": 400_000_000, "x": 4_000_000}
-    weights, anchors = indexed_layout(path, lengths, path.stat().st_size, 16)
+    weights, anchors, records = indexed_layout(path, lengths, path.stat().st_size, 16)
+    assert records["x"] == 32769 and records["y"] == 1
+    demand, _, slots = staging._layout(path, lengths, ("x",), 76, 64)
+    assert demand["x"] >= 513 and slots * lengths["x"].bit_length() >= 513
     assert weights["x"] > weights["y"] and len(anchors["x"]) >= 8
-    spans = list(staging._pieces([("x", 1200)], lengths, weights, sum(weights.values()), anchors, 16, 4))
+    spans = list(staging._pieces([("x", 1200)], lengths, {"x": 16}, anchors, 4))
     assert spans[0][1] == 1200 and spans[-1][2:] == (lengths["x"], True)
     assert all(a[2] + 1 == b[1] and not a[3] for a, b in zip(spans[:-1], spans[1:], strict=True))
     assert sum(start <= 32768 for _, start, _, _ in spans) >= 8
@@ -207,11 +210,98 @@ sys.path.insert(0, str(base))
 from haploom.api import run
 from haploom.runs import copy_run, status
 x = run(base / "docs/examples/observed.toml", output="job", cores=2, exclude=["chr2"])
-assert x["included"] == ["chr1"] and x["written"] == {"chr2": 2, "chr1": 4}
+assert x["included"] == ["chr1"] and x["written"] == {"chr1": 4}
 assert run("job", cores=1)["written"] == {}
+# Explicitly staging the excluded chromosome still supports an isolated copy.
+assert run("job", cores=1, contigs=["chr2"], stop_after="evidence")["written"] == {"chr2": 2}
 copy_run("job", "copy", contigs=["chr2"])
 assert status("copy")["included"] == ["chr2","chr1"]
 assert run("copy", cores=1)["written"] == {"chr1": 4}
 """
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH" and not k.startswith(("SLURM_", "NODEQ_"))}
     subprocess.run([sys.executable, "-P", "-c", code, str(ROOT)], env=env, cwd=tmp_path, check=True, timeout=60)
+
+@pytest.mark.parametrize("binary", [True, False])
+def test_export_seeks_unobserved_sites_and_skips_intervening_depths(tmp_path, monkeypatch, binary):
+    raw = tmp_path / "sparse.vcf"
+    with raw.open("w") as f:
+        print("##fileformat=VCFv4.3", "##contig=<ID=x,length=1000001>",
+              '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Depth">',
+              '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+              "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB", sep="\n", file=f)
+        for i in range(101):
+            values = "1/1:.\t0/1:." if i in (0, 99, 100) else "0/1:3,2\t0/0:2,0"
+            print(f"x\t{i * 10000 + 1}\t.\tA\tT\t.\tPASS\t.\tGT:AD\t{values}", file=f)
+    path = tmp_path / ("sparse.bcf" if binary else "sparse.vcf.gz")
+    if binary:
+        bcftools.view("-Ob", "-o", str(path), str(raw), catch_stdout=False)
+    else:
+        tabix_compress(str(raw), str(path))
+    bcftools.index("--csi", str(path))
+    decode = variants._depths
+    visited = []
+
+    def count(record, n):
+        visited.append(record.start + 1)
+        return decode(record, n)
+
+    monkeypatch.setattr(variants, "_depths", count)
+    bp = np.array([1, 990001, 1000001])
+    with variants.export_counter(path) as lookup:
+        tallies = lookup("x", bp, ["A"])
+        np.testing.assert_array_equal(visited, bp)
+        np.testing.assert_array_equal(tallies.alt, [2, 2, 2])
+        np.testing.assert_array_equal(tallies.source, ["GT"]*3)
+        near = lookup("x", np.array([10001]), ["A"])
+        assert near.ref[0] == 3 and near.source[0] == "AD"
+
+
+def test_later_range_failure_precedes_a_slow_earlier_reply():
+    from concurrent.futures import Future
+    from haploom.resources import _workload
+
+    class Slot:
+        def __init__(self, error):
+            self.future = Future()
+            if error:
+                self.future.set_exception(ValueError("second interval AD"))
+
+        def submit(self, function, *args):
+            return self.future
+
+    # No successful reply can be published before the first interval.
+    # A bad later interval must surface immediately, not a head timeout.
+    budget = NodeBudget(2, 64 << 20, resident_bytes=0)
+    ranges = [("x", 1, 5, False), ("x", 6, 10, True)]
+    with _workload(budget, 2, budget.capacity, .5) as client:
+        with pytest.raises(ValueError, match="second interval AD"):
+            list(staging._packets([Slot(False), Slot(True)], ranges, 4, client, 1 << 20))
+    assert budget.snapshot().cpus == 0
+
+
+def test_continuations_do_not_renew_a_silent_interval(monkeypatch):
+    from concurrent.futures import Future
+    from haploom import resources
+
+    now = [0.]
+    monkeypatch.setattr(resources, "monotonic", lambda: now[0])
+
+    class Reader:
+        def submit(self, fn, contig, begin, end):
+            reply = Future()
+            if begin <= 32:
+                now[0] += .3
+                reply.set_result((os.getpid(), [(None, 0, begin)]))
+            return reply
+
+    node = NodeBudget(2, 64 << 20, resident_bytes=0)
+    with resources._workload(node, 2, node.capacity, 1.) as client:
+        assert client.reserve_pool(2, 1 << 20, 4096)
+        ranges = [("x", 1, 32, False), ("x", 33, 56, True)]
+        seen = []
+        with pytest.raises(TimeoutError, match="ordered task"):
+            for row in staging._packets([Reader(), Reader()], ranges, 1, client, 4096):
+                seen.append(row[3])
+                assert len(seen) < 8
+        assert seen == [1, 2, 3, 4]
+    assert node.snapshot().cpus == node.snapshot().reserved_bytes == 0

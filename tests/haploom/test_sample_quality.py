@@ -162,9 +162,11 @@ def test_conditional_error_fit_matches_explicit_class_probabilities():
     region = np.array([0, 0, 0, 3, 3, 4, 4, 4], dtype=np.int8)
     count = np.array([100., 7.5, 20., 31., 5.5, 55., 6., 1.])
     log_choose = binom.logpmf(k, d, .5) + d*np.log(2)
-    fitted = sq._fit_null(d, k, region, count, log_choose, 12, .01, .02)
+    fitted = sq._fit_null(d, k, region, count, log_choose, 12, .02)
     artefact = np.full(16, .01)
-    error, het, last = .01, .01, -np.inf
+    # Independent weighted median via half-observation units.
+    values = np.repeat((k+.5)/(d+1.), (2*count).astype(int))
+    error, het, last = min(.02, np.sort(values)[(len(values)-1)//2]), .01, -np.inf
     heterozygote = betabinom.pmf(k, d, 12, 12)
     for _step in range(1, 2049):
         u = artefact[region]
@@ -186,7 +188,7 @@ def test_conditional_error_fit_matches_explicit_class_probabilities():
     assert_allclose(fitted.mass, likelihood, **TOLERANCE)
 
     # A fitted zero error still gives finite mass to k=0.
-    zero = sq._fit_null(d, np.zeros_like(k), region, count, np.zeros_like(count), 12, 0., .02)
+    zero = sq._fit_null(d, np.zeros_like(k), region, count, np.zeros_like(count), 12, .02)
     assert zero.converged and np.all(np.isfinite(zero.mass)) and np.all(zero.mass > 0.)
     assert_allclose(zero.error, 0., **TOLERANCE)
 
@@ -207,6 +209,23 @@ def test_detection_limits_include_absent_private_source_and_deep_counts():
         assert row.related_capped and not row.divergent_capped
         assert row.divergent_limit < row.related_limit
         assert row.eligible == len(bp)
+
+
+def test_deep_clean_library_pooled_with_noisier_peers():
+    sites = 1024
+    rng = np.random.default_rng(4982)
+    ad = np.empty((16, sites, 2), np.int32)
+    ad[1:, :, 1] = rng.binomial(12, .05, (15, sites))
+    ad[1:, :, 0] = 12-ad[1:, :, 1]
+    ad[0, :, 1] = rng.binomial(2000, .001, sites)
+    ad[0, :, 0] = 2000-ad[0, :, 1]
+    mask = np.ones(sites, bool)
+    panel = sq.private_sites(ad, mask, error=.05)
+    row = sq.fit_library(ad[0], 1+100*np.arange(sites), panel, row=0, error=.05, balance=(.35,.65))
+    # About two million independent reads at an error of one in 1000.
+    # The broad tolerance separates sampling variation from the artefact fit.
+    assert row.converged and row.artefact_share < .05 and row.score < row.threshold
+    assert abs(row.error_fit-.001) < .0002
 
 
 def test_intermediate_counts_are_not_private_heterozygotes_at_high_depth():

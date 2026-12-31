@@ -17,7 +17,7 @@ from time import monotonic
 import numpy as np
 
 from . import records
-from .resources import _workers, _workload
+from .resources import _Replies, _workers, _workload
 
 _PAIRS = ("missing_pairs", "partial_pairs", "zero_pairs")
 _MAP = ("span_morgans", "zero_intervals", "fallback_bp")
@@ -225,6 +225,7 @@ def _ordered(products, plans, client, verify, render_sites):
         name = next(names, None)
         samples = reader = None
         pending = deque()
+        replies = _Replies(client, timed=True)
         deadline = monotonic() + client.timeout
         while name is not None or pending:
             while name is not None and len(pending) < client.maximum:
@@ -252,24 +253,25 @@ def _ordered(products, plans, client, verify, render_sites):
                 future = None
                 stop = min(i + batch, reader.tile_count)
                 if reader.tile_count:
-                    future = pool.submit(_batch, reader, i, stop, verify, render_sites)
+                    future = replies.submit(pool, _batch, reader, i, stop, verify, render_sites)
                 i = stop
                 close = live if i >= reader.tile_count else None
-                pending.append((reader, future, size, held, close, needed, monotonic() + client.timeout))
+                pending.append((reader, future, size, held, close, needed))
                 del future
                 if close:
                     name = next(names, None)
                     reader = None
             if pending:
-                yield from _consume(pending, client)
+                client.clear_request()
+                yield from _consume(pending, client, replies)
                 deadline = monotonic() + client.timeout
             elif name is not None:
-                client.wait(deadline)
+                client.wait_for_slot(deadline)
 
 
-def _consume(pending, client):
-    reader, future, size, held, close, needed, until = pending.popleft()
-    results = (None,) if future is None else future.result(timeout=max(0., until - monotonic()))
+def _consume(pending, client, replies):
+    reader, future, size, held, close, needed = pending.popleft()
+    results = (None,) if future is None else replies.result(future)
     # The caller must not keep this index alive after its grant is
     # returned, even during an empty or verification-only iteration.
     for result in results:
@@ -392,7 +394,7 @@ def _render(products, root, budget, *, threads=None, timeout_s):
                 raise MemoryError("insufficient memory for observation report")
         deadline = monotonic() + client.timeout
         while not client.reserve(base, workspace):
-            client.wait(deadline)
+            client.wait_for_slot(deadline)
         with client.setup():
             identity = _identity(products)
             previous = _previous(root, identity)

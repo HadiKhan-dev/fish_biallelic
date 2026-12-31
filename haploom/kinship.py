@@ -6,12 +6,15 @@ Parent slots do not establish biological identity or direction.
 """
 
 import math
+from copy import copy
 from dataclasses import dataclass
+from functools import partial
+from itertools import chain
 from hashlib import blake2b
 
 import numpy as np
 
-from .family_model import FamilyModel
+from .family_model import _CLASS_BYTES, _TILE_BYTES, FamilyModel, FamilySteps, site_bytes
 
 # Margins in nats. Numerical ties cannot determine a placement. The
 # sweep limit bounds work, never the size of a family.
@@ -19,14 +22,42 @@ _TOL = 1e-6
 _SWEEPS = 30
 
 
-def batch_limit(classes):
+def transfer_space(samples):
+    """One sweep, bounded by the size of a contraction tile."""
+    return min(_TILE_BYTES, 8*samples*samples)
+
+
+def batch_limit(classes, *, linked=True):
     """Keep full rows together, bounded by query descriptors and class combinations.
 
-    At 320 samples and 100 sites, 1,024 queries leave almost every
-    contraction with one or two tiles. Target up to 16,384 comparisons
-    or 2 MiB of half-sib class terms. A complete choice row can be wider.
+    Use the 2 MiB class-table budget for every population count.
+    A separate row cap repeated the same member gathers at large N.
+    A complete choice row can still be wider.
     """
-    return min(1 << 14, (2 << 20) // (8 * classes**3))
+    return _CLASS_BYTES // (8 * classes**(2 + int(linked)))
+
+
+def pair_stripe(n, classes):
+    """Complete rows under one tile allowance, at least one full tile side."""
+    return min(n, max(math.isqrt(batch_limit(classes)), _TILE_BYTES//(10*max(1, n))))
+
+
+def offer_space(n, states, classes, count=None):
+    """One complete comparison job, including both contraction and row reduction.
+
+    Two identifier axes, validity masks, class tables, offer gains and
+    update indices can coexist with a single full site tile. A linked
+    comparison has three class axes but always fits its smaller batch.
+    """
+    if n*n <= batch_limit(classes):
+        return 0
+    # The owner admits a full batch. Extra lanes only need the
+    # chosen tile. Two offers per sample may refill a vacated family.
+    limit = n*n if count is None else min(count, n*n)
+    queries = max(min(limit, batch_limit(classes, linked=False)), 2*n)
+    tables = 8*classes**2*max(queries, min(limit, batch_limit(classes))*classes)
+    tile = max(_CLASS_BYTES, site_bytes(2*n, 2*n, n, states, classes))
+    return tile + 3*tables + 320*queries + 256*n + 8192
 
 
 @dataclass(frozen=True)
@@ -48,6 +79,16 @@ class FamilyFit:
     slot_class_probability: np.ndarray
 
 
+def profile_key(row, flip):
+    """Numerical evidence in a fixed base order, independent of sample IDs."""
+    v = row.round(10) + 0.
+    if flip is not None:
+        v[flip] = v[flip, ::-1]
+    forward = blake2b(v, digest_size=16).digest()
+    reverse = blake2b(v[::-1].copy(), digest_size=16).digest()
+    return round(float(np.ptp(v, axis=1).sum()), 8), min(forward, reverse), forward
+
+
 def _content(loggl, allele_flip):
     """Order by informativeness then by the full nucleotide-oriented profile.
 
@@ -61,14 +102,9 @@ def _content(loggl, allele_flip):
     if flip.shape != (loggl.shape[1],):
         raise ValueError("expected one allele orientation per family site")
     for i, row in enumerate(loggl):
-        v = row.round(10) + 0.
-        v[flip] = v[flip, ::-1]
-        # Fingerprint rows in linear space. Reflection changes only the
-        # final tie between exact mirror profiles on symmetric maps.
-        forward = blake2b(v, digest_size=16).digest()
-        reverse = blake2b(v[::-1].copy(), digest_size=16).digest()
-        profiles.setdefault(forward, []).append(i)
-        keys.append((round(float(np.ptp(v, axis=1).sum()), 8), min(forward, reverse), forward))
+        key = profile_key(row, flip)
+        profiles.setdefault(key[-1], []).append(i)
+        keys.append(key)
     order = np.array(sorted(range(len(keys)), key=keys.__getitem__, reverse=True), dtype=np.int64)
     unique = np.zeros(len(order), bool)
     for group in profiles.values():
@@ -138,31 +174,161 @@ def _runs(indices):
 
 
 class _Partition:
-    def __init__(self, model, order, unique, of, parents):
+    def __init__(self, model, order, unique, of, parents, *, prior=None):
         self.model, self.order, self.unique = model, order, unique
         n = self.n = model.samples
         self.penalty = math.log(max(n, 1))
         self.of, self.parents = of, parents
         self.live = np.fromiter(dict.fromkeys(of[order]), np.int64)
         self.size = np.bincount(of, minlength=n)
+        # Ewens partition weights with concentration N. A new child
+        # gets one seat per existing sibling, versus N for a new
+        # family. Prior odds of a particular pair sharing a family
+        # are 1:N. The normalizer depends only on the fixed roster.
+        self.bonus = np.zeros(n+1)
+        self.bonus[1:] = self.penalty
+        self.bonus[2:] += np.log(np.arange(1, n)).cumsum()
+        self.counts = np.r_[np.ones(n, np.int64), self.size, 0]
         groups = [[] for _ in range(n)]
         for x in order:
             groups[of[x]].append(x)
         self.groups = tuple(tuple(groups[f]) for f in self.live)
+        # Offers depend on these ordered members and sampled slots.
+        # Remember two negative results per family, never a pair table.
+        self.keys = [(group, *parents[f]) for f, group in zip(self.live, self.groups, strict=True)]
+        self.latent = (parents < 0).all(axis=1)
+        self.known = np.zeros(n, bool)
+        self.closed = np.zeros((n, 2), bool)
+        if prior is not None:
+            for f, key in zip(self.live, self.keys, strict=True):
+                if key in prior:
+                    self.known[f] = True
+                    self.closed[f] = prior[key]
         for f, members in zip(self.live, self.groups, strict=True):
             model.set_family(f, members)
-        self.blocked = np.zeros((n, n), bool)
-        self.reaches = np.zeros_like(self.blocked)
+        self.position = np.empty(n, dtype=int)
+        self.position[self.live] = np.arange(len(self.live))
+        # At most two sampled parents per live group. Keep adjacency
+        # lists, then form reachability only for the current offer tile.
+        self.children = [[] for _ in range(n)]
+        self.downstream = [[] for _ in range(n)]
         for f in self.live:
-            upstream = _ancestors(of, parents, f)
-            self.blocked[f, upstream] = True
-            self.reaches[f, of[upstream]] = True
+            for p in self.parents[f]:
+                if p >= 0:
+                    self.children[p].append(f)
+                    self.downstream[self.of[p]].append(f)
+        # A singleton with no sampled slots can only merge, already
+        # tested with its half-sibling competitor. Cache no other rows
+        # for that sample until it can move.
+        self.mobile = (self.size > 1) | (self.parents[:, 0] >= 0)
+        self.movers = order[self.mobile[of[order]]]
+        self.column = np.full(n, -1, np.int64)
+        self.column[self.movers] = np.arange(len(self.movers))
         self.ll = self.scores(0)
 
-    def _batches(self, rows, columns):
-        step = max(1, batch_limit(len(self.model.laws.latent)) // max(1, len(columns)))
-        for i in range(0, len(rows), step):
-            yield rows[i:i + step]
+    def rejections(self):
+        """Publish only after the complete offer roster has been scored."""
+        return dict(zip(self.keys, self.closed[self.live], strict=True))
+
+    def _descendants(self, rows, *, individuals=False, both=False):
+        """Groups that cannot accept this sample or this entire family."""
+        mask = np.zeros((len(rows), len(self.live)), bool)
+        edges = self.children if individuals else self.downstream
+        for out, i in zip(mask, rows, strict=True):
+            visit = edges[i].copy()
+            while visit:
+                f = visit.pop()
+                j = self.position[f]
+                if not out[j]:
+                    out[j] = True
+                    visit.extend(self.downstream[f])
+            if both:
+                # A union must also exclude ancestors of the first group.
+                above = _ancestors(self.of, self.parents, i)
+                out[self.position[self.of[above]]] = True
+        return mask
+
+    def _schedule(self, work, cap):
+        """Spend a grant on batches or on the sites within a single batch.
+
+        A large matrix of offers is independent along both axes. Score
+        whole tiles in workers, avoiding one full class table per site
+        worker and one barrier per tile. A small matrix already fits a
+        single batch, so its existing site workers can use the grant.
+        """
+        model = self.model
+        lanes = getattr(model.map_jobs, "workers", 1) if work > cap else 1
+        if lanes <= 1:
+            return 1, lambda compute, items, count: map(partial(compute, self), items)
+
+        # The roster and immutable site cache are shared until the
+        # ordered reduction drains. Only the mapper is different.
+        view = copy(self)
+        view.model = copy(model)
+        # A tile can cover a long genome. Stay in this worker while
+        # each completed site chunk renews the tile's own deadline.
+        view.model.map_jobs = getattr(model.map_jobs, "within", None)
+        classes, _, states = model.laws.latent.shape
+
+        def distribute(compute, items, count):
+            scratch = offer_space(self.n, states, classes, count)
+            return model._map(partial(compute, view), items, scratch)
+
+        return lanes, distribute
+
+    def _batches(self, rows, columns, compute):
+        width = max(1, len(columns), len(self.live))
+        cap = batch_limit(len(self.model.laws.latent), linked=False)
+        lanes, distribute = self._schedule(len(rows)*width, cap)
+        step = max(1, min(cap//width, (len(rows)+lanes-1)//lanes))
+        batches = (rows[i:i+step] for i in range(0, len(rows), step))
+        return distribute(compute, batches, step*width)
+
+    def _pairs(self, live, score, *, merging=False):
+        """Score each upper triangle tile once. Reduce in complete row order."""
+        n = len(live)
+        cap = batch_limit(len(self.model.laws.latent))
+        lanes, distribute = self._schedule(n*n, cap)
+        # A triangle contains about half a square. Two waves balance
+        # the short diagonal and edge jobs, within the class table cap.
+        side = math.isqrt(cap)
+        if lanes > 1:
+            side = min(side, 1 + math.isqrt((n*n-1)//(4*lanes)))
+
+        def tiles(first, stop):
+            for start in range(first, stop, side):
+                rows = np.arange(start, min(stop, start+side))
+                blocked = self._descendants(live[rows], both=True) if merging else None
+                for j in range(start, n, side):
+                    cols = np.arange(j, min(n, j+side))
+                    valid = rows[:, None] < cols
+                    if blocked is not None:
+                        valid &= ~blocked[:, j:j+len(cols)]
+                        # Only unchanged, wholly latent pairs can reuse
+                        # a negative comparison from an earlier sweep.
+                        target = live[cols]
+                        valid &= ~(self.closed[live[rows], 0, None]
+                                   & (self.known[target] & self.latent[target]))
+                    r, c = np.nonzero(valid)
+                    if len(r):
+                        yield start+r, j+c
+
+        def evaluate(part, task):
+            i, j = task
+            return i, j, score(part, live[i], live[j])
+
+        # Finish a stripe before publishing its links. No borrowed tile
+        # can hold RAM needed for the output of the preceding stripe.
+        height = pair_stripe(n, len(self.model.laws.latent))
+        if not height:
+            return
+        stripe = np.empty((height, n))
+        for start in range(0, n-1, height):
+            end = min(n, start+height)
+            stripe.fill(-np.inf)
+            for i, j, gain in distribute(evaluate, tiles(start, end), side*side):
+                stripe[i-start, j] = gain
+            yield live[start:end], stripe[:end-start]
 
     def _value(self, base, change=-1, sign=1, slots=(-1, -1), unit=0):
         """Full-data search prior. A unit vote compares likelihoods alone.
@@ -174,7 +340,10 @@ class _Partition:
         evidence = self.model.score(base, change, sign, slots, unit)
         if unit:
             return evidence
-        return evidence - self.penalty * np.count_nonzero(np.asarray(slots) >= 0, axis=-1)
+        # -1 indexes the zero adjustment. Samples have size one.
+        count = self.counts[base] + sign*self.counts[change]
+        return (evidence + self.bonus[count]
+                - self.penalty * np.count_nonzero(np.asarray(slots) >= 0, axis=-1))
 
     def scores(self, unit):
         ll = np.zeros(self.n)
@@ -189,97 +358,130 @@ class _Partition:
         samples = np.r_[self.order[::-1], -1]
         rank = np.empty(n+1, dtype=np.int64)
         rank[samples] = np.r_[np.arange(n), -1]
-        cursor = 0
-        for block in self._batches(live, live):
-            first, second = np.nonzero(np.arange(cursor, cursor + len(block))[:, None] < np.arange(len(live)))
-            cursor += len(block)
-            f, g = block[first], live[second]
-            # A union must retain all distinct sequenced parents.
+
+        def parents(f, g):
             named = np.sort(rank[np.column_stack((slots[f], slots[g]))], axis=1)
             named[:, :-1][np.diff(named, axis=1) == 0] = -1
             named.sort(axis=1)
-            valid = (named[:, 1] < 0) & ~self.reaches[f, g] & ~self.reaches[g, f]
-            i, f, g, pair = first[valid], f[valid], g[valid], samples[named[valid, 3:1:-1]]
-            if not len(i):
-                continue
-            joint = self._value(n + f, n + g, slots=pair)
-            gain = joint - self.ll[f] - self.ll[g]
-            latent = (pair[:, 0] < 0) & (gain > _TOL)
-            if latent.any():
-                half = self.model.half(n + f[latent], n + g[latent])
-                gain[latent] = np.where(joint[latent] > half + _TOL, gain[latent], -np.inf)
-            for x, y in _runs(i):
-                j = x + _top(gain[x:y])
-                if gain[j] > _TOL:
-                    yield _Change(gain[j], f[j], tuple(pair[j]), g[j])
+            return named[:, 1] < 0, samples[named[:, 3:1:-1]]
+
+        def score(part, f, g):
+            # A union must retain all distinct sequenced parents.
+            valid, pair = parents(f, g)
+            result = np.full(len(f), -np.inf)
+            if valid.any():
+                f, g, pair = f[valid], g[valid], pair[valid]
+                joint = part._value(n + f, n + g, slots=pair)
+                gain = joint - self.ll[f] - self.ll[g]
+                latent = (pair[:, 0] < 0) & (gain > _TOL)
+                if latent.any():
+                    half = part.model.half(n + f[latent], n + g[latent])
+                    # The partition prior enters only once. Compare
+                    # data support for a union and a shared parent.
+                    size = self.size[f[latent]] + self.size[g[latent]]
+                    supported = joint[latent]-self.bonus[size] > half + _TOL
+                    gain[latent] = np.where(supported, gain[latent], -np.inf)
+                result[valid] = gain
+            return result
+
+        latent = self.latent[live]
+        for block, scores in self._pairs(live, score, merging=True):
+            for f, row in zip(block, scores, strict=True):
+                self.closed[f, 0] = self.latent[f] and row[latent].max(initial=-np.inf) < -_TOL
+                j = _top(row)
+                if row[j] > _TOL:
+                    _, pair = parents([f], [live[j]])
+                    yield _Change(row[j], f, tuple(pair[0]), live[j])
 
     def assignments(self):
         """Offer an outside sample for the first free slot."""
         p = self.order[self.unique[self.order]]
         if not len(p):
             return
-        open_rows = self.live[self.parents[self.live, 1] < 0]
-        for f in self._batches(open_rows, p):
+        open_rows = self.live[(self.parents[self.live, 1] < 0) & ~self.closed[self.live, 1]]
+
+        def assign(part, f):
             current = self.parents[f, 0, None]
             valid = ((self.of[p] != f[:, None]) & (current != p) &
-                     ~self.reaches[self.of[p], f[:, None]])
+                     ~self._descendants(f)[:, self.position[self.of[p]]])
             i, j = np.nonzero(valid)
             if not len(i):
-                continue
+                return []
             pair = np.column_stack((p[j], current[i]))
-            gain = self._value(self.n + f[i], slots=pair) - self.ll[f[i]]
+            gain = part._value(self.n + f[i], slots=pair) - self.ll[f[i]]
+            changes = []
             for x, y in _runs(i):
                 k = x + _top(gain[x:y])
+                # Only a family with no descendants has considered all
+                # eligible samples. New ancestry can restrict that set
+                # but cannot create a new candidate for the same key.
+                if not self.downstream[f[i[k]]] and gain[k] < -_TOL:
+                    self.closed[f[i[k]], 1] = True
                 if gain[k] > _TOL:
-                    yield _Change(gain[k], f[i[k]], tuple(pair[k]))
+                    changes.append(_Change(gain[k], f[i[k]], tuple(pair[k])))
+            return changes
 
-    def comparisons(self, unit, ll, additions=None):
+        yield from chain.from_iterable(self._batches(open_rows, p, assign))
+
+    def _compare(self, x, unit, ll, additions=None):
         """Stay versus singleton and every legal destination for each sample."""
         g = self.live
-        # Before support voting a latent singleton can only merge, which
-        # was already evaluated with its half-sib competitor.
-        samples = self.order
-        if not unit:
-            home = self.of[samples]
-            samples = samples[(self.size[home] > 1) | (self.parents[home, 0] >= 0)]
-        for x in self._batches(samples, g):
-            f = self.of[x]
-            rest = self._value(self.n + f, x, -1, self.parents[f], unit)
-            rest[self.size[f] == 1] = 0.
-            alone = self._value(x, unit=unit)
-            eligible = (f[:, None] != g) & ~self.blocked[g, x[:, None]]
-            i, j = np.nonzero(eligible)
-            joins = np.full((len(x), len(g) + 1), -np.inf)
-            joins[:, 0] = alone
-            if len(i):
-                # An offer can be legal now even if an earlier ancestry
-                # constraint excluded it. Score every newly required entry.
-                sample = x[i]
-                joined = np.full(len(i), np.nan) if additions is None else additions[j, sample]
-                needed = np.isnan(joined)
-                if needed.any():
-                    dest = g[j[needed]]
-                    joined[needed] = self._value(self.n + dest, sample[needed],
-                                                 slots=self.parents[dest], unit=unit)
-                    if additions is not None:
-                        additions[j, sample] = joined
-                joins[i, j+1] = joined - ll[g[j]]
-            yield x, rest, joins
+        f = self.of[x]
+        rest = self._value(self.n + f, x, -1, self.parents[f], unit)
+        rest[self.size[f] == 1] = 0.
+        eligible = (f[:, None] != g) & ~self._descendants(x, individuals=True)
+        i, j = np.nonzero(eligible)
+        joins = np.full((len(x), len(g) + 1), -np.inf)
+        # A singleton without a sampled slot is already alone.
+        # Include only genuinely different alternative placements.
+        leave = self.mobile[f]
+        if leave.any():
+            joins[leave, 0] = self._value(x[leave], unit=unit)
+        if len(i):
+            # An offer can be legal now even if an earlier ancestry
+            # constraint excluded it. Score every newly required entry.
+            sample = x[i]
+            joined = np.full(len(i), np.nan)
+            if additions is not None:
+                cached = j < len(additions)
+                columns = self.column[sample[cached]]
+                joined[cached] = additions[j[cached], columns]
+            needed = np.isnan(joined)
+            if needed.any():
+                dest = g[j[needed]]
+                joined[needed] = self._value(self.n + dest, sample[needed],
+                                             slots=self.parents[dest], unit=unit)
+                if additions is not None:
+                    additions[j[cached], columns] = joined[cached]
+            joins[i, j+1] = joined - ll[g[j]]
+        return x, rest, joins
 
     def transfers(self, previous):
         """A leave can keep one parent, or jointly fill a vacated family's slot."""
         # Adding x depends on the destination members and the ordered
         # slots alone. Member order is constant across sweeps. Retain
         # one sweep of these scores, never eligibility, gains or votes.
-        keys = [(group, *self.parents[f]) for f, group in zip(self.live, self.groups, strict=True)]
-        additions = np.empty((len(keys), self.n))
-        for key, row in zip(keys, additions, strict=True):
-            row[:] = previous.get(key, np.nan)
+        keys = self.keys.copy()
+        # Retain candidates in evidence order within the memory grant.
+        # Newly movable samples and uncached entries are evaluated by
+        # the same score as the first sweep.
+        width = len(self.movers)
+        del keys[transfer_space(self.n)//(8*max(1, width)):]
+        additions = np.full((len(keys), width), np.nan)
+        if previous:
+            old = next(iter(previous.values()))[0][self.movers]
+            keep = old >= 0
+            source = old[keep]
+            for key, row in zip(keys, additions, strict=True):
+                if key in previous:
+                    row[keep] = previous[key][1][source]
         previous.clear()
-        previous.update(zip(keys, additions, strict=True))
+        previous.update((key, (self.column, row)) for key, row in zip(keys, additions, strict=True))
 
         targets = np.r_[-1, self.live]
-        for x, rest, joins in self.comparisons(0, self.ll, additions):
+
+        def moves(part, x):
+            _, rest, joins = part._compare(x, 0, self.ll, additions)
             f = self.of[x]
             parents = self.parents[f]
             multiple = self.size[f] > 1
@@ -296,36 +498,39 @@ class _Partition:
             if len(i):
                 keep = parents[i, s]
                 slots = np.column_stack((keep, np.full(len(i), -1)))
-                gain = self._value(x[i], slots=slots) + rest[i] - self.ll[f[i]]
+                gain = part._value(x[i], slots=slots) + rest[i] - self.ll[f[i]]
                 for j in np.flatnonzero(gain > _TOL):
                     k = i[j]
                     yield _Change(gain[j], f[k], tuple(parents[k]), -1, x[k], keep[j])
 
             i = np.flatnonzero(multiple & self.unique[x] & (parents[:, 1] < 0))
             if not len(i):
-                continue
+                return
             pair = np.column_stack((x[i], parents[i, 0]))
-            joint = self._value(self.n + f[i], x[i], -1, pair)
+            joint = part._value(self.n + f[i], x[i], -1, pair)
             # A slot must also improve the same reassignment with an
             # anonymous parent. Otherwise the ordinary move dominates.
             for j in np.flatnonzero(joint > rest[i] + _TOL):
                 k = i[j]
-                joins[k, 1:][self.reaches[self.live, f[k]]] = -np.inf
+                joins[k, 1:][self._descendants(f[k:k+1])[0]] = -np.inf
                 dest = _top(joins[k])
                 gain = joint[j] + joins[k, dest] - self.ll[f[k]]
                 if gain > _TOL:
                     yield _Change(gain, f[k], tuple(pair[j]), targets[dest], x[k])
 
+        def changes(part, x):
+            return list(moves(part, x))
+
+        yield from chain.from_iterable(self._batches(self.movers, self.live, changes))
+
     def advance(self, proposals, by_gain):
         """Resolve disjoint improvements, leaving this snapshot untouched."""
         # Both schedules see every proposal. The second prioritises the
         # family with the most informative member when moves conflict.
-        position = np.empty(self.n, dtype=int)
-        position[self.live] = np.arange(len(self.live))
         of, parents = self.of.copy(), self.parents.copy()
         changed = set()
         free = np.flatnonzero(self.size == 0).tolist()
-        for move in _ranked(proposals, position, by_gain):
+        for move in _ranked(proposals, self.position, by_gain):
             f, g, x = move.family, move.target, move.sample
             if f in changed or g in changed:
                 continue
@@ -364,28 +569,39 @@ class _Partition:
         latent[np.arange(len(s)), s] = -1
         for u, weight in enumerate(weights, 1):
             ll = self.scores(u)
-            for x, rest, alternatives in self.comparisons(u, ll):
+            compare = partial(_Partition._compare, unit=u, ll=ll)
+            for x, rest, alternatives in self._batches(self.order, self.live, compare):
                 stay = ll[self.of[x]] - rest
-                hits[x] += weight * (stay > alternatives.max(axis=1) + _TOL)
+                other = alternatives.max(axis=1)
+                hits[x] += weight * (np.isfinite(other) & (stay > other + _TOL))
             if len(f):
                 other = self._value(self.n + f, slots=latent, unit=u)
                 named[f, s] += weight * (ll[f] > other + _TOL)
         mass = sum(weights) or 1.
         return hits / mass, np.where(self.parents >= 0, named / mass, np.nan)
 
-    def links(self):
+    def links(self, reserve=None):
         """Report gains for pairs of wholly latent families after the search."""
         live = self.live[self.parents[self.live, 0] < 0]
+        # Both families are already selected. Their partition terms
+        # cancel between shared-parent and unrelated explanations.
+        data = self.ll - self.bonus[self.size]
         links, gains = [], []
-        for i, f in enumerate(live):
-            g = live[i + 1:]
-            if not len(g):
-                break
-            gain = self.model.half(self.n + f, self.n + g) - self.ll[f] - self.ll[g]
-            hit = gain > self.penalty + _TOL
-            if hit.any():
-                links.append(np.column_stack((np.full(hit.sum(), f), g[hit])))
-                gains.append(gain[hit])
+
+        def score(part, f, g):
+            joint = part.model.half(self.n + f, self.n + g)
+            return joint - data[f] - data[g]
+
+        for block, scores in self._pairs(live, score):
+            hit = scores > self.penalty + _TOL
+            count = int(np.count_nonzero(hit))
+            if count:
+                if reserve is not None:
+                    reserve(count)
+                i, j = np.nonzero(hit)
+                links.append(np.column_stack((block[i], live[j])))
+                gains.append(scores[i, j])
+                del i, j
         if not links:
             return np.empty((0, 2), int), np.empty(0)
         return np.concatenate(links), np.concatenate(gains)
@@ -411,13 +627,23 @@ def _classes(model, parents):
     return calls, probability
 
 
-def fit_families(model: FamilyModel, *, weights=None, allele_flip=None, max_sweeps=_SWEEPS) -> FamilyFit:
+def _disagreement(first, second):
+    """Count pairs joined in exactly one partition using occupied cells."""
+    a, b = np.bincount(first), np.bincount(second)
+    _, both = np.unique(first*len(first) + second, return_counts=True)
+    # Diagonal terms cancel between the two margins and the overlap.
+    return (int(a @ a) + int(b @ b))//2 - int(both @ both)
+
+
+def fit_families(model: FamilyModel, *, weights=None, allele_flip=None, max_sweeps=_SWEEPS,
+                 reserve_links=None, measure_rate=None, progress=None) -> FamilyFit:
     """Return the higher scoring fit and leave the model on its dense family rows.
 
-    The search compares the same log N per sampled slot objective on every
+    The search compares the same partition and sampled-slot prior on every
     offer, its reversal and both schedules. Report raw log evidence separately.
     """
     n = model.samples
+    progress = progress or FamilySteps()
     order, unique = _content(model.laws.child, allele_flip)
     if weights is None:
         weights = np.ones(len(model.ranges) - 1)
@@ -426,10 +652,12 @@ def fit_families(model: FamilyModel, *, weights=None, allele_flip=None, max_swee
 
     # One search until two orderings of the same offers actually diverge.
     # Save only the alternative partition and resume it at the next sweep.
+    prior = {}
+
     def run(of, parents, offset=0, *, initial=False, by_gain=True):
-        current = _Partition(model, order, unique, of, parents)
-        branch = None
-        sweep = offset
+        nonlocal prior
+        of, parents, sweep, branch = progress.values.get("sweep", (of, parents, offset, None))
+        current = _Partition(model, order, unique, of, parents, prior=prior)
         previous = {}
         converged = False
         while sweep < max_sweeps:
@@ -438,6 +666,9 @@ def fit_families(model: FamilyModel, *, weights=None, allele_flip=None, max_swee
             if not initial:
                 proposals.extend(current.assignments())
                 proposals.extend(current.transfers(previous))
+            # A successor created at the sweep limit has not been
+            # compared. Its new keys cannot certify any losing gains.
+            prior = current.rejections()
             step = current.advance(proposals, by_gain)
             if step is None:
                 converged = True
@@ -446,29 +677,35 @@ def fit_families(model: FamilyModel, *, weights=None, allele_flip=None, max_swee
                 alternate = current.advance(proposals, False)
                 if any(not np.array_equal(a, b) for a, b in zip(step, alternate, strict=True)):
                     branch = (*alternate, sweep)
-            current = _Partition(model, order, unique, *step)
+            progress.record("sweep", (*step, sweep, branch))
+            current = _Partition(model, order, unique, *step, prior=prior)
+        progress.values.pop("sweep", None)
         ids = np.empty(n, dtype=np.int64)
         ids[current.live] = np.arange(len(current.live))
         outcome = math.fsum(current.ll), ids[current.of], current.parents[current.live], sweep, converged
         return outcome, branch
 
     slots = np.full((n, 2), -1)
-    seed, _ = run(np.arange(n), slots, initial=True)
-    first, branch = run(seed[1], slots)
-    second = first if branch is None else run(*branch, by_gain=False)[0]
+    seed, _ = progress.finish("merges", run, np.arange(n), slots, initial=True)
+    first, branch = progress.finish("gain", run, seed[1], slots)
+    second = first if branch is None else progress.finish("content", run, *branch, by_gain=False)[0]
     choice = int(second[0] > first[0] + _TOL)
     score, of, pair, sweeps, converged = (first, second)[choice]
     slots[:len(pair)] = pair
     slots[len(pair):] = -1
     best = _Partition(model, order, unique, of, slots)
-    score += best.penalty * int(np.count_nonzero(pair >= 0))
-    changed = 0
-    for i in range(n):
-        changed += np.count_nonzero((first[1][:i] == first[1][i]) != (second[1][:i] == second[1][i]))
-    members = tuple(np.flatnonzero(of == f) for f in range(len(pair)))
-    hits, named = best.support(weights)
-    links, gains = best.links()
+    # The published score remains conditional log likelihood in nats.
+    score += best.penalty * int(np.count_nonzero(pair >= 0)) - math.fsum(best.bonus[best.size])
+    changed = _disagreement(first[1], second[1])
+    boundaries = np.cumsum(best.size[:len(pair)-1])
+    members = tuple(np.split(np.argsort(of, kind="stable"), boundaries))
+    hits, named = progress.finish("support", best.support, weights)
     classes, confidence = _classes(model, pair)
+    # The map needs the selected slots, never the link report. Resolve
+    # it before materializing any potentially quadratic output list.
+    if measure_rate is not None:
+        progress.finish("rate", measure_rate, of, pair, members)
+    links, gains = best.links(reserve_links)
     return FamilyFit(of, members, pair, hits, named[:len(pair)], links, gains, score,
                      ("gain", "content")[choice], abs(first[0] - second[0]), sweeps, converged,
                      changed, classes, confidence)

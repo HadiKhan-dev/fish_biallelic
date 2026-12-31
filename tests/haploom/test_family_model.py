@@ -5,12 +5,32 @@ from itertools import product
 import numpy as np
 import pytest
 
-from haploom.family_model import FamilyModel, one_source
+from haploom.family_model import FamilyModel, _compact, one_source
 
 
 def close(actual, expected):
     # Above reassociation noise in sums of log evidence, far below a support decision.
     np.testing.assert_allclose(actual, expected, rtol=1e-9, atol=1e-10)
+
+
+def test_sparse_tile_uses_requested_ids_only(monkeypatch):
+    # Noncontiguous columns, repeated IDs, named parents and absent slots.
+    # A large sparse roster must not be materialized for every tile.
+    storage = np.array([[7, -1, 21], [7, 200001, 14], [7, 21, -1]])
+    original = np.full
+
+    def bounded(size, *args, **kwargs):
+        assert np.prod(size) <= storage.size
+        return original(size, *args, **kwargs)
+
+    with monkeypatch.context() as guard:
+        guard.setattr(np, "full", bounded)
+        ids = _compact(storage[:, 1:], 200002, start=6)
+    np.testing.assert_array_equal(ids, [14, 21, 200001])
+    np.testing.assert_array_equal(storage, [[7, -1, 7], [7, 8, 6], [7, 7, -1]])
+    assert not len(_compact(storage[:0], 10))
+    with pytest.raises(IndexError):
+        _compact(storage, 8)
 
 
 def panel():
@@ -244,7 +264,7 @@ def test_tiles_merge_before_class_marginalization(monkeypatch):
             yield fn(start)
 
     # A one-site working allowance forces every possible split.
-    monkeypatch.setattr("haploom.family_model._TILE_BYTES", 1)
+    monkeypatch.setattr("haploom.family_model._CLASS_BYTES", 1)
     model.map_jobs = ordered
     close(model.half(0, [1, 2, 3]), expected)
     assert seen == list(range(model.sites))

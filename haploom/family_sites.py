@@ -12,10 +12,9 @@ from .evidence import Assessment
 from .family_axis import center_cells
 from .genetic_map import fallback_rate
 
-# Common polymorphisms observed in at least half the cohort. These screens
-# are independent of the depth rule for local founder discovery.
+# Require a common variant with at least one observed sample pair.
+# The founder discovery screen has its own depth criterion.
 _MINOR = .05
-_OBSERVED = .5
 # One 0.008 M cell holds at most 16 observations, including on a plateau.
 # The 10 kb floor on uncovered material protects the later rate estimate
 # against a low configured fallback. The densities coincide at 5 cM/Mb.
@@ -160,27 +159,50 @@ def _gaps(values, sites):
     return np.add.reduceat(values[:sites[-1]], sites[:-1])
 
 
+def space_libraries(raw, panel, sharing):
+    """Leave neutral likelihoods for repeated observations in each library.
+
+    Choose representatives on one common coordinate grid, independently
+    of the alleles or coverage of individual markers. Keep the actual
+    positions and genetic distances. Equal lag estimates share one mask.
+    """
+    if sharing is None or raw.shape[1] < 2:
+        return
+    groups = {}
+    gap = panel.report["minimum_gap_bp"]
+    for row, limit in enumerate(sharing.range_bp):
+        if limit >= gap:
+            groups.setdefault(int(limit), []).append(row)
+    axis = np.arange(raw.shape[1])
+    for lag, rows in groups.items():
+        keep = _space(axis, panel.positions_bp, lag+1)
+        discard = np.ones(len(axis), bool)
+        discard[keep] = False
+        raw[np.ix_(rows, discard)] = 0.
+
+
 def select_sites(assessment: Assessment, *, fallback_cm_per_mb: float) -> FamilySites:
     """Use all samples, including those flagged for the founder view.
 
-    The widest fitted lag is inclusive. Positive unresolved ranges supply
-    the observed lower bound. A missing assay supplies no physical exclusion.
-    The extra tail in a library's QC weights is diagnostic here.
+    The common axis obeys the exclusion shared by every library.
+    Longer fitted ranges are applied to their own rows at the likelihood
+    boundary. Extra QC tail weights beyond the observed range stay diagnostic.
     """
     rate = fallback_rate(fallback_cm_per_mb)
     n = len(assessment.samples)
     sharing = assessment.sharing
     status = dict(unavailable=n)
-    extent = reach = 0
+    extent = reach = shared = 0
     if sharing is not None:
         status = {key: int(np.count_nonzero(sharing.status == key))
                   for key in ("none_detected", "resolved_within", "unresolved")}
         extent = int(sharing.range_bp.max(initial=0))
+        shared = int(sharing.range_bp.min(initial=extent))
         reach = int(sharing.reach_bp.max(initial=0))
-    gap = extent + 1 if extent else 0
+    gap = shared + 1 if shared else 0
     bp = assessment.positions_bp[assessment.kept]
     ref, het, alt = assessment.frequencies.T
-    observed = assessment.observed_samples >= _OBSERVED * n
+    observed = assessment.observed_samples >= 2
     common = np.minimum(ref, alt) + .5 * het >= _MINOR
     eligible = np.flatnonzero(observed & common)
     spaced = _space(eligible, bp, gap)

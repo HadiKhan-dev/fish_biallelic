@@ -1,5 +1,6 @@
 """Direct ordered-pair sums and full-word enumeration for count proposals."""
 
+from scipy.special import logit
 from itertools import combinations, product
 from unittest.mock import patch
 
@@ -204,7 +205,7 @@ def _endpoint_case(target, repeats, *, work=map):
                                   sites+1, depth=12*seen, outlier=.001)
     blocks = []
     for start in sites[::n]:
-        selected = chromosome._Selected(source, source.astype(float), np.ones_like(source, float),
+        selected = chromosome._Selected(source, logit(source.astype(float)), logit(np.ones_like(source, float)),
                                         np.broadcast_to(np.arange(k)[:, None], source.shape), np.zeros(n))
         blocks.append(LocalResult(start, start+n, start+np.arange(n), None, selected))
     m = np.repeat(np.arange(target.shape[1]) * .01, n)

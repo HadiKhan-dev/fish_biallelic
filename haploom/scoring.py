@@ -105,19 +105,14 @@ def _scan(t, c, weights, phased, cuts, counts, losses):
 
 
 @cache
-def _kernels():
+def _kernel():
     """Use the same row calculation for independent samples on one or more CPUs."""
     from numba import njit
     from numba.extending import register_jitable
 
     register_jitable(_row)
 
-    @njit(cache=True, nogil=True)
-    def threaded(t, c, weights, phased, cuts, counts, losses):
-        for i in range(len(t)):
-            losses[i] = _row(t[i], c[i], weights[i], phased[i], cuts[i], counts[i])
-
-    return njit(cache=True, nogil=True)(_scan), threaded
+    return njit(cache=True, nogil=True)(_scan)
 
 
 def _inputs(truth, calls, genotype_weights, phased, breaks):
@@ -187,29 +182,17 @@ def score_diploids(
     if n * length <= 5:
         _scan(*data, counts, losses)
     elif team == 1:
-        _kernels()[0](*data, counts, losses)
+        _kernel()(*data, counts, losses)
     else:
-        from concurrent.futures import ThreadPoolExecutor
+        from .resources import _map_ranges
 
-        scan = _kernels()[0]
+        scan = _kernel()
         t, c, w, phase, cuts = data
 
-        def chunk(block):
-            a, b = block * n // team, (block + 1) * n // team
+        def chunk(a, b):
             scan(t[a:b], c[a:b], w[a:b], phase[a:b], cuts[a:b], counts[a:b], losses[a:b])
 
-        if not scan.signatures:
-            chunk(0)
-            with ThreadPoolExecutor(max_workers=team - 1) as pool:
-                futures = [pool.submit(chunk, block) for block in range(1, team)]
-                for future in futures:
-                    future.result()
-        else:
-            with ThreadPoolExecutor(max_workers=team - 1) as pool:
-                futures = [pool.submit(chunk, block) for block in range(1, team)]
-                chunk(0)
-                for future in futures:
-                    future.result()
+        _map_ranges(scan, n, team, chunk)
 
     loss = math.fsum(losses)
     if not math.isfinite(loss):

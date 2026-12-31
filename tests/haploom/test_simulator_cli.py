@@ -37,7 +37,7 @@ def test_simulator_cli_from_interruption_to_bound_scores(tmp_path):
     assert pending["state"] == "in_progress" and len(pending["completed"]) == 1
     cores = str(min(2, len(os.sched_getaffinity(0))))
     grant = ("--cores", cores, "--memory-bytes", str(2 << 30))
-    done = cli("simulate", EXAMPLE, "--output", "draw", "--replicate", "7", "--resume", *grant)
+    done = cli("simulate", EXAMPLE, "--output", "draw", "--replicate", "7", "--resume", "--timeout-s", "60", *grant)
     assert done["state"] == "complete" and done["completed"] == ["x", "y"]
     assert (done["seed"], done["replicate"], done["samples"]) == (400, 7, 80)
 

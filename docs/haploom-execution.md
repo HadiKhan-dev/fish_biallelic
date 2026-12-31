@@ -95,9 +95,11 @@ file = "study-map.tsv"
 rate_cm_per_mb = 2.5
 ```
 
-Omit `contigs` to use the declared header order. Select populated contigs
-only. Each configured contig needs at least one input record. A contig
-where every record is excluded can still report the counts. Supply unique
+Omit `contigs` to keep the declared header order, including scaffolds
+with no records. These receive complete empty checkpoints. If you name
+contigs explicitly for an external variant file, each must have at least
+one record. A contig where every record is excluded can still report
+the counts. Supply unique
 sample identifiers and integer FORMAT/AD. Ingest accepts one or more
 samples. It makes no claim that every study supports pedigree inference.
 Use exact chromosome names. Path names resolve relative to the TOML or
@@ -189,7 +191,11 @@ them off. An explicit auto on a native design selects off. Reopening the
 published observations uses their frozen choices. To change a scientific
 setting, start a separate run.
 
-Site filtering needs at least 1,000 exposed markers. The first four rules
+Site filtering needs at least 1,000 markers with depth exposure on that
+chromosome. A different chromosome may have a different depth and error
+distribution. Short scaffolds can therefore lack a fitted screen even if
+the combined input is large. Check `site_applied` and `site_reason` in
+the chromosome receipt before interpreting a zero flag count. The first four rules
 use total depth, variation between samples, unexpected reads in apparent
 homozygotes and imbalance in apparent heterozygotes. The fifth considers
 expected support for the two less frequent genotypes combined. A site
@@ -198,6 +204,10 @@ the most frequent genotype. Two expected samples suffice. The comparison
 treats differences below the dosage solver’s resolution as equality. Library QC needs an applicable
 site screen. It combines private observations with a fitted error model
 and physical read overlap. Low support can leave a test unavailable.
+If you request sample filtering with site filtering off or too few exposed
+markers, no libraries are downweighted. The chromosome summary and the
+library table both report the reason. Enable both filters to request both
+checks on a simulation whose preset leaves them off.
 The r3 center is the estimated wrong-read fraction at zero heterozygote exposure. Reported power limits are
 working forecasts for 80% detection with fitted nuisance parameters fixed.
 The tested amplitude includes the baseline wrong-read contribution.
@@ -272,6 +282,19 @@ additional copy or determine whether it is shared. Treat the retained
 calls inside suspect regions cautiously, particularly on long reads.
 
 ### Calibrating the read evidence
+
+QC reads independent marker tiles under the node's shared CPU and
+memory budget. The coordinator assigns physical windows before workers
+read their counts and combines the returned statistics in marker order.
+A chromosome awaiting RAM can wait while another makes progress. A
+stalled reader still has its own timeout.
+
+The observation header records how many complete allele-depth pairs
+exceed 32 reads. This bounds extra storage for sparse histogram entries.
+The controller subsequently uses the number of distinct deep count
+pairs after screening. All depths contribute to the same likelihood.
+This development build writes HLOBS004. Rebuild the observation stage
+from the source when starting from an older development format.
 
 For the initial dosage weights, Haploom estimates a single working error
 rate from second and fourth read-sign moments across the chromosome.
@@ -413,6 +436,12 @@ or incompatible assessment raises an error. Copy through evidence to a
 new destination to recompute QC from the raw counts. The reuse options
 for init and evidence never override the fitted assessment identity.
 
+The combined tie report uses only committed producer tables. A changed
+file stamp triggers a content check on the tables that feed this report.
+Changing permissions or touching the file does not alter the totals.
+If a later stage's content is damaged, run through that stage again to
+repair the table before gathering its decisions.
+
 The pooled `quality/decisions.tsv` counts the decisions actually made.
 It separates contig rows from selection totals. Equal, positive REF and
 ALT read totals on passing sites leave minor-allele orientation unknown.
@@ -475,6 +504,15 @@ the same read data. Either source can be labelled A or B. When sources
 separate poorly the labels may be confidently wrong, even with a high
 conditional score. Inspect `sources.warnings` before interpreting them.
 
+Family evidence uses retained markers with observations from at least
+two samples and a fitted minor allele frequency of at least 5%. A common
+grid samples the map with the minimum fitted read overlap range across
+libraries. Each library then keeps representatives far enough apart for
+its own estimated range. Omitted observations contribute neutral likelihood
+while physical positions and map distances stay fixed. A single long-read
+library therefore leaves shorter reads in other libraries available.
+`assessed` is false when no eligible marker survives selection.
+
 The one-source fit estimates how strongly the sample allele frequencies
 should influence the founder prior. It compares the typical and average
 agreement of different samples over jointly informative markers. Close
@@ -497,7 +535,15 @@ Use the returned `output` directory for these results.
 A sampled relative filling a slot can also be a child, a sibling or a
 different close relative. Sharing a suggested relative does not prove
 shared parentage. Family evidence is a conditional composite likelihood.
-The search charges log N per sampled slot, where N is the sample count.
+For N samples, the search uses the Ewens partition prior with concentration
+N. For G groups with sizes s, its weight is proportional to N raised to G times the
+product of (s − 1)! over groups. The prior odds for
+a particular pair belonging to the same group are 1 to N. Joining one
+singleton to a group of k costs log(N/k) in the objective. Each sampled
+slot separately costs log N. These choices discourage chance links when
+many relatives are considered. The fitted group labels and sampled slots
+are hypotheses. Discovery receives a separate pilot estimate of the
+outlier rate and the working map. It never requires these labels as parents.
 The summary reports raw log evidence and the margin between penalized fits.
 This is a heuristic search. Convergence means no offered change was
 accepted. Occupied slots do not receive an exhaustive replacement search.
@@ -505,12 +551,17 @@ Evidence for a relative appearing in several families is conditional in
 each family. Shared uncertainty across those uses is approximate.
 Likelihood support is the share of genetic length on which the placement
 wins with the rest of the grouping held fixed. It can reach one on a single
-unit. A singleton with both slots latent has zero membership support by
-convention because it ties its own separate placement. It does not measure the probability of a correct family, parent
-direction, or stability after refitting the other samples.
+unit. For a singleton with both parental slots latent, staying alone
+competes with joining any other eligible group. The same singleton cannot
+serve as its own alternative. A unit with no alternative supplies no vote.
+Even unanimous unit support can occur when a sibling was missed. The
+score measures a conditional preference, with no calibration as a
+probability of correct grouping, direction or stability under refitting.
 
 Use `genetic_map.rate_estimate = "adopt"` to allow a change to the fallback.
-The default `"veto"` and explicit `"ignore"` keep the supplied rate.
+The default `"veto"` and explicit `"ignore"` both keep the supplied
+rate and report the fitted estimate and its uncertainty as diagnostics.
+They pay the cost of fitting this diagnostic.
 When chromosomes with and without map files coexist, only the latter
 inform this estimate. The chosen cM/Mb rate affects uncovered intervals,
 including tails. Distances within supplied knots stay fixed. The
@@ -521,7 +572,12 @@ on the working map before dividing them into blocks.
 
 The early rate describes informative transmissions within the fitted
 families. When little genetic material is available, an uncertain parental
-genotype can resemble a crossover. For each sibling pair, Haploom checks
+genotype can resemble a crossover. The rate fit considers every sibling
+pair in families of up to 65 members. Larger families use a balanced
+approximation with 64 partners for every member in a reproducible circular
+ordering. `families.tsv` records the actual number in `rate_pairs`. Keeping
+the degree bounded limits pair work in large families. All members still
+inform parental dosage. For each included pair, Haploom checks
 how strongly the other siblings support the same informative parental
 dosages with and without the fitted parent information. It discounts
 unstable evidence most when supported transmissions span little
@@ -578,6 +634,17 @@ along the chromosome. A family's weight is its influence in the common
 rate fit. The additional error term models independent redraws and the
 tract term models persistent errors, with correlation length 200,000 bp.
 
+A joint fit has one compact progress file, `relatedness/search`, beside the
+pilot. It records completed source estimates, the current partition after
+each accepted sweep, the alternative search order when it first differs,
+the support calculation and the working rate. Use `status` to inspect
+`relatedness.phase` and `sweep`. A missing sweep number means a complete
+phase was saved. The partial state cannot supply families to discovery.
+Resume reloads the public likelihoods and rebuilds temporary messages.
+It can repeat the interrupted sweep or rate calculation and the final
+link report. A completed phase stays available. The finished family product
+replaces the need for the temporary search file.
+
 Repeat the command to reopen its checkpoint and repair missing or interrupted
 tables. Omitting the outlier rate reuses the recorded value, whether
 estimated or supplied. A supplied value must match it. For a different
@@ -619,8 +686,12 @@ table keeps intact sibling files.
 
 By default `copy` takes available products through assembly (or discovery when
 assembly is absent), including committed prefixes on selected chromosomes. A
-committed family fit needs all configured observations and assessments. The
-copy receipt distinguishes the requested names from these additional
+family fit, including a partial search, needs all configured observations
+and assessments. The copy pins the last published search while a concurrent
+writer can advance. Look for `family_search` in the copy receipt. A raw
+transfer carries the saved revisions and warns about changed code. Continuing
+under a changed revision still requires your explicit equivalence judgement.
+The copy receipt distinguishes the requested names from these additional
 dependencies. Use `--through` with `init`, `evidence`, `quality`,
 `relatedness`, `discovery` or `assembly` to select a cut.
 Derived tables are rebuilt when requested. For a native simulation the
@@ -645,8 +716,10 @@ The **configured** list is the ordered input set. The **included** list
 removes the persistent exclusions in `run.exclude_contigs`. The **active**
 chromosomes are those requested for a particular product on this invocation.
 With `init`, `evidence` or `run`, use `--exclude` to replace that exclusion
-list and an empty `--exclude` to clear it. Keep at least one chromosome
-included.
+list and an empty `--exclude` to clear it. An omitted exclusion list
+keeps the saved selection when resuming from either the run directory
+or its original TOML. An explicit `exclude_contigs = []` clears it.
+Keep at least one chromosome included.
 An exclusion leaves the raw inputs intact. A saved automatic pilot fixes
 the included list. To change it after that fit, make a new copy through
 quality and set the exclusions there. Avoid changing exclusions while
@@ -661,8 +734,25 @@ the requested product.
 | Quality stop | Included chromosomes, optionally restricted to a requested subset. |
 | Relatedness | All configured chromosomes supply QC and family evidence. The automatic pilot and pooled library flags use only the included set. |
 | Discovery | The same joint prerequisites as relatedness. By default fit the included set. An explicit list may name any configured chromosome, even an excluded one. |
-| Assembly | The same prerequisites as discovery. By default assemble the included set and merge completed included tables under `<run>/assembly/`. An explicit excluded chromosome writes isolated tables under `<run>/assembly/excluded/<sha256>/`. |
+| Assembly | The same joint prerequisites as discovery. The included set publishes under `<run>/assembly/`. A strict subset publishes under `<run>/results/<selection key>/assembly/`. Excluded chromosomes write isolated tables under `<run>/assembly/excluded/<sha256>/`. |
 | Report | By default report available complete products on the included set. Use `--stage discovery --contigs NAME` or `--stage assembly --contigs NAME` to request saved products for an excluded chromosome. |
+
+The first family fit needs every configured chromosome. After it commits,
+an explicit discovery or assembly subset checks only its own observations
+and QC plus the joint fit. The managed run record keeps the family key,
+file stamp and scalar summary, including the working rate. A copy, changed
+family file or interrupted publication requires a verified reopen. The pilot
+and the family denominator still cover their original populations.
+When all requested chromosomes are excluded there is no pooled observation
+report. The per-chromosome receipts still identify the published outputs.
+
+Use `report RUN --output TABLES` to gather completed shards and verify
+their upstream records. The full assembly command also repairs combined
+tables and fits missing chromosomes. A shard repairs its own report.
+`status` marks a contig's tables current if the full publication or a
+committed selection containing it is current. Always read the directory
+in the receipt for the selection you want. A damaged sibling can block
+a combined gather without blocking a healthy shard.
 
 For example, use a fresh directory for this two-step analysis of
 the small VCF.
@@ -712,11 +802,21 @@ byte counts or binary units such as `1.5GiB`. Choose a limit that covers the
 runtime, shared data, preparation, result buffers, numerical libraries and
 workers. Pass `--scratch PATH` to `init` or `run` to choose an existing writable
 directory for temporary mapped buffers. With no override the simulator tries
-`/dev/shm`. If a whole mapped chromosome cannot fit, the shared-memory
-thread path can compute the same draw without local transfer files.
+`/dev/shm` and then the system temporary directory, normally set by
+`TMPDIR`. A supplied path is binding. If no permitted volume can hold
+the transfer, threads can compute the same draw without temporary files.
 The controller compares reservations to live headroom and charges
-potential spikes before dispatch. Its memory check includes allocated
-scratch files even between mappings. It can count some mapped pages
+potential spikes before dispatch. It credits growth in resident workspace
+up to the active reservations, protecting the existing process footprint
+and parked inputs. Nested helpers draw only from the unused part
+of the caller's CPU limit. A running job can reserve space to extend
+its own result while another caller queues for CPU. That reservation
+must pass the same live memory limits. Returning a reservation or abandoning a failed
+writer retires its credit. Pages that remain visible on the next
+measurement cannot cover another caller's future allocations.
+Mapped transfers claim scratch space before the first write. A concurrent
+producer can use only the remaining space. The memory check includes
+allocated scratch files even between mappings. It can count some mapped pages
 twice while a worker is transferring data. If the volume fills after
 admission, free space or change the scratch path before retrying. The
 first run may need to compile native kernels. These commands prepare only named requirements and then check
@@ -733,22 +833,45 @@ the manifest. A preparation with no names and no manifest selects all
 current signatures.
 
 For parallel import, the CSI provides estimates of how much work lies
-between coordinates. These affect the placement of cuts only. A reader
-continues through successive packets on one open cursor. It accepts starts
+between coordinates. Compressed size and indexed record counts determine
+the reader request and where to cut. The decoded packet allowance matters
+especially for files full of zeros. A reader continues through successive
+packets on one open cursor. It accepts starts
 only in its assigned range, even if a deletion crosses several ranges.
 An interval may still require reading earlier compressed blocks. For P
 readers and an inclusive positive 64-bit endpoint E there are at most
 P × bit_length(E) queries per contig per staging attempt. On restart the
 remaining ranges start after the last committed scan. One owner publishes
-the packets in genomic order. Available file handles can limit the number
+the packets in genomic order. When the memory grant allows, a parallel
+reader buffers compressed packets on the same cursor up to one extra
+decoded packet of space. The grant covers both endpoints and the
+serialized copy. Smaller grants can continue one packet at a time.
+Available file handles can limit the number
 of readers and open writers even when CPU and memory are plentiful.
+
+QC distributes independent chromosomes over processes when the work
+repays startup. Short jobs use a shared thread pool. Both schedules
+use the same analysis, output and recovery code. The node controller
+in the calling process admits each worker, each observation tile and
+each batch of libraries or read models. It shares the available slots
+across the active chromosomes and widens new batches as chromosomes
+finish. A single chromosome still distributes work over its markers,
+libraries and model fits. Continuations and results retain their grants
+through ordered reduction. A later worker error can interrupt a wait
+for an earlier packet. Each admitted reader, calibration fit and family
+task renews only its own deadline. A continuation cannot extend a
+silent neighbour's lease. When a caller stops consuming work, running
+siblings can stop between tiles. Their CPU and memory stay reserved
+until the workers finish or a failed shutdown disables the grant.
 
 Discovery reserves space for its worker interpreters and a typical
 active block per worker before admitting additional chromosome archives.
 The controller grants actual block, sample and chromosome workspace
 from that same budget. Under memory pressure only one chromosome may
-be active while many of its blocks run in parallel. If a larger panel
-needs more workspace, admissions pause. Progress on each active
+be active while many of its blocks run in parallel. Storage for retained
+candidates can grow independently of the live copying matrix. Feedback
+and its saved progress preserve both capacities, including on restart. If a larger
+panel needs more workspace, admissions pause and the previous team drains. Progress on each active
 sibling renews its own deadline. Completed blocks can still commit.
 A stall or an error interrupts the run.
 
@@ -767,7 +890,8 @@ committed ranges. Reading a product verifies its data.
 
 The commands return 0 on completion or a requested stop, 2 for
 invalid settings or an incompatible checkpoint, 3 for file access errors,
-4 for resource failures and 130 on a handled interruption. Unexpected
+4 for memory failures, 5 for a timeout, 6 for a busy resource and
+130 on a handled interruption. Unexpected
 errors retain their traceback. Keep the original records before retrying.
 
 ## Python and Snakemake
@@ -787,6 +911,12 @@ slot before import. A separately managed low-level caller can pass
 `haploom.runs.run`. Keep the main entry point guarded when starting
 worker processes from Python.
 
+The CLI and the in-process API use the same forkserver startup.
+Compatible, ready native kernels can be loaded once for its children.
+Loading a shared object does not replace the preparation check for
+each requested task. Workers still use their assigned CPU affinity
+and their grant’s memory accounting.
+
 The [Snakemake example](examples/haploom.smk) reserves two CPUs and
 2,048 MB (2,048,000,000 bytes) and reads its inputs relative to the supplied
 checkout. Launch
@@ -796,17 +926,24 @@ where it can create a new `study` directory or set `run` as below.
 snakemake -s docs/examples/haploom.smk --cores 2 --resources mem_mb=2048 --config checkout="$PWD" run=snake-study
 ```
 
-The example initializes once, distributes per-chromosome `evidence` across all
-configured chromosomes over at most two jobs, gathers fitted `quality` and
-`relatedness`, and then distributes `discovery` and `assembly` over the active
-included chromosomes before publishing tables with `report` and scoring against
+The example initializes once and alternates configured chromosomes between
+two evidence jobs. Each job receives a list in the original order. After
+quality and relatedness finish, discovery and assembly use the same grouping
+on the included chromosomes. Each stage reads the full run metadata a bounded
+number of times. Starting one process per contig would read the full axis
+once per contig. A single chromosome uses one job.
+
+The example publishes tables with `report` and scores against
 bound simulation truth with `evaluate` (when truth is present or supplied via
 `--config truth=...`; disable with `--config evaluate=false`). By default,
 `relatedness` estimates the blind genotype outlier probability automatically;
 pass `outlier_rate` or `feedback_rounds` under `--config` on a fresh run to
 override those settings. The workflow places checkpoints below
 `snake-study/run`, command receipts in `snake-study/steps`, published tables in
-`snake-study/tables`, and evaluation scores in `snake-study/scores`. Snakemake
+`snake-study/tables`, and each evaluation in its own new directory below
+`snake-study/scores`. Read `directory` in `snake-study/steps/evaluate.json`
+to locate a completed evaluation. A forced repeat with `-R evaluate`
+preserves existing scores, including when the repeat fails. Snakemake
 owns the command receipts. Haploom owns the report files. An unchanged repeat
 has no work. Use `-R report` with the same settings to repair missing tables
 from the checkpoints.

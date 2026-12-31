@@ -6,6 +6,7 @@
 from functools import lru_cache
 import json
 from pathlib import Path
+from uuid import uuid4
 
 ROOT = Path(config.get("checkout", ".")).resolve()
 DESIGN = Path(config.get("design", ROOT / "docs/examples/simulator.toml"))
@@ -15,16 +16,16 @@ RUN = str(WORK / "run")
 STEPS = WORK / "steps"
 TABLES = WORK / "tables"
 SCORES = WORK / "scores"
-EVIDENCE = str(STEPS / "evidence-{contig}.json")
-DISCOVERY = str(STEPS / "discovery-{contig}.json")
-ASSEMBLY = str(STEPS / "assembly-{contig}.json")
+EVIDENCE = str(STEPS / "evidence-{shard}.json")
+DISCOVERY = str(STEPS / "discovery-{shard}.json")
+ASSEMBLY = str(STEPS / "assembly-{shard}.json")
 # Snakemake's mem_mb is decimal. Forward the exact byte grant and the
 # threads assigned to this job after any scheduler reductions.
 GRANT = "--cores {threads} --memory-limit $(({resources.mem_mb} * 1000000)) > {output:q}"
 
 
 wildcard_constraints:
-    contig="[^/]+",
+    shard="[01]",
 
 
 @lru_cache(maxsize=1)
@@ -41,6 +42,15 @@ def configured_contigs():
 def included_contigs():
     # Discovery and chromosome assembly operate over the active included axis.
     return list(init_receipt()["included"])
+
+
+def shards(pattern, names):
+    # Bound the number of complete configuration and receipt reads.
+    return expand(pattern, shard=range(min(2, len(names))))
+
+
+def members(names, wc):
+    return ["--contigs="+name for name in names[int(wc.shard)::2]]
 
 
 def has_simulation_truth():
@@ -101,11 +111,9 @@ def published(wildcards):
     ))]
     if should_evaluate():
         eval_receipt = checkpoints.evaluate.get().output[0]
-        outputs.extend((
-            eval_receipt,
-            str(SCORES / "summary.json"),
-            str(SCORES / "founders.csv"),
-        ))
+        with open(eval_receipt, encoding="utf-8") as stream:
+            scores = Path(json.load(stream)["directory"])
+        outputs.extend((eval_receipt, str(scores/"summary.json"), str(scores/"founders.csv")))
     return outputs
 
 
@@ -129,15 +137,16 @@ rule evidence:
         initialized=str(STEPS / "init.json"),
         haploom=HAPLOOM
     output: EVIDENCE
+    params: names=lambda wc: members(configured_contigs(), wc)
     threads: 1
     resources: mem_mb=1024
     shell:
-        "{input.haploom:q} evidence {RUN:q} --contigs {wildcards.contig:q} " + GRANT
+        "{input.haploom:q} evidence {RUN:q} {params.names:q} " + GRANT
 
 
 rule quality:
     input:
-        shards=lambda wc: expand(EVIDENCE, contig=configured_contigs()),
+        shards=lambda wc: shards(EVIDENCE, configured_contigs()),
         haploom=HAPLOOM
     output: str(STEPS / "quality.json")
     threads: 2
@@ -149,7 +158,6 @@ rule quality:
 rule relatedness:
     input:
         quality=rules.quality.output,
-        shards=lambda wc: expand(EVIDENCE, contig=configured_contigs()),
         haploom=HAPLOOM
     output: str(STEPS / "relatedness.json")
     params: pilot=outlier_args
@@ -162,13 +170,13 @@ rule relatedness:
 rule discovery:
     input:
         families=rules.relatedness.output,
-        evidence=EVIDENCE,
         haploom=HAPLOOM
     output: DISCOVERY
+    params: names=lambda wc: members(included_contigs(), wc)
     threads: 1
     resources: mem_mb=1024
     shell:
-        "{input.haploom:q} discovery {RUN:q} --contigs {wildcards.contig:q} " + GRANT
+        "{input.haploom:q} discovery {RUN:q} {params.names:q} " + GRANT
 
 
 rule assembly:
@@ -177,16 +185,18 @@ rule assembly:
         families=rules.relatedness.output,
         haploom=HAPLOOM
     output: ASSEMBLY
-    params: feedback=feedback_args
+    params:
+        names=lambda wc: members(included_contigs(), wc),
+        feedback=feedback_args
     threads: 1
     resources: mem_mb=1024
     shell:
-        "{input.haploom:q} assembly {RUN:q} --contigs {wildcards.contig:q} {params.feedback:q} " + GRANT
+        "{input.haploom:q} assembly {RUN:q} {params.names:q} {params.feedback:q} " + GRANT
 
 
 checkpoint report:
     input:
-        assemblies=lambda wc: expand(ASSEMBLY, contig=included_contigs()),
+        assemblies=lambda wc: shards(ASSEMBLY, included_contigs()),
         haploom=HAPLOOM
     output: str(STEPS / "report.json")
     params: tables=str(TABLES)
@@ -198,14 +208,15 @@ checkpoint report:
 
 checkpoint evaluate:
     input:
-        assemblies=lambda wc: expand(ASSEMBLY, contig=included_contigs()),
+        assemblies=lambda wc: shards(ASSEMBLY, included_contigs()),
         haploom=HAPLOOM
     output: str(STEPS / "evaluate.json")
-    params:
-        scores=str(SCORES),
-        truth=truth_args
+    params: truth=truth_args
     threads: 2
     resources: mem_mb=2048
-    shell:
-        "rm -rf {params.scores:q} && "
-        "{input.haploom:q} evaluate {RUN:q} --output {params.scores:q} --stages all {params.truth:q} " + GRANT
+    run:
+        # Generate the destination only when this job actually runs.
+        # The evaluator publishes atomically and refuses to overwrite.
+        destination = SCORES / uuid4().hex
+        shell("{input.haploom:q} evaluate {RUN:q} --output {destination:q} "
+              "--stages all {params.truth:q} " + GRANT)

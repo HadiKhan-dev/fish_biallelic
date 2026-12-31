@@ -1,5 +1,6 @@
 """Retained coordinates, copy roles and withheld observations share one geometry."""
 
+from tests.haploom.bit_fixtures import ProbabilityRows
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -196,12 +197,14 @@ def test_pilot_rebuilds_edges_for_validation_rows_and_physical_guards(monkeypatc
     np.testing.assert_array_equal(subset, test)
     for block, rows in ((training, train), (held, test)):
         np.testing.assert_allclose(block.persistence, data.block.persistence[rows], **_TOL)
+        np.testing.assert_allclose(block.depth_weight, data.block.depth_weight[rows], **_TOL)
+        np.testing.assert_allclose(block.loss_geometry[-1], data.block.loss_geometry[-1][rows], **_TOL)
         np.testing.assert_allclose(block.heterozygote_skew, skew[rows], **_TOL)
     mixed = local._mixed(held, local.STRICT_RATE)
     # Probe the real pilot with one fixed, unambiguous two-row training panel.
     panel = np.tile(np.arange(2)[:, None], (1, width))
     candidate = SimpleNamespace(panel=panel, frequency=np.full(2, .5))
-    model = SimpleNamespace(search=SimpleNamespace(candidates=[candidate]), tied=1, tied_evidence=None,
+    model = ProbabilityRows(search=SimpleNamespace(candidates=[candidate]), tied=1, tied_evidence=None,
                             alt_probability=panel.astype(float), row_orientation=np.ones_like(panel),
                             orientation_groups=np.zeros_like(panel))
     monkeypatch.setattr(local, "_release", lambda *args: model)

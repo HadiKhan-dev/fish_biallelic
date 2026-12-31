@@ -83,6 +83,45 @@ def test_withheld_cost_and_unmatched_predictions():
     assert rows[1]["possible_founders"] == ()
 
 
+def test_distinct_transmitted_words_count_repeats_even_when_the_count_is_right():
+    # Two names encode one local word and the last founder was never
+    # transmitted here. One of three distinct words has no matching row.
+    truth = np.array([[0, 0, 0, 0], [0, 0, 0, 0], [1, 1, 1, 1],
+                      [0, 0, 1, 1], [1, 1, 0, 0]])
+    copies = np.ones_like(truth)
+    copies[-1] = 0
+    calls = truth[[0, 1, 2]]
+    result, _ = score_block(calls, truth, copies)
+    assert result["distinct_transmitted_sequences"] == 3
+    assert result["row_count_deficit"] == result["excess_row_count"] == 0
+    assert result["strong_sequence_matches"] == result["recovered_sequences"] == 2
+    assert result["sequences_without_strong_match"] == result["rows_without_strong_match"] == 1
+    assert result["repeated_sequence_rows"] == result["missed_sequences"] == 1
+    assert result["empty_sequence_rows"] == result["tied_sequence_rows"] == 0
+    copies[:] = 0
+    unavailable, _ = score_block(calls, truth, copies)
+    assert unavailable["rows_without_transmitted_target"] == 3
+    assert unavailable["distinct_transmitted_sequences"] == unavailable["recovered_sequences"] == 0
+
+
+def test_distinct_targets_separate_ties_empty_rows_and_insufficient_coverage():
+    truth = np.zeros((3, 100), np.int8)
+    truth[1, 50:] = 1
+    truth[2] = 1
+    calls = np.array([truth[0], truth[0], truth[1], truth[2], truth[0]])
+    calls[0, 50:] = -1                      # Two equally near words.
+    calls[1, :10] = -1                      # Exactly 90% coverage.
+    calls[2, :11] = -1                      # Unique with 89% coverage.
+    calls[3, 8] = 0                         # Exactly 1% wrong.
+    calls[4] = -1
+    result, _ = score_block(calls, truth, np.ones_like(truth))
+    assert result["recovered_sequences"] == 3
+    assert result["tied_sequence_rows"] == result["empty_sequence_rows"] == 1
+    assert result["unassigned_sequence_rows"] == result["excess_row_count"] == 2
+    assert result["strong_sequence_matches"] == 2
+    assert result["sequences_without_strong_match"] == 1 and result["rows_without_strong_match"] == 3
+
+
 def test_relabelling_allele_exchange_and_tied_strata():
     truth = np.array([[1, 0, 0, 0], [1, 1, 0, 1], [1, 1, 1, 0]])
     calls = np.array([[1, -1, 0, 1], [1, 1, -1, 0], [1, 1, -1, 0], [0, 0, 0, 1]])

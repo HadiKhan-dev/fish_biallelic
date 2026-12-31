@@ -45,8 +45,8 @@ class _Batches:
 
     @property
     def minimum(self):
-        """Lightest request after an unsuccessful scan of all cursors."""
-        return self.sizes[0]
+        """Lower bound until every cursor has had its first size check."""
+        return 0 if self.ready else self.sizes[0]
 
     def take(self, room):
         if self.sizes and self.sizes[0] <= room:

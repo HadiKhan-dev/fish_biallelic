@@ -1,4 +1,5 @@
 """Independent tests for sequence versus ordinary count evidence."""
+from scipy.special import logit
 from math import log
 
 import numpy as np
@@ -29,7 +30,7 @@ def _pair(extra, carriers, *, gap=.002, reverse=False):
     blocks = []
     for i in (0, 9):
         labels = np.broadcast_to(np.arange(3)[:, None], markers.shape)
-        panel = chromosome._Selected(markers, markers.astype(float), np.ones_like(markers, float),
+        panel = chromosome._Selected(markers, logit(markers.astype(float)), logit(np.ones_like(markers, float)),
                                      labels, np.zeros(9))
         blocks.append(LocalResult(i, i+9, i+np.arange(9), None, panel))
     grid = path_search.prepare(data, blocks, np.r_[0., gaps.cumsum()], .005, map)
@@ -222,7 +223,7 @@ def _paired_phases(linked, other, gap, *, mask=False, witness=False):
     data = path_data.prepare_data(gl, np.broadcast_to([.25, .5, .25], gl.shape), depth > 0,
                                   np.arange(2*width)+1, depth=depth, gaps=gaps, outlier=.001)
     labels = np.broadcast_to(np.arange(k)[:, None], markers.shape)
-    panel = chromosome._Selected(markers, markers.astype(float), np.ones_like(markers, float),
+    panel = chromosome._Selected(markers, logit(markers.astype(float)), logit(np.ones_like(markers, float)),
                                  labels, np.zeros(width))
     blocks = [LocalResult(i, i+width, i+np.arange(width), None, panel) for i in (0, width)]
     grid = path_search.prepare(data, blocks, axis, .005, map)

@@ -90,6 +90,14 @@ def test_single_donor_may_be_hidden_and_explicit_shares_override_random_selectio
     random = replace(model, contamination_donors=())
     with pytest.raises(ValueError, match="two"):
         libraries(random, ("seq",), ("absent",), _rng)
+    # The donor needs to exist before the stochastic recipient draw.
+    for fraction in (1., .01):
+        with pytest.raises(ValueError, match="two"):
+            libraries(ReadModel(contamination_share=.2, contamination_sample_fraction=fraction),
+                      ("seq",), ("absent",), _rng)
+    none = libraries(ReadModel(contamination_share=.2, contamination_sample_fraction=0.),
+                     ("seq",), (), _rng)
+    assert none.donor.tolist() == [-1]
     two = libraries(random, ("seq", "other"), ("absent",), _rng)
     np.testing.assert_array_equal(two.donor, [1, -1])
 

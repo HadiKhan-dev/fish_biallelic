@@ -1,5 +1,7 @@
 """Conditional chromosome count checks with explicit diploid and donor histories."""
 
+from scipy.special import logit
+from tests.haploom.bit_fixtures import ProbabilityRows, donor_logs
 from itertools import product
 from types import SimpleNamespace
 
@@ -46,7 +48,7 @@ def _fixture(order=(0, 1, 2), *, flip=False, impossible=False, signed=False, cop
         p = np.asarray(bits)
         fail = np.array([.21, .03]) if b == 0 else np.zeros(2)
         keep = np.full_like(p, .73 if b == 0 else 1.)
-        release = SimpleNamespace(
+        release = ProbabilityRows(
             alt_probability=1.-p if flip else p,
             failure_probability=fail, row_orientation=keep, calls=np.full_like(p, -1),
             orientation_groups=np.zeros_like(p, dtype=np.int64))
@@ -252,7 +254,7 @@ def test_shared_loss_exposes_different_surviving_partners_on_a_flat_map():
     gl = np.where(dosage[...,None] == np.arange(3), 0., -7.)
     data = prepare_data(gl, np.broadcast_to([.25,.5,.25],gl.shape), dosage >= 0,
                         sites+1, depth=np.full_like(dosage,12), outlier=.001)
-    release = chromosome._Selected(words, words.astype(float), np.ones_like(words,float),
+    release = chromosome._Selected(words, logit(words.astype(float)), logit(np.ones_like(words,float)),
                                    np.broadcast_to(np.arange(3)[:,None],words.shape), np.zeros(len(sites)))
     blocks = [LocalResult(0,len(sites),sites,None,release)]
     grid = prepare(data,blocks,np.zeros(len(sites)),.005,map)
@@ -288,7 +290,7 @@ def test_donor_descriptors_need_only_the_local_rows_and_bin_geometry():
         p = release.alt_probability[rows, site%2]
         keep = release.row_orientation[rows, site%2]
         alt = keep*p + (1.-keep)*(1.-p)
-        _close(values[site], np.column_stack((1.-alt, alt, p)))
+        _close(np.exp(values[site]), np.column_stack((1.-alt, alt, 1.-p, p)))
         np.testing.assert_array_equal(groups[site], release.orientation_groups[rows, site%2])
     order = np.arange(30) % 3
     expanded, signs = descriptors(blocks, geometry, paths[:, order])
@@ -410,7 +412,7 @@ def test_one_rate_across_all_junctions_against_exact_history_integrals(gaps):
 
     pooled = np.zeros((4, 1, 6))
     pooled[:, 0, :2] = pooled[:, 0, 3:5] = np.log(like)
-    alleles = np.stack((1.-alt, alt, alt), axis=-1)
+    alleles = donor_logs(alt)
     groups = np.broadcast_to(np.arange(3), alt.shape)
     expected = np.log(obs[:, 0].prod()/mass)
     for order in (slice(None), slice(None, None, -1)):
@@ -430,7 +432,7 @@ def test_supported_donor_change_at_a_short_gap(first):
     pooled = np.zeros((3, 1, 6))
     pooled[0, 0, 1] = pooled[1, 0, 0] = -3000.
     alt = np.broadcast_to([.5, 0., 1.], (3, 3))
-    args = [pooled, np.stack((1.-alt, alt, alt), axis=-1),
+    args = [pooled, donor_logs(alt),
             np.tile(np.arange(3), (3, 1)), np.array([first, 1.-first])]
     for a in args:
         a.flags.writeable = False
@@ -462,7 +464,7 @@ def test_relative_orientation_identifies_distinct_bits_without_naming_them():
 
     def score(keep, together):
         p = np.repeat([[0.], [1.]], width, axis=1)
-        release = SimpleNamespace(calls=np.full(p.shape, -1), alt_probability=p,
+        release = ProbabilityRows(calls=np.full(p.shape, -1), alt_probability=p,
                                   failure_probability=np.zeros(width), row_orientation=np.full_like(p, keep),
                                   orientation_groups=np.zeros(p.shape, int) if together else p.astype(int))
         blocks = [LocalResult(0, width, np.arange(width), None, release)]
@@ -553,7 +555,7 @@ def test_long_role_run_agrees_with_exact_partition_of_plateau(persistence):
     rho[:, 0] = 0.
     data = replace(data, heterozygote_skew=skew, persistence=rho)
     p = np.broadcast_to([[.06], [.88]], (2, width))
-    release = SimpleNamespace(alt_probability=p, calls=np.full_like(p, -1),
+    release = ProbabilityRows(alt_probability=p, calls=np.full_like(p, -1),
                               row_orientation=np.full_like(p, .83),
                               orientation_groups=np.zeros_like(p, dtype=np.int64),
                               failure_probability=np.full(width, .025))
@@ -644,7 +646,7 @@ def test_count_prices_the_represented_link_and_a_real_new_word(novel):
     for i, rows in enumerate(1+paths.max(axis=1)):
         names = letters[:rows]
         label = np.broadcast_to(np.arange(rows)[:, None], names.shape)
-        release = chromosome._Selected(names, names.astype(float), np.ones_like(names, float),
+        release = chromosome._Selected(names, logit(names.astype(float)), logit(np.ones_like(names, float)),
                                        label, np.zeros(12))
         blocks.append(LocalResult(12*i, 12*i+12, 12*i+np.arange(12), None, release))
     grid = prepare(data, blocks, morgans, .005, map)
@@ -703,7 +705,7 @@ def test_private_sequence_is_priced_against_the_other_repaired_words(reverse, ex
     labels = np.repeat(np.eye(4, dtype=np.int8), 2, axis=1)
     blocks = []
     for i in range(4):
-        row = chromosome._Selected(labels, labels.astype(float), np.ones_like(labels, float),
+        row = chromosome._Selected(labels, logit(labels.astype(float)), logit(np.ones_like(labels, float)),
                                     np.broadcast_to(np.arange(4)[:, None], labels.shape), np.zeros(8))
         blocks.append(LocalResult(8*i, 8*i+8, 8*i+np.arange(8), None, row))
     dosage = 2*np.repeat(np.hstack([labels[indices] for indices in x]), 5, axis=0)

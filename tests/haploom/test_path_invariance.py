@@ -33,6 +33,47 @@ def _close(x, y):
     np.testing.assert_allclose(x, y, rtol=1.e-8, atol=1.e-8, equal_nan=False)
 
 
+def test_ref_alt_assignment_cannot_order_tied_physical_starts():
+    from haploom import path_data
+    from haploom.emissions import emissions
+
+    # The two halves are each informative, but no read reaches both.
+    # Unconditioned ordering used to change a diagonal log weight by 23 nats.
+    first = [[8, 0]]*3 + [[0, 0]]*3
+    half = np.array([first, first[::-1]]*3, np.int32)
+    ad = np.concatenate([half, half[:, :, ::-1]])
+    bp = np.arange(1, 7)*1000
+    gaps = np.zeros(5)
+
+    def coupled(flipped):
+        data = ad.copy()
+        data[:, flipped] = data[:, flipped, ::-1]
+        depth = data.sum(2)
+        skew = np.empty(depth.shape)
+        gl, observed = emissions(data, independent=True, skew_out=skew)
+        _, bg = cohort(gl, observed, leave_one_out=True)
+        opts = dict(depth=depth, heterozygote_skew=skew, outlier=.001, swapped=flipped)
+        panel = local.discover(gl, bg, observed, gaps, np.ones(6, bool), np.ones(6), bp=bp, **opts)
+        block, = panel.blocks
+        assert block.selected.tied > 1
+        view = path_data.prepare_data(gl, bg, observed, bp, gaps=gaps, **opts)
+        cuts = chromosome.partition(panel, gaps)[0]
+        updated, events = chromosome._condition(view, [block], [0], np.zeros(6), panel.mass, map, [cuts])
+        assert events and events[0]["tied"] > 1
+        scores = path_data.block_scores(view, updated[0].selected, block.indices, cuts)
+        log_mass = path_data.marginal_scores(scores)
+        diag = np.diagonal(log_mass[:, 0], axis1=1, axis2=2)[:, :-1]
+        seeds = chromosome._incumbents(block.selected, flipped)
+        return np.sort(diag, axis=1), [chromosome._words(row, flipped) for row in seeds]
+
+    reference, order = coupled(np.zeros(6, bool))
+    for change in (np.arange(6) < 3, np.arange(6) % 2 == 0):
+        diagonal, seeds = coupled(change)
+        assert seeds == order
+        # Well below a meaningful likelihood difference for these short blocks.
+        np.testing.assert_allclose(diagonal, reference, rtol=1e-8, atol=1e-8)
+
+
 def _relabel(candidate, shift):
     order = np.roll(np.arange(len(candidate.panel)), shift)
     # Ambiguous losses are assigned at release, after this relabelling.
@@ -382,7 +423,7 @@ def test_tied_leader_feedback_and_checkpoint_keep_the_scored_rows(tmp_path, monk
     assert fit.tied == len(fit.tied_evidence) == 2
     assert {tuple(sorted(map(tuple, c.panel))) for c in fit.search.candidates[:fit.tied]} == leaders
     np.testing.assert_array_equal(fit.search.candidates[rows.leader].panel[rows.order], rows.latent)
-    _close(fit.tied_evidence[rows.leader][0][rows.order], rows.alt_probability)
+    _close(fit.tied_evidence[rows.leader][0][rows.order], rows.bit_log_odds)
     np.testing.assert_array_equal(fit.has_depth, target.has_depth)
     np.testing.assert_array_equal(fit.unknown_slots[~fit.has_depth], 2)
     assert fit.copies == 2*int(fit.has_depth.sum())

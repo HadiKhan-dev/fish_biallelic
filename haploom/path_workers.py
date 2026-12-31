@@ -12,8 +12,6 @@ import pickle
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from dataclasses import replace
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
 
@@ -25,16 +23,15 @@ from .resources import _workers
 
 def _inputs(level):
     """Export one component, preserving every gap between its selected markers."""
+    from .chromosome import _Selected
+
     first, stop = level.blocks[0].start, level.blocks[-1].stop
 
     def trim(block):
         r = block.selected
-        selected = SimpleNamespace(
-            calls=r.calls, alt_probability=r.alt_probability, row_orientation=r.row_orientation,
-            orientation_groups=r.orientation_groups, failure_probability=r.failure_probability,
-            calibrated_alt_probability=r.calibrated_alt_probability,
-            consensus_alt_probability=getattr(r, "consensus_alt_probability", None),
-            witness=getattr(r, "witness", None))
+        selected = _Selected(r.calls, r.bit_log_odds, r.orientation_log_odds, r.orientation_groups,
+                             r.failure_probability, consensus_alt_probability=getattr(
+                                 r, "consensus_alt_probability", None), witness=getattr(r, "witness", None))
         return replace(block, start=block.start-first, stop=block.stop-first,
                        indices=block.indices-first, initial=None, selected=selected)
 
@@ -204,7 +201,7 @@ def _map(pool, client, tasks, counter, seats, lanes, spare):
             value = counter[2*i+1]
             if value != seen[i]:
                 seen[i], deadline[i] = value, now+client.timeout
-                client.node.record_progress()
+                client.progress()
             elif now > deadline[i]:
                 raise TimeoutError(f"block {i} made no progress")
         refill()
@@ -218,7 +215,7 @@ def parents(level, items, client, scratch, mesh):
     # Account for 65 workers peaking at 14.7 GiB on the large L1 replay,
     # plus Python descriptors and the shared buffers themselves.
     width = min(len(items), client.maximum, len(level.axis)*len(level.grid.pair)//6000)
-    if width < 2 or not os.access(node.scratch, os.W_OK | os.X_OK):
+    if width < 2:
         return None
     views, spans, header, size = _buffers(level)
     packed = size + len(header) + len(spans)*64 + (1 << 20)
@@ -235,11 +232,10 @@ def parents(level, items, client, scratch, mesh):
             if seats < 2:
                 return None
             with (client.expand(client.maximum-seats+1, scratch) as extra,
-                  TemporaryDirectory(dir=node.scratch) as tmp,
-                  node.mapped_files(Path(tmp), reserve=packed) as admitted):
+                  node.mapped_files(reserve=packed) as admitted):
                 if not admitted:
                     return None
-                path = Path(tmp)/"level"
+                path = admitted[0]/"level"
                 with path.open("xb") as f:
                     for (offset, _), view in zip(spans, views, strict=True):
                         client.check()

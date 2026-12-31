@@ -103,12 +103,7 @@ def _kernels():
 
     register_jitable(_child)
 
-    @njit(cache=True, nogil=True)
-    def threaded(order, parents, starts, offsets, events, grid, alleles, origins):
-        for j in range(len(order)):
-            _child(order[j], parents, starts, offsets, events, grid, alleles, origins)
-
-    return (njit(cache=True, nogil=True)(_serial), threaded,
+    return (njit(cache=True, nogil=True)(_serial),
             njit(cache=True, nogil=True)(_chances), njit(cache=True, nogil=True)(_channels))
 
 
@@ -186,37 +181,23 @@ def _project(parents, starts, offsets, events, grid, alleles, origins, threads, 
             levels.append([])
         levels[level].append(child)
 
-    serial, threaded = _kernels()[:2]
-    max_team = min(max(len(group) for group in levels), threads)
-    if max_team == 1:
-        for group in levels:
-            serial(np.asarray(group, dtype=np.intp), *args)
-        return
-
     from concurrent.futures import ThreadPoolExecutor
 
+    from .resources import _map_ranges
+
+    project = _kernels()[0]
+    max_team = min(max(map(len, levels)), threads)
+    if max_team == 1:
+        project(np.arange(n), *args)
+        return
     with ThreadPoolExecutor(max_workers=max_team - 1) as pool:
         for group in levels:
             order = np.asarray(group, dtype=np.intp)
-            m = len(order)
-            team = min(m, threads)
-            if team == 1:
-                serial(order, *args)
-                continue
-            if not threaded.signatures:
-                threaded(order[:m // team], *args)
-                futures = [
-                    pool.submit(threaded, order[j * m // team:(j + 1) * m // team], *args)
-                    for j in range(1, team)
-                ]
-            else:
-                futures = [
-                    pool.submit(threaded, order[j * m // team:(j + 1) * m // team], *args)
-                    for j in range(1, team)
-                ]
-                threaded(order[:m // team], *args)
-            for future in futures:
-                future.result()
+
+            def chunk(first, stop):
+                project(order[first:stop], *args)
+
+            _map_ranges(project, len(order), max_team, chunk, pool=pool)
 
 
 def _inherit(founders, offspring, index, grid, experiment, threads, small):
@@ -262,7 +243,7 @@ _COUNT_SITES = (256 * 1024) // 8
 def _counts(observed, profiles, rows, bp, alleles, error, experiment, threads, small):
     n, length = len(observed), alleles.shape[1]
     ad = np.empty((n, length, 2), dtype=np.int64)
-    chances, channels = (_chances, _channels) if small else _kernels()[2:]
+    chances, channels = (_chances, _channels) if small else _kernels()[1:]
     sweep, release = molecules._sweep, molecules._channels
     if not small and any(isinstance(p, tuple) for p in profiles):
         sweep, release = molecules._kernels()

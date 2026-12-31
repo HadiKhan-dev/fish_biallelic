@@ -1,6 +1,8 @@
 """Fit and reopen quality-controlled evidence from a managed observation run."""
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import multiprocessing as mp
+import os
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,10 +12,10 @@ import numpy as np
 
 from . import quality as qc
 from . import records, runs
-from .kernels import prepare, variant_tasks
+from .kernels import prepare, seed_cache, variant_tasks
 from .observations import read_inference
 from .quality_store import read_assessment, write_assessment
-from .resources import NodeBudget, _workers, _workload
+from .resources import NodeBudget, _delegate, _formatters, _Replies, _workers, _workload
 from .variants import export_counter
 
 _MODULES = ("quality", "quality_stage", "quality_store", "site_quality", "sample_quality",
@@ -29,25 +31,48 @@ def _locations(home, state, name, options, code):
 
 def _reserve(client, ad, samples, span, fit_options=None):
     with client.setup():
-        size, n, length = records.index_plan(ad)
+        size, n, length, deep = records.observation_plan(ad)
         if n != samples:
             raise ValueError(f"missing or incompatible observations at {ad}")
-        resident, unit, peak = qc.workspace(n, length, span, client.limit - size, fit_options)
+        resident, unit, peak = qc.workspace(n, length, span, client.limit - size, fit_options, deep)
         held = resident + size
     if held + unit > client.limit:
         raise MemoryError(f"need {held + unit} bytes for one chromosome of evidence")
     deadline = monotonic() + client.timeout
     while not client.reserve(held, unit, peak=peak):
-        client.wait(deadline)
-    return size
+        client.wait_for_slot(deadline)
+    # Once the assessment is sealed the marker index, fitting state
+    # and per-sample intermediates can return to other chromosomes.
+    return size, held - qc.resident(n, length, span)
 
 
 def _settings(home, state, through="quality"):
     if "evidence" not in state["code"]:
         raise ValueError("prepare the observation checkpoints before quality analysis")
-    current = runs._validate_code(state, state["reuse"], through)
+    # A copy verifies the stored identities. Only running or reporting
+    # with the installed code requires an equivalence decision.
+    current = state["code"] if through is None else runs._validate_code(state, state["reuse"], through)
     settings = read_inference(home / "input")
     return settings, runs._quality_options(settings), state["code"].get("quality", current["quality"])
+
+
+# Only these small tables are read again by another product. A file
+# move or a metadata change can invalidate its stamp without changing
+# the published decisions. Other tables can simply be regenerated.
+_TIE_INPUTS = frozenset(("decisions.tsv", "summary.tsv", "summary.json", "blocks.tsv",
+                         "assembly_summary.json", "assembly_counts.tsv"))
+
+
+def _table_matches(folder, receipt, name):
+    path = folder/name
+    stamp = receipt["files"].get(name)
+    if not stamp or not path.is_file():
+        return False
+    current = runs._stamp(path)
+    if current == stamp:
+        return True
+    digest = receipt.get("tie_inputs", {}).get(name)
+    return digest is not None and current[2] == stamp[2] and runs._hash(path) == digest
 
 
 def _table_state(folder, identity, *, modules=("quality_report",)):
@@ -61,8 +86,7 @@ def _table_state(folder, identity, *, modules=("quality_report",)):
     owned = dict.fromkeys(saved.get("owned", ())) | prior
     if saved.get("key") != key or not prior:
         return key, owned, set(), False
-    intact = {name for name, stamp in prior.items()
-              if stamp and (folder/name).is_file() and runs._stamp(folder/name) == stamp}
+    intact = {name for name in prior if _table_matches(folder, saved, name)}
     return key, owned, intact, intact == prior.keys()
 
 
@@ -89,7 +113,9 @@ def _tables(folder, identity, render, *, modules=("quality_report",)):
             if name not in intact:
                 (Path(tmp)/name).replace(folder/name)
         runs._publish(receipt, dict(key=key, owned=owned,
-                                   files={name: runs._stamp(folder/name) for name in names}))
+                                   files={name: runs._stamp(folder/name) for name in names},
+                                   tie_inputs={name: runs._hash(folder/name) for name in names
+                                               if name in _TIE_INPUTS}))
     return True
 
 
@@ -111,47 +137,147 @@ def _flags(folder, completed, samples, owner):
     return str(folder / filename)
 
 
-def _one(home, state, name, lookup, options, code, budget, timeout, target=None, note=None, pool=None):
-    from .quality_report import write_tables
+def _estimate(client, job, lookup, pool):
+    name, ad, source, product, identity, size, options = job
 
+    def count(positions, samples):
+        return lookup(name, positions, samples, progress=client.progress)
+
+    with ExitStack() as handles:
+        with client.setup():
+            reader = handles.enter_context(records.observation_reader(ad, source, index_bytes=size))
+        fit = qc.analyze(reader, client, options, count, pool=pool)
+    with client.setup(client.maximum, extra_slot_bytes=2 << 20) as threads:
+        write_assessment(product, identity, fit, threads=threads)
+    return fit
+
+
+def _summary(client, folder, identity, fit, reuse, cold_sites, helpers):
+    from .quality_report import marker_work, write_tables
+
+    def render(tmp):
+        count, scratch = marker_work(fit, cold_sites)
+        with _formatters(client, count, scratch, shared=helpers) as distribute:
+            return write_tables(tmp, fit, distribute=distribute, progress=client.progress)
+
+    with client.setup():
+        rendered = _tables(folder, identity, render)
+        return dict(input=len(fit.positions_bp), kept=len(fit.kept), discovery=int(fit.discovery.sum()),
+                    span_morgans=float(fit.intervals_morgans.sum()), fallback_bp=int(fit.fallback_bp.sum()),
+                    site_applied=fit.sites.applied, site_reason=fit.sites.reason,
+                    calibration=fit.fit.diagnostics["status"], flags=(
+                        int(fit.libraries.flagged.sum()) if fit.libraries is not None else 0),
+                    reused=reuse, rendered=rendered, output=str(folder))
+
+
+def _start(tasks, directory, affinity, path):
+    from multiprocessing.util import Finalize
+
+    global _lookup
+    os.sched_setaffinity(0, affinity)
+    seed_cache(tasks, directory=directory)
+    handles = ExitStack()
+    _lookup = handles.enter_context(export_counter(path))
+    Finalize(None, handles.close, exitpriority=1)
+
+
+def _in_worker(client, job):
+    # Threads start only as granted, and are reused over the chromosome.
+    # The owning process pool supervises this interpreter on failure.
+    with ThreadPoolExecutor(client.maximum) as pool:
+        _estimate(client, job, _lookup, pool)
+
+
+def _one(home, state, name, lookup, options, code, budget, timeout, target=None, note=None, pool=None,
+         owner=None, cold_sites=None, lanes=1):
     ad, source, identity, stored = _locations(home, state, name, options, code)
     product = stored / "assessment"
     folder = stored if target is None else target / ad.stem
     if target is not None and folder.is_symlink():
         raise FileExistsError(f"unexpected quality report link at {folder}")
     folder.mkdir(parents=True, exist_ok=True)
-    with runs._exclusive(folder, timeout) as wait, _workload(budget, budget.cpus, budget.capacity, timeout) as client:
+    cancel = owner.cancelled if owner is not None else None
+    with (_workload(budget, budget.cpus, budget.capacity, timeout, cancelled=cancel, group=owner) as client,
+          runs._exclusive(folder, timeout, client=client) as wait):
         start = monotonic()
-        # A lost product after report preflight must surface as a read failure.
         reuse = target is not None or product.exists()
-        size = _reserve(client, ad, len(state["samples"]), state["bounds"][name], None if reuse else options)
-        if reuse:
-            with client.setup(budget.cpus, workspace=2 << 20, extra_slot_bytes=2 << 20) as threads:
+        size, transient = _reserve(client, ad, len(state["samples"]), state["bounds"][name],
+                                   None if reuse else options)
+        helpers = (pool, owner, lanes) if isinstance(pool, ProcessPoolExecutor) else None
+        fit = None
+        if not reuse:
+            job = name, ad, source, product, identity, size, options
+            if helpers is None:
+                fit = _estimate(client, job, lookup, pool)
+            else:
+                # Retire this process assignment before asking the same
+                # team to format pages. The checkpoint is the handoff.
+                _delegate(pool, owner, client, _in_worker, job)
+        client.retired(transient)
+        if fit is None:
+            with client.setup(client.maximum, workspace=2 << 20, extra_slot_bytes=2 << 20) as threads:
                 fit = read_assessment(product, identity, threads=threads)
-        else:
-            def count(positions, samples):
-                return lookup(name, positions, samples)
+        result = _summary(client, folder, identity, fit, reuse, cold_sites, helpers)
+        if note is not None:
+            note.event("quality", contig=name, state="reused" if reuse else "complete",
+                       lock_wait_seconds=wait, wall_seconds=monotonic()-start,
+                       identity=identity, rendered=result["rendered"], kept=result["kept"])
+        return result
 
-            with ExitStack() as handles:
-                with client.setup():
-                    reader = handles.enter_context(records.observation_reader(ad, source, index_bytes=size))
-                if pool is None:
-                    fit = qc.analyze(reader, client, options, count)
-                else:
-                    fit = qc.analyze(reader, client, options, count, pool=pool)
-            with client.setup(budget.cpus, extra_slot_bytes=2 << 20) as threads:
-                write_assessment(product, identity, fit, threads=threads)
-        with client.setup():
-            rendered = _tables(folder, identity, lambda tmp: write_tables(tmp, fit))
-            if note is not None:
-                note.event("quality", contig=name, state="reused" if reuse else "complete",
-                           lock_wait_seconds=wait, wall_seconds=monotonic()-start, identity=identity,
-                           rendered=rendered, kept=len(fit.kept))
-            return dict(input=len(fit.positions_bp), kept=len(fit.kept), discovery=int(fit.discovery.sum()),
-                        span_morgans=float(fit.intervals_morgans.sum()), fallback_bp=int(fit.fallback_bp.sum()),
-                        calibration=fit.fit.diagnostics["status"], flags=(
-                            int(fit.libraries.flagged.sum()) if fit.libraries is not None else 0),
-                        reused=reuse, rendered=rendered, output=str(folder))
+
+@contextmanager
+def _team(owner, count, fresh, rows, home, state, options, code, path, ready):
+    """Use processes only for enough independent work to repay startup.
+
+    Eight 14M-cell chromosomes ran in about 10 s in separate processes
+    against 35–52 s sharing an interpreter. Allow roughly half that work
+    per process to cover startup. The owner retains all CPU and RAM
+    decisions. Each process reads its own checkpoint and returns a summary.
+    """
+    if not fresh:
+        yield None, count
+        return
+    n = len(state["samples"])
+    cells = sum(rows[name]["sites"] for name in fresh)*n
+    width = min(count, len(fresh), cells // 7_000_000)
+    admitted = False
+    if width >= 2:
+        with owner.setup():
+            # Include the largest eligible fit. Other fits can wait or
+            # shrink their tiles without parking an unusable interpreter.
+            work = 0
+            for name in fresh:
+                ad = _locations(home, state, name, options, code)[0]
+                index, _, length, deep = records.observation_plan(ad)
+                fixed, tile, peak = qc.workspace(n, length, state["bounds"][name],
+                                                  owner.limit-index, options, deep)
+                work = max(work, index+fixed+max(tile, peak))
+        # Warm interpreter, header and exported genotype cursor. Reserve
+        # pipes, tracker, per-task control channel and open output files.
+        interpreter = (192 << 20) + 512*(n+len(state["contigs"]))
+        with owner.file_capacity() as free:
+            width = min(width, max(0, free-8)//10)
+            while width >= 2:
+                if owner.reserve_pool(width, interpreter, work):
+                    admitted = True
+                    break
+                if not owner.short:
+                    break
+                width //= 2
+            owner.clear_request()
+    if admitted:
+        try:
+            tasks, directory = ready
+            with _workers(owner, ProcessPoolExecutor(
+                    width, mp_context=mp.get_context("forkserver"), initializer=_start,
+                    initargs=(tasks, directory, os.sched_getaffinity(0), path))) as pool:
+                yield pool, width
+        finally:
+            owner.starting = 0
+            owner.retired(width*interpreter)
+    else:
+        with _workers(owner, ThreadPoolExecutor(owner.node.cpus, thread_name_prefix="quality-worker")) as pool:
+            yield pool, count
 
 
 def quality(directory, *, budget, contigs=None, timeout_s=600, lanes=None, configured=False, note=None):
@@ -182,8 +308,8 @@ def render_quality(home, state, names, target, *, budget, timeout_s=600):
 
 
 def _publish(home, root, contigs, budget, timeout_s, *, state=None, read_only=False, lanes=None, configured=False,
-             note=None):
-    with _workload(budget, 1, budget.capacity, timeout_s) as owner, ExitStack() as writers:
+             note=None, flag_names=None):
+    with _workload(budget, 1, budget.capacity, timeout_s, cancelled=Future()) as owner, ExitStack() as writers:
         with owner.setup():
             if state is None:
                 state = runs._state(home)
@@ -212,28 +338,28 @@ def _publish(home, root, contigs, budget, timeout_s, *, state=None, read_only=Fa
                 tasks = qc.kernel_tasks()
                 if options["site_filter"]:
                     tasks += tuple(variant_tasks(settings["input"]["vcf"]))
+        ready = None
         if fresh:
-            prepare(tasks, budget, timeout_s=timeout_s)
+            ready = tasks, prepare(tasks, budget, timeout_s=timeout_s)["directory"]
             if "quality" not in state["code"]:
                 runs._record_code(home, "quality", code, timeout_s, writers)
 
         count = min(len(names), lanes or budget.cpus, budget.cpus)
-        worker_ctx = (
-            _workers(owner, ThreadPoolExecutor(max(1, budget.cpus), thread_name_prefix="quality-worker"))
-            if fresh
-            else nullcontext(None)
-        )
-        with (nullcontext() if read_only else export_counter(settings["input"]["vcf"])) as lookup:
-            with worker_ctx as worker_pool, _workers(
-                owner, ThreadPoolExecutor(count, thread_name_prefix="quality-contig")
-            ) as team:
-                jobs = {team.submit(_one, home, state, name, lookup, options, code, budget, timeout_s,
-                                    root if read_only else None, note, worker_pool): name for name in fresh + saved}
-                results = {}
-                for job in as_completed(jobs):
-                    results[jobs[job]] = job.result()
+        path = settings["input"]["vcf"]
+        cold_sites = None if fresh else int(sizes.sum())
+        with (nullcontext() if read_only else export_counter(path)) as lookup, _team(
+                owner, count, fresh, rows, home, state, options, code, path, ready) as (worker_pool, count):
+            with _workers(owner, ThreadPoolExecutor(count, thread_name_prefix="quality-contig")) as team:
+                replies = _Replies(owner)
+                jobs = {name: replies.submit(team, _one, home, state, name, lookup, options, code, budget,
+                                              timeout_s, root if read_only else None, note, worker_pool, owner, cold_sites, count)
+                        for name in fresh + saved}
+                results = {name: replies.result(job) for name, job in jobs.items()}
         completed = {n: results[n] for n in names}
-        included = {n: completed[n] for n in state["included"] if n in completed}
+        # An initial joint fit needs all assessments even for one requested
+        # chromosome. Its pooled flags follow the active report selection.
+        axis = state["included"] if flag_names is None else flag_names
+        included = {n: completed[n] for n in axis if n in completed}
         folder = root if read_only else root / "results" / runs._key(list(included)) / "quality"
         flags = _flags(folder, included, state["samples"], owner) if included else None
     return dict(directory=str(root), contigs=completed, flagged_libraries=flags)
@@ -249,7 +375,7 @@ def _open(directory, contig, node, timeout_s, workers):
             _, options, code = _settings(home, state)
             ad, source, identity, folder = _locations(home, state, contig, options, code)
         prepare(("read-emissions", "dosage-frequencies"), node, timeout_s=timeout_s)
-        size = _reserve(client, ad, len(state["samples"]), state["bounds"][contig])
+        size, _ = _reserve(client, ad, len(state["samples"]), state["bounds"][contig])
         with client.setup():
             reader = handles.enter_context(records.observation_reader(ad, source, index_bytes=size))
             fit = read_assessment(folder / "assessment", identity)

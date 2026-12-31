@@ -127,10 +127,10 @@ def test_family_published_during_transfer_waits_for_next_snapshot(tmp_path, monk
     pending = checkpoint.rename(tmp_path / "ready")
     copy_bytes = runs._copy_bytes
 
-    def publish(path, dest, length):
+    def publish(path, dest, length, **options):
         if pending.exists():
             pending.rename(checkpoint)
-        copy_bytes(path, dest, length)
+        copy_bytes(path, dest, length, **options)
 
     with monkeypatch.context() as patch:
         patch.setattr(runs, "_copy_bytes", publish)
@@ -168,11 +168,11 @@ def test_initializer_and_family_writer_share_one_cpu(tmp_path, monkeypatch):
             # its revision. The initializer takes the run lock before a CPU.
             published.set()
             assert locked.wait(5)
-        record(home, stage, code, timeout, writers)
+        return record(home, stage, code, timeout, writers)
 
     @contextmanager
-    def trace_lock(folder, timeout):
-        with exclusive(folder, timeout) as delay:
+    def trace_lock(folder, timeout, **kw):
+        with exclusive(folder, timeout, **kw) as delay:
             if folder == root / "checkpoints" and published.is_set():
                 locked.set()
             yield delay

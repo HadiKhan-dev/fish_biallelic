@@ -1,5 +1,6 @@
 """Direct conditional checks for local evidence, supplied contexts and calibration."""
 
+from scipy.special import logit
 from dataclasses import replace
 from itertools import product
 
@@ -125,7 +126,7 @@ def test_phase_ties_retain_conditional_dosage_and_heldout_support_in_either_orde
         for candidate, p, keep, groups in tied:
             np.testing.assert_array_equal(candidate.panel.sum(axis=0), np.ones(4, int))
             fit = copying(test, candidate.panel, candidate.frequency, .01, details=True,
-                          probability=p, orientation=keep, groups=groups)
+                          bit_log_odds=logit(p), orientation_log_odds=logit(keep), groups=groups)
             _check(fit.soft_known[..., 1] / fit.soft_known.sum(axis=2), expected)
         terms = heldout(forecasts(result), test, .01)
         contrasts.append(terms.failure_log_ratio)
@@ -138,12 +139,13 @@ def test_tied_prediction_storage_enlarges_the_grant_without_dropping_a_leader():
     a, b = [[0]*8, [1]*8], [[0, 1]*4, [1, 0]*4]
     block = _block(np.ones((6, 8)))
     search = _tied(a, b)
-    # Two rows fit both candidates, but their combined retained arrays
-    # need 1,504 bytes. Nine and ten slots reserve 1,296 and 1,600.
+    # The fixed release is already charged. Competing words, masks
+    # and the two tied predictions need 736 bytes. Six and seven archive
+    # slots reserve 576 and 784, without changing the two live rows.
     with pytest.raises(LargerPanel) as ask:
-        release(replace(block, row_room=9), search, .01)
-    assert ask.value.args == (10,)
-    resumed = release(replace(block, row_room=10), search, .01)
+        release(replace(block, row_room=2, archive_room=6), search, .01)
+    assert ask.value.args == (7,)
+    resumed = release(replace(block, row_room=2, archive_room=7), search, .01)
     direct = release(block, search, .01)
     np.testing.assert_array_equal(resumed.calls, direct.calls)
     assert resumed.tied == 2
@@ -426,7 +428,7 @@ def test_no_independent_depth_split_retains_the_chromosome_incidence():
     # Independent contrasts in the first block support nonzero incidence.
     first = (CalibrationTerms(np.log([9., 1./9.]), 10),)
     block = _block([[0], [0], [2], [2]])
-    flat = Projected(block, np.ones((4, 1), int), np.array([1]), None)
+    flat = Projected(replace(block, depth=np.ones((4, 1), int)), np.array([1]), None)
     _, none = _Validation(flat).validate(None, .002)
     assert not none
     law = fit_calibration([first, none])
@@ -448,7 +450,7 @@ def test_validation_uses_measured_outlier_rate_without_retraining():
     depth = np.broadcast_to(np.arange(1, 25)[:, None], (24, 4))
     held = local._holdout(depth, base.observed)[1]
     base.log_gl[held[0], 1] = np.log([.0001, .0001, 1.] if held[0] < 12 else [1., .0001, .0001])
-    data = local.Projected(base, depth, np.arange(4), None)
+    data = local.Projected(replace(base, depth=depth), np.arange(4), None)
     fold = local._Validation(data)
     saved = fold.nominations()
     _, strict = fold.validate(saved, local.STRICT_RATE)
@@ -456,6 +458,25 @@ def test_validation_uses_measured_outlier_rate_without_retraining():
     check = heldout(forecasts(fold.training), local._mixed(fold.split[1], .05), fold.mass)
     _check(observed[0].failure_log_ratio, check.failure_log_ratio)
     assert abs(strict[0].failure_log_ratio[1] - observed[0].failure_log_ratio[1]) > .01
+
+
+def test_phase_partners_share_a_sign_across_distinct_local_groups():
+    # Confident single-site signs conflict with an unresolved exchange
+    # of two named founders. Their dosage still has both alleles.
+    from haploom.local_release import _orient_disputes
+    from haploom.local_search import _join_veto
+
+    labels = np.arange(3, dtype=np.int32)[:, None]
+    peers = np.zeros_like(labels)
+    _join_veto(peers, 0, 2, np.array([True]))
+    odds, g = _orient_disputes(np.full((3, 1), np.inf), labels, peers)
+    assert g[0, 0] == g[2, 0] and g[1, 0] != g[0, 0]
+    _check(odds[[0, 2]], 0.)
+    assert np.isposinf(odds[1, 0])
+    _join_veto(peers, 1, 2, np.array([True]))
+    odds, g = _orient_disputes(np.full((3, 1), np.inf), labels, peers)
+    _check(odds, 0.)
+    assert len(np.unique(g)) == 3
 
 
 def test_one_linked_pair_cannot_anchor_the_next_unlinked_pair():
@@ -480,7 +501,11 @@ def test_one_linked_pair_cannot_anchor_the_next_unlinked_pair():
         assert (out.calls == -1).all()
         _check(out.marginal_alt(), .5)
     # Homozygous carriers spanning both molecules establish phase.
+    # The block caches its emissions. A new observation needs a
+    # new block so every comparison sees the same anchored evidence.
+    gl = gl.copy()
     gl[:5] = np.log([.998, .001, .001])
+    b = replace(b, log_gl=gl)
     anchored = release(b, search_panel(b, max_founders=2, mass=.01, starts=(a,)), .01)
     np.testing.assert_array_equal(anchored.calls, a)
 
@@ -713,8 +738,8 @@ def test_tied_different_counts_mix_likelihoods_and_transfer_to_each_own_row_coun
     assert raw.tied == 2
     panel = fair = 0.
     for c, p, keep, group in predictions(raw):
-        data = copying(test, c.panel, c.frequency, .03, details=True, probability=p,
-                       orientation=keep, groups=group, calibration=True)
+        data = copying(test, c.panel, c.frequency, .03, details=True, bit_log_odds=logit(p),
+                       orientation_log_odds=logit(keep), groups=group, calibration=True)
         # Average likelihoods over rows within a leader. Both leaders
         # contribute equal weight despite having different counts.
         for i, sign, bit in product(range(len(p)), (0, 1), (0, 1)):
@@ -814,3 +839,139 @@ def test_actual_discovery_context_is_target_excluded_and_omission_is_reversible(
     skipped = run(replace(ctx, gap=None))
     _check(skipped.marginal_alt(), base.marginal_alt())
     np.testing.assert_array_equal(skipped.calls, base.calls)
+
+@pytest.mark.parametrize("bridge", ["none", "balanced", "supported", "partial"])
+@pytest.mark.parametrize("gap", [0., 5.e-6])
+def test_phase_needs_a_connection_between_supported_stretches(bridge, gap):
+    from haploom.emissions import cell_log_likelihood
+
+    # Two disjoint groups. An all-heterozygous library knows the
+    # dosage but cannot choose between the two possible connections.
+    a, b, x = [10, 0], [0, 10], [-1, -1]
+    ad = [[a, a, x, x], [b, b, x, x], [x, x, a, a], [x, x, b, b]] * 3
+    if bridge == "balanced":
+        ad.append([[5, 5]]*4)
+    if bridge in ("supported", "partial"):
+        ad.extend([[a]*4, [b]*4])
+    if bridge == "partial":
+        ad = [row+[x, x] for row in ad] + [[x]*4+[a, a], [x]*4+[b, b]]*3
+    ad = np.asarray(ad, np.int32)
+    length = ad.shape[1]
+    valid = (ad >= 0).all(2)
+    depth = np.where(valid, ad.sum(2), -1)
+    for step in (1, -1):
+        order = np.arange(length)[::step]
+        swap = np.arange(length)%2 > 0
+        reads = ad[::-1, order].copy()
+        reads[:, swap] = reads[:, swap, ::-1]
+        gl = cell_log_likelihood(reads)
+        q = cohort(gl, valid[::-1, order], leave_one_out=True)[1]
+        record = discover(gl, q, valid[::-1, order], np.full(length-1, gap),
+                          np.ones(length, bool), np.ones(length), outlier=.001,
+                          depth=depth[::-1, order], bp=np.arange(1, length+1)*100, swapped=swap)
+        block, = record.blocks
+        for result in (block.initial, block.selected):
+            assert len(result.calls) == 2
+            calls = np.where(result.calls < 0, -1, result.calls ^ swap)[:, order]
+            if bridge == "supported":
+                np.testing.assert_array_equal(np.sort(calls, axis=0), [[0]*4, [1]*4])
+                assert (calls == calls[:, :1]).all()
+                continue
+            split = length - 2
+            if bridge == "partial":
+                # Both assignments join the first four sites identically.
+                assert (calls[:, :split] == calls[:, :1]).all()
+                assert set(calls[:, 0]) == {0, 1}
+            else:
+                assert np.all(calls[:, :split] < 0)
+            assert np.all(calls[:, split:] < 0)
+            # Initial exposure uses only training nominations. It may
+            # have no pair of distinct words on the held-out stretch.
+            # The full selection must compare both actual connections.
+            if result is block.initial:
+                continue
+            assert result.tied >= 2
+            _check(result.margin, 0.)
+            # Preserve the supported relative phase inside both stretches
+            # for later conditioning, with neither connection preferred.
+            links = set()
+            for c, *_ in predictions(result):
+                h = (c.panel ^ swap)[:, order]
+                assert np.all(h[:, :split] == h[:, :1])
+                assert np.all(h[:, split:] == h[:, split:split+1])
+                links.add(int(h[0, 0] ^ h[0, -1]))
+            assert links == {0, 1}
+
+@pytest.mark.parametrize("witness", ["uninvolved", "balanced", "weak", "ordered"])
+def test_relative_identity_uses_the_carriers_and_preserves_the_read_order(witness):
+    from haploom.emissions import cell_log_likelihood
+    from haploom.local import _release
+
+    # Two candidate founders each have independent homozygous witnesses
+    # on both halves. The third word covers both but cannot phase either.
+    length = 8
+    first = np.array([[0]*length, [1]*length], np.int8)
+    ad = []
+    for end in (0, 4):
+        for row in first:
+            cells = np.full((length, 2), -1)
+            cells[end:end+4] = (10, 0) if row[0] == 0 else (0, 10)
+            ad.extend([cells]*8)
+    if witness == "uninvolved":
+        third = np.arange(length, dtype=np.int8)%2
+        first = np.vstack((first, third))
+        ad.extend([np.column_stack((10-10*third, 10*third))]*8)
+    else:
+        ad.append(np.full((length, 2), (6, 5) if witness == "weak" else (5, 5)))
+    ad = np.asarray(ad, np.int32)
+    gl = cell_log_likelihood(ad)
+    seen = (ad >= 0).all(2)
+    sign, persistence = np.zeros(seen.shape), np.zeros(seen.shape)
+    if witness == "ordered":
+        sign[-1] = .98
+        persistence[-1, 1:] = .94
+    block = LocalBlock(gl, np.broadcast_to([.25, .5, .25], gl.shape), seen, np.zeros(length-1),
+                       heterozygote_skew=sign, persistence=persistence,
+                       depth=np.where(seen, ad.sum(2), -1))
+    answer = _release(block, None, .001, .01, starts=[first])
+    assert len(answer.calls) == len(first)
+    if witness == "ordered":
+        assert answer.tied == 1
+        assert sorted(map(tuple, answer.calls)) == sorted(map(tuple, first))
+    else:
+        assert answer.tied >= 2
+        if witness == "uninvolved":
+            assert sum(np.array_equal(row, third) for row in answer.calls) == 1
+        assert np.count_nonzero(answer.calls < 0) == 2*length
+
+
+def test_storage_uses_the_granted_bytes_before_repeating_a_completed_fit():
+    from haploom import local_stage
+    from haploom.local import PanelRoom
+    from haploom.local_release import _archive_room
+    from haploom.local_store import _array_bytes, _metadata
+
+    # The reported K=20 case has three tied leaders and 37 more
+    # alternatives. A separate quota for each array would lose the
+    # whole search although the actual block fits its total byte grant.
+    rng = np.random.default_rng(715)
+    candidates = _tied(*rng.integers(2, size=(40, 20, 400), dtype=np.int8))
+    ranked = tuple(replace(c, objective=0. if i < 3 else -10.) for i, c in enumerate(candidates.candidates))
+    search = replace(candidates, tied=3, candidates=ranked)
+    block = _block(rng.integers(3, size=(20, 400)))
+    assert _archive_room(search, 400) == 33
+    seen = []
+
+    def fit(*, rows):
+        seen.append(rows)
+        limits = replace(block, row_room=rows.rows, archive_room=rows.archive)
+        return release(limits, search, .01)
+
+    result = local_stage._sized(fit)
+    assert seen == [PanelRoom(32, 32)]
+    assert result.tied == 3 and len(result.search.candidates) == 40
+    assert _array_bytes(_metadata(result, writing=True)) <= seen[0].retained_site()*400
+    # Bytes for the archive cannot stand in for a larger live HMM.
+    assert not PanelRoom(19, 99).covers(20, 33)
+    assert not PanelRoom(20, 32).covers(20, 33)
+    assert PanelRoom(20, 33).covers(20, 33)

@@ -23,6 +23,24 @@ def _design(length, *, ne=20, founders=3, generations=0):
     )
 
 
+def test_replicate_respects_explicit_draw_limit_and_replays_unpublished_id(monkeypatch):
+    from haploom.experiment import observation_id
+    from haploom.replicates import run_replicates
+
+    plan = Experiment(_design(500_000, ne=500) | dict(generating_rate_cm_per_mb=20))
+    expected, _ = plan.draw("x")
+    monkeypatch.setattr(drawing, "_genealogy_limit", lambda plan, contig: 1)
+    initial = _reservation(plan, "x")[0]
+    rows = {}
+    options = dict(emit=rows.__setitem__, analyze=observation_id, score=lambda key, truth: key,
+                   cpus=1, memory_bytes=256*_MIB, timeout_s=30)
+    with pytest.raises(MemoryError, match="interval workspace") as exc:
+        run_replicates(plan, [plan.replicate], worker_bytes=initial, **options)
+    assert not rows and any("worker_bytes" in note for note in exc.value.__notes__)
+    assert run_replicates(plan, [plan.replicate], worker_bytes=4*initial, **options) == 1
+    assert rows == {plan.replicate: {"x": observation_id(expected)}}
+
+
 def test_sparse_markers_do_not_admit_a_dense_genealogy(monkeypatch):
     # Six copies plus reference, one Morgan. Mean tree length is
     # 4 Ne * harmonic(6) = 980,000. Even three float64 values per

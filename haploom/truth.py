@@ -85,7 +85,19 @@ def _structure(data, panel, paths):
                     collapsed_carriers=collapsed.carriers, psv=panel.psv)
 
 
-def write_truth(path, plan, truth):
+# One Zstandard job per 4 Mi cells of truth, with a controller lease
+# per helper. At 60 M and 338 M cells eight jobs were within 0.03 s
+# and 0.06 s of sixteen. Leave remaining cores available for BCF.
+_CODEC_BYTES = 8 << 20
+
+
+def compression_lanes(cells):
+    from compression.zstd import CompressionParameter
+
+    return min(8, cells >> 22, CompressionParameter.nb_workers.bounds()[1])
+
+
+def write_truth(path, plan, truth, *, helpers=0):
     """Write a fresh, pickle-free NPZ for a single Experiment.draw result.
 
     Dense fields use [sample, marker, copy], [sample, marker] for cell
@@ -128,8 +140,17 @@ def write_truth(path, plan, truth):
     # readable by NumPy and bounds time spent packing long chromosomes.
     with zipfile.ZipFile(path, "x", compression=zipfile.ZIP_ZSTANDARD, compresslevel=1) as archive:
         for key, value in data.items():
+            array = np.asarray(value)
             with archive.open(key + ".npy", "w", force_zip64=True) as stream:
-                np.lib.format.write_array(stream, np.asarray(value), allow_pickle=False)
+                # Python 3.14 exposes the worker option on the codec,
+                # but ZipFile only forwards a level. Keep its standard
+                # member, CRC and ZIP64 writer. Workers serve one stream.
+                workers = min(helpers, array.nbytes // _CODEC_BYTES)
+                if workers:
+                    from compression.zstd import CompressionParameter as P, ZstdCompressor
+
+                    stream._compressor = ZstdCompressor(options={P.compression_level: 1, P.nb_workers: workers})
+                np.lib.format.write_array(stream, array, allow_pickle=False)
 
 
 def read_truth(path, *, fields=None):

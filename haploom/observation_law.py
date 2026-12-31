@@ -107,6 +107,12 @@ def independent_background(alt_frequency):
     return _independent(f, f)
 
 
+def _copy_background(background):
+    """The joint dosage law and the ALT marginal of a single unknown copy."""
+    q = _dosages(_probabilities(background, "copy background"))
+    return q, q[..., 2] + .5*q[..., 1]
+
+
 def copy_dosage(first, second, background, *, same_row=False):
     """Predict the true dosage for one pair of alleles at each site.
 
@@ -119,8 +125,7 @@ def copy_dosage(first, second, background, *, same_row=False):
     Do not multiply independent cell marginals to integrate a shared
     unknown allele over several carriers.
     """
-    q = _dosages(_probabilities(background, "copy background"))
-    f = q[..., 2] + .5 * q[..., 1]
+    q, f = _copy_background(background)
     a, b, shared, f = np.broadcast_arrays(first, second, same_row, f)
     if (shared.dtype.kind != "b" or any(x.dtype.kind not in "iu" or np.any((x < -2) | (x > 1))
                                         for x in (a, b))
@@ -408,7 +413,7 @@ def _pair_scores(units, pairs, single):
     return out
 
 
-def _mixture(parts):
+def _mixture(parts, map_work):
     """Pack the retained profiles once for the shared grid-pair scan."""
     n = sum(len(p.units) for p in parts)
     if n == 0:
@@ -417,7 +422,16 @@ def _mixture(parts):
     np.concatenate([p.units.T for p in parts], axis=1, out=units)
     single = len(_GRID) - 1 if not np.any(units) else int(units.sum(axis=1).argmax())
     pairs = np.column_stack(np.triu_indices(len(_GRID), 1))
-    scores = _pair_scores(units, pairs, single)
+    scores = np.empty((len(pairs), 2))
+
+    def price(i):
+        scores[i:i+1] = _pair_scores(units, pairs[i:i+1], single)
+
+    # The unit profiles are shared. A simultaneous pair owns two
+    # scratch vectors and a private score, in canonical grid order.
+    price.scratch = 16*n + 16
+    for _ in map_work(price, range(len(pairs))):
+        pass
     best = scores[:, 0].argmax()
     gain, share = scores[best]
     i, j = pairs[best] if gain > 0. else (single, single)
@@ -442,7 +456,7 @@ def _profile_peak(x, values, slope):
     return float(expit(knots[best])), False, False
 
 
-def estimate_outliers(parts) -> OutlierEstimate:
+def estimate_outliers(parts, *, map_work=map) -> OutlierEstimate:
     """One logit-regularized pilot fit and its unpenalized diagnostics.
 
     Marginalizing over representation of a stretch can give several
@@ -477,4 +491,4 @@ def estimate_outliers(parts) -> OutlierEstimate:
     rate, _, _ = _profile_peak(x, relative - .5*precision*delta**2, derivative - precision*delta)
     return OutlierEstimate(rate, True, observed, informative, mass, grid,
                            tuple(map(float, relative)), grid_max, raw, _floor(informative),
-                           lower, upper, _mixture(parts))
+                           lower, upper, _mixture(parts, map_work))

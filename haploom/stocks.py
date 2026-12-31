@@ -298,7 +298,7 @@ def plan_stocks(specs, order, rng) -> StockPlan:
     return StockPlan(tuple(populations), order, tuple(stocks))
 
 
-def stock_paths(plan, axis, rng, *, transmit=None):
+def stock_paths(plan, axis, rng, *, transmit=None, progress=None):
     """Flatten selected diploids into a tuple of sparse paths in cross order.
 
     Pass a fresh contig generator. An optional structural transmit callback
@@ -325,6 +325,8 @@ def stock_paths(plan, axis, rng, *, transmit=None):
                     transmit(previous[parent], axis, np.random.Generator(np.random.Philox(key=key)))
                     for parent, key in zip(parents, pair_keys, strict=True)
                 ))
+                if progress is not None:
+                    progress()
             previous = current
         selected[stock.name] = iter([previous[i] for i in stock.taken])
     return tuple(path for name in plan.order for path in next(selected[name]))

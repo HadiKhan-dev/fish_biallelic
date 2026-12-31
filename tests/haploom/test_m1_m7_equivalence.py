@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scipy.special import logit
 import csv
 import json
 import math
@@ -656,7 +657,7 @@ def _problem(catalogs, gl, rows, *, span=.002, observed=None, reach=0, mass=.01,
     for i, calls in enumerate(catalogs):
         start = i*width
         p = np.where(calls == 1, .999, np.where(calls == 0, .001, .5))
-        selected = chromosome._Selected(calls, p, np.ones_like(p),
+        selected = chromosome._Selected(calls, logit(p), logit(np.ones_like(p)),
                                         np.broadcast_to(np.arange(len(calls))[:, None], p.shape),
                                         np.zeros(width))
         blocks.append(local.LocalResult(start, start+width, np.arange(start, start+width), None, selected))

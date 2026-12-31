@@ -159,6 +159,18 @@ def test_weakly_supported_first_octave_adds_qc_mass_only():
     assert fit.reach_bp[0] == 50
     assert 0 < fit.applied_tail[0, 1] < fit.omitted[0] < fit.omitted_upper[0]
     close(fit.neighbour_mass[0], .5 * (1. + fit.applied_tail[0, 1]))
+    # Deleting one region leaves the 25 bp contrast constant. The 40 bp
+    # mean is (10 - sign)/23, with 17 positive and seven negative signs.
+    loss = .5 * (10 - np.repeat([1., -1.], [17, 7])) / 23
+    close(fit.neighbour_mass_se[0], np.sqrt(23) * loss.std())
+
+    # An omitted tail contributes neither mass nor regional variability.
+    c = np.logical_xor(b, np.arange(24)[:, None] >= 12)
+    counts[0, 3::4, 0] = 2 * c.ravel()
+    control = fit_read_dependence(bp, counts, np.ones(len(bp), bool))
+    assert control.range_bp[0] == control.reach_bp[0] == 25
+    close(control.neighbour_mass[0], .5)
+    close(control.neighbour_mass_se[0], 0.)
 
 
 @pytest.mark.parametrize("intensity", ["compressed", "regional"])

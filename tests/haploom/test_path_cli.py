@@ -114,11 +114,12 @@ def test_scatter_terminal_command_and_saved_options(complete, node, tmp_path):
     with pytest.raises(ValueError, match="assembly"):
         with view.assembly("chr1"):
             pytest.fail("opened an absent shard")
-    _check_tables(root, ["chr2"])
+    first_dir = Path(first["chr2"]["output"]).parent
+    _check_tables(first_dir, ["chr2"])
     # An included but unfinished shard cannot inherit the other shard's decisions.
     subset = runs.run(root, stop_after="quality", contigs=["chr1"], budget=node)
     assert "assembly" not in subset["ties"]["stages"]
-    _check_tables(root, ["chr2"])
+    _check_tables(first_dir, ["chr2"])
     key = view.product_identity("assembly", "chr2")
     second = _execute(BIN, "assembly", root, "--contigs", "chr1", "--cores", "1", "--memory-limit", "1GiB")
     assert list(second) == ["chr1"] and not second["chr1"]["reused"]
@@ -126,15 +127,20 @@ def test_scatter_terminal_command_and_saved_options(complete, node, tmp_path):
     status = _execute(BIN, "status", root, "--json")
     assert status["state"] == "complete" and status["stage"] == "assembly"
     assert all(entry["tables_current"] for entry in status["assembly"].values())
-    _check_tables(root, NAMES)
+    _check_tables(Path(second["chr1"]["output"]).parent, ["chr1"])
+    _check_tables(first_dir, ["chr2"])
+    gathered = tmp_path/"gathered"
+    runs.report(root, gathered, budget=node)
+    full = _check_tables(gathered, NAMES)
     resumed = runs.assembly(root, budget=node)
+    assert _check_tables(root, NAMES) == full  # identical saved summaries
     assert all(r["reused"] for r in resumed.values())
     with pytest.raises(ValueError, match="feedback"):
         runs.assembly(root, budget=node, feedback_rounds=2)
     assert view.product_identity("assembly", "chr2") == key
 
 
-def test_concurrent_terminal_shards_share_output_and_keep_contig_order(complete, node, tmp_path):
+def test_concurrent_terminal_shards_keep_outputs_and_gather_in_input_order(complete, node, tmp_path):
     root = tmp_path / "together"
     runs.copy_run(complete, root, through="discovery", budget=node)
 
@@ -144,10 +150,97 @@ def test_concurrent_terminal_shards_share_output_and_keep_contig_order(complete,
     with ThreadPoolExecutor(2) as pool:
         replies = list(pool.map(fit, reversed(NAMES), timeout=60))
     assert [list(reply) for reply in replies] == [["chr1"], ["chr2"]]
-    _check_tables(root, NAMES)
+    for name, receipt in zip(reversed(NAMES), replies, strict=True):
+        _check_tables(Path(receipt[name]["output"]).parent, [name])
+    assert not (root/"assembly"/"assembly_summary.json").exists()
+    gathered = tmp_path/"ordered"
+    runs.report(root, gathered, budget=node)
+    _check_tables(gathered, NAMES)
     status = runs.status(root)
     assert status["state"] == "complete"
     assert all(row["tables_current"] for row in status["assembly"].values())
+
+
+def test_shard_visits_only_requested_products_and_reuses_joint_decision(complete, node, tmp_path, monkeypatch):
+    from haploom import family_stage, observation_report, path_report, quality_store
+
+    root = tmp_path/"staged"
+    runs.copy_run(complete, root, through="discovery", budget=node)
+    # A copy must first reopen its own family payload under the shared claim.
+    full = runs.run(root, budget=node, stop_after="relatedness")
+    reads, encoded, assessed, decoded = [], [], [], []
+    tile, archive = observation_report._tile, path_report._archive
+    read, joint = quality_store.read_payload, family_stage._read
+
+    def observe(reader, i, *args):
+        reads.append((reader.contig, i))
+        return tile(reader, i, *args)
+
+    def write(folder, name, *args):
+        encoded.append(name)
+        return archive(folder, name, *args)
+
+    def assessment(product, **kw):
+        assessed.append(product.parent.name)
+        return read(product, **kw)
+
+    def families(*args, **kwargs):
+        decoded.append(1)
+        return joint(*args, **kwargs)
+
+    monkeypatch.setattr(observation_report, "_tile", observe)
+    monkeypatch.setattr(path_report, "_archive", write)
+    monkeypatch.setattr(quality_store, "read_payload", assessment)
+    monkeypatch.setattr(family_stage, "_read", families)
+    for name in NAMES:
+        # Physical tiles can straddle a filter boundary or a worker cut.
+        # Verify one visit per actual tile, irrespective of scheduling order.
+        with runs.observations(root, name, budget=node) as saved:
+            expected_tiles = [(name, i) for i in range(saved.tile_count)]
+        reads.clear()
+        result = runs.run(root, stop_after="assembly", contigs=[name], feedback_rounds=0, budget=node)
+        assert sorted(reads) == expected_tiles
+        assert result["contigs"] == [name] and list(result["quality"]) == [name]
+        assert result["relatedness"]["contigs"] == NAMES
+        # Tiny rounding differences are immaterial in cM per megabase.
+        np.testing.assert_allclose(result["relatedness"]["working_rate_cm_per_mb"],
+                                   full["relatedness"]["working_rate_cm_per_mb"], rtol=1.e-9, atol=1.e-9)
+        assert result["assembly_summary"]["n_contigs"] == 1
+        expected = Path(result["quality"][name]["output"]).name
+        assert set(assessed) == {expected}
+        assessed.clear()
+    assert encoded == NAMES and not decoded
+
+    # A cached rate does not excuse an incompatible pilot or an altered family.
+    with pytest.raises(ValueError, match="different evidence, pilot or settings"):
+        runs.assembly(root, contigs=["chr2"], budget=node, outlier_rate=.02)
+    reads.clear()
+    again = runs.assembly(root, contigs=["chr1"], budget=node)
+    assert again["chr1"]["reused"] and encoded == NAMES and sorted(reads) == expected_tiles
+    assert not decoded
+    product = Path(full["relatedness"]["checkpoint"])
+    product.write_bytes(b"truncated checkpoint")
+    with pytest.raises(ValueError, match="checkpoint"):
+        runs.assembly(root, contigs=["chr2"], budget=node)
+
+
+def test_damaged_sibling_is_detected_at_its_shard_and_the_gather(complete, node, tmp_path):
+    root = tmp_path/"sibling"
+    runs.copy_run(complete, root, through="assembly", budget=node)
+    home = runs._location(root)
+    ad, key = runs._product(home, runs._state(home), "chr1")
+    with records.observation_reader(ad, key) as reader:
+        offset = int(reader._data()[0][-1][0])
+    with ad.open("r+b") as stream:
+        stream.seek(offset)
+        byte = stream.read(1)[0]
+        stream.seek(offset)
+        stream.write(bytes([byte ^ 1]))
+    assert runs.assembly(root, contigs=["chr2"], budget=node)["chr2"]["reused"]
+    with pytest.raises(ValueError, match="damaged checkpoint"):
+        runs.assembly(root, contigs=["chr1"], budget=node)
+    with pytest.raises(ValueError, match="damaged checkpoint"):
+        runs.report(root, tmp_path/"all", budget=node)
 
 
 def test_report_reselection_repair_and_unrelated_files(complete, node, tmp_path):
@@ -240,6 +333,10 @@ def test_copy_completed_shard_and_repair_only_the_damaged_report(complete, node,
     stale = open_copy.status(contigs=["chr2"])["assembly"]["chr2"]
     assert stale["complete"] and not stale["tables_current"]  # shared publication
     assert runs.assembly(copied, contigs=["chr2"], budget=node)["chr2"]["reused"]
+    assert damaged.read_bytes() == b"short"  # repairing this shard leaves siblings alone
+    current = open_copy.status()["assembly"]
+    assert current["chr2"]["tables_current"] and not current["chr1"]["tables_current"]
+    assert all(row["reused"] for row in runs.assembly(copied, budget=node).values())
     assert runs._stamp(retained) == stamp
     with np.load(damaged, allow_pickle=False) as archive:
         assert str(archive["contig"]) == "chr1"
@@ -667,3 +764,30 @@ def test_interrupted_component_copy_and_progress_loss(complete, node, tmp_path, 
         assert resume()["reused"] and not attempts
         assert smaller.snapshot().cpus == 0
     assert runs.status(source)["assembly"]["chr2"] == partial
+
+
+def test_all_dependent_reports_require_a_complete_family_fit(tmp_path, node):
+    root = tmp_path/"early"
+    runs.run(SOURCE, output=root, budget=node, stop_after="quality")
+    for stage in ("relatedness", "discovery", "assembly"):
+        with pytest.raises(ValueError, match="complete family fit"):
+            runs.report(root, tmp_path/stage, stage=stage, budget=node)
+        assert not (tmp_path/stage).exists()
+
+
+def test_light_and_full_open_validate_the_family_axis(complete, node, monkeypatch):
+    from haploom import family_stage
+
+    check = family_stage._check_key
+    seen = []
+
+    def verify(saved, expected):
+        check(saved, expected)
+        seen.append(saved)
+
+    monkeypatch.setattr(family_stage, "_check_key", verify)
+    view = api.open_results(complete, budget=node)
+    for flags in (True, False):
+        seen.clear()
+        with view.assembly(NAMES[0], flags_only=flags):
+            assert len(seen) == 1

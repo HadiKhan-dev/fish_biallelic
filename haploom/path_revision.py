@@ -13,6 +13,7 @@ from numba import njit
 
 from . import path_search
 from .local_release import redraw_share
+from .local_sweep import CHANNELS, LOG
 from .path_data import _piece, _scores, exchange, pair_terms, site_alleles, site_evidence
 from .path_levels import sample_tiles
 from .path_refit import _aliases, _outside
@@ -56,7 +57,7 @@ def _packet(data, blocks, grid, panel, edits, widths, touched, spelling):
     source = np.repeat(bins, widths[bins])
     shape = len(axis), k
     sites = np.empty(len(axis), np.int64)
-    alleles = np.empty((*shape, 4))
+    alleles = np.empty((*shape, CHANNELS))
     groups = np.empty(shape, np.int64)
     failure = np.empty(len(axis))
     rows = panel.paths[source] if spelling is None else spelling[axis]
@@ -77,8 +78,10 @@ def _packet(data, blocks, grid, panel, edits, widths, touched, spelling):
         at = stop
 
     flip = reversed_bits[:, axis].T
-    alleles[flip, 0] = 1.-alleles[flip, 0]
-    alleles[flip, 2:] = alleles[flip, 2:][:, ::-1]
+    # Reverse conditional and marginal masses in both coordinates.
+    for offset in (0, LOG):
+        for left, right in ((offset, offset+5), (offset+2, offset+3)):
+            alleles[flip, left], alleles[flip, right] = alleles[flip, right], alleles[flip, left]
     owner = 4*rows + labels[:, axis].T
 
     def distinct(labels):
@@ -210,13 +213,15 @@ def _force(packet, n, t, left, right, following, score):
     unknown = names[-1]
     # Two deterministic bits, outside every existing orientation group.
     # Reuse the original pair law, including the named redraw chance.
-    values = np.empty((k+2, 4))
+    values = np.empty((k+2, CHANNELS))
     groups = np.empty(k+2, np.int64)
     values[:k], groups[:k] = alleles[t], group[t]
     groups[k:] = group[t].max()+1
     fixed = np.empty((k+2, 2, 2))
     for x in range(2):
-        values[k+x] = float(x), 1., 1.-x, float(x)
+        values[k+x, :LOG] = float(x), 1., 1.-x, float(x), 0., 1.-x
+        for field in range(LOG):
+            values[k+x, LOG+field] = 0. if values[k+x, field] else -np.inf
         for j in range(-1, k+1):
             h = k+x if j == k else j
             u, v = pair_terms(law, values, groups, k+x, h, False)

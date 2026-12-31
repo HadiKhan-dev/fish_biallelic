@@ -13,14 +13,33 @@ slot need not identify a biological parent or even its direction.
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain
 
 import numpy as np
 from numba import njit
 from scipy.special import logsumexp
 
+from ._arrays import integer_order, readonly
 from .observation_law import independent_background
+
+
+@dataclass
+class FamilySteps:
+    """Small completed results and one resumable partition, never site messages."""
+
+    values: dict = field(default_factory=dict)
+    publish: Callable | None = None
+
+    def record(self, name, value):
+        self.values[name] = value
+        if self.publish is not None:
+            self.publish(name, self.values)
+
+    def finish(self, name, calculate, *args, **options):
+        if name not in self.values:
+            self.record(name, calculate(*args, **options))
+        return self.values[name]
 
 
 @dataclass(frozen=True)
@@ -95,7 +114,7 @@ def one_source(log_likelihood, frequency) -> FamilyLaws:
     error channel. Missing cells are all zeros. Keep this array unchanged.
     The sample's own likelihood is also the input to its slot posterior.
     """
-    raw = np.ascontiguousarray(log_likelihood, dtype=np.float64)
+    raw = readonly(log_likelihood, float)
     p = np.asarray(frequency)
     if (raw.ndim != 3 or raw.shape[2] != 3 or p.shape != (raw.shape[1],)
             or not math.isfinite(raw.min(initial=0.)) or not math.isfinite(raw.max(initial=0.))):
@@ -135,10 +154,22 @@ def _marginal(terms):
     peak = -math.inf
     for x in terms:
         peak = max(peak, x)
+    if peak == -math.inf:
+        return peak
     total = 0.
     for x in terms:
         total += math.exp(x-peak)
     return peak + math.log(total)
+
+
+@njit(cache=True, nogil=True)
+def _integrate_classes(table):
+    if table.shape[1] == 1:
+        return table[:, 0].copy()
+    out = np.empty(len(table))
+    for i in range(len(table)):
+        out[i] = _marginal(table[i])
+    return out
 
 
 @njit
@@ -182,7 +213,20 @@ def _message(first, change, laws, site, parent, scaled, out, n):
             for h in range(n):
                 total += scaled[g, h]*law[h]
             out[b, g] = total
-    return first[k] + change[k]
+
+
+@njit(inline="always")
+def _changed(keys, base, second, parent):
+    """A tile's private message depends on the signed change and private slot.
+
+    Cache only the last key for each touched family. Half-sib links
+    share that message on either side of the pair.
+    """
+    if keys[base, 0] == second and keys[base, 1] == parent:
+        return False
+    keys[base, 0] = second
+    keys[base, 1] = parent
+    return True
 
 
 @njit
@@ -214,8 +258,8 @@ _MIN_MASS = np.finfo(np.float64).tiny * 2.**32
 def _contract(sums, laws, index, query, classes, linked):
     # Give the compiler the static size of the ordinary diploid dot
     # products. Use the same matrix operations for all state spaces.
-    if len(index) == 3:
-        return _reduce(sums, laws, index, query, classes, linked, 3)
+    if len(index) == 3 and classes == 1:
+        return _reduce(sums, laws, index, query, 1, linked, 3)
     return _reduce(sums, laws, index, query, classes, linked, len(index))
 
 
@@ -236,27 +280,35 @@ def _reduce(sums, laws, index, query, classes, linked, states):
     row = np.empty(states)
     scratch = np.empty(states)
     scaled = np.empty((states, states))
-    left = np.empty((classes, states))
-    right = np.ones((third, states))
+    keys = np.full((len(sums), 2), -2, np.int64)
+    messages = np.empty((len(sums), sums.shape[1], classes, states))
     for q in range(len(query)):
         base, other, sign, u, v = query[q]
         # An absent change multiplies by one, the final row.
         second = -1 if sign == 0 else other + (len(sums) if sign < 0 else 0)
         a_count = classes if u < 0 else 1
         b_count = classes if v < 0 else 1
+        first_new = _changed(keys, base, second, v)
+        other_new = linked and _changed(keys, other, -1, -1)
         product.fill(1.)
         shift = 0.
         for site in range(sums.shape[1]):
-            scale = _message(factors[base, site], factors[second, site],
-                             probability, site, v, scaled, left[:b_count], states)
+            if first_new:
+                _message(factors[base, site], factors[second, site], probability, site,
+                         v, scaled, messages[base, site, :b_count], states)
+            scale = factors[base, site, -1] + factors[second, site, -1]
             if linked:
-                scale += _message(factors[other, site], factors[-1, site],
-                                  probability, site, -1, scaled, right, states)
+                if other_new:
+                    _message(factors[other, site], factors[-1, site], probability, site,
+                             -1, scaled, messages[other, site], states)
+                scale += factors[other, site, -1]
             shift += scale
             for b in range(b_count):
                 for c in range(third):
                     for g in range(states):
-                        row[g] = left[b, g]*right[c, g]
+                        row[g] = messages[base, site, b, g]
+                        if linked:
+                            row[g] *= messages[other, site, c, g]
                     for a in range(a_count):
                         s = a if u < 0 else u
                         total = 0.
@@ -284,16 +336,23 @@ def _reduce(sums, laws, index, query, classes, linked, states):
 
 
 def _compact(indices, size, start=0):
-    """Rewrite IDs to a dense tile axis in O(size + requests). Preserve -1."""
-    mapping = np.full(size+1, -1, np.int64)
-    if np.any(indices >= size) or np.any(indices < -1):
+    """Dense, sorted IDs in linear work per tile. Preserve the absent slot -1.
+
+    Clearing a roster-sized lookup at every pair tile adds an extra
+    sample axis. Radix order only the requested rows, including repeats.
+    """
+    flat = indices.ravel()
+    if not len(flat):
+        return flat
+    order = integer_order(flat)
+    ids = flat[order]
+    if ids[0] < -1 or ids[-1] >= size:
         raise IndexError("invalid family or sample index")
-    mapping[indices] = 0
-    mapping[-1] = -1
-    active = np.flatnonzero(mapping == 0)
-    mapping[active] = start + np.arange(len(active))
-    indices[:] = mapping[indices]
-    return active
+    first = ids >= 0
+    first[1:] &= ids[1:] != ids[:-1]
+    flat[order] = np.where(ids < 0, -1, first.cumsum() + start - 1)
+    indices[:] = flat.reshape(indices.shape)
+    return ids[first]
 
 
 def _index(h):
@@ -322,6 +381,10 @@ def _composition(laws, members, offsets, slots, query, unit, table, linked):
 # Split transient member and slot tables into site tiles. This target affects
 # residency and dispatch only. Widening a tile leaves the class prior intact.
 _TILE_BYTES = 32 << 20
+# A worker can retain its last transient allocation between offers.
+# Split contractions at the same byte grain as the class tables.
+_CLASS_BYTES = 2 << 20
+_CONTRACTION_WORK = 1 << 19
 
 
 def site_bytes(members, rows, slots, states, classes):
@@ -333,6 +396,7 @@ def site_bytes(members, rows, slots, states, classes):
     packed = states*(states+1)//2
     gather = members*packed + slots*states
     factors = (2*rows+1)*(packed+1) + (classes+slots)*states
+    factors += rows*(classes*states + 2)  # Private messages and change identifiers.
     return 8*(rows*packed + (classes+slots)*states + max(gather, factors))
 
 
@@ -450,11 +514,14 @@ class FamilyModel:
         if not len(query) or lo == hi:
             return table, shape
         per_site = site_bytes(len(members), len(rows), len(slots), states, classes)
-        width = min(hi-lo, max(1, _TILE_BYTES//per_site))
+        width = min(hi-lo, max(1, _CLASS_BYTES//per_site))
         if self.map_jobs is not None:
-            # Split even when few families fit a complete chromosome in
-            # one tile. Matrix-vector work scales with h² per private law.
-            width = min(width, max(1, (1 << 19)//(len(query)*states*states*classes)))
+            # A full wave gives the complete team independent sums.
+            # Avoid tiny jobs on short spans and thousands of submissions
+            # for the same large query table. Tile bytes still bound RAM.
+            lanes = getattr(self.map_jobs, "workers", hi-lo)
+            grain = _CONTRACTION_WORK // (len(query)*states*states*classes)
+            width = min(width, max(grain, (hi-lo+lanes-1)//lanes))
         scratch = per_site*width + table.nbytes + 8192
 
         def evaluate(first):
@@ -476,7 +543,7 @@ class FamilyModel:
         table, shape = self._table(*args, **kwargs)
         # Reduce only the class axis, including for an empty proposal batch.
         flat = table.reshape(len(table), math.prod(table.shape[1:]))
-        result = np.logaddexp.reduce(flat, axis=1).reshape(shape)
+        result = _integrate_classes(flat).reshape(shape)
         return result if shape else float(result)
 
     def score(self, base, change=-1, sign=1, slots=(-1, -1), unit=0):

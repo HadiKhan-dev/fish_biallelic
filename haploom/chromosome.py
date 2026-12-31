@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from . import path_data, path_search
+from .local import PanelRoom
+from .local_release import BitEvidence
 from .scenario import DEFAULT_FEEDBACK_ROUNDS
 
 if TYPE_CHECKING:
@@ -25,24 +27,18 @@ LOCAL, REFIT, REPLACED, FILLED, SPLIT, EXTERNAL = 1, 2, 4, 8, 16, 32
 
 
 @dataclass(frozen=True)
-class _Selected:
+class _Selected(BitEvidence):
     """One replacement for the information supplied by a local fit."""
 
     calls: np.ndarray
-    alt_probability: np.ndarray
-    row_orientation: np.ndarray
+    bit_log_odds: np.ndarray
+    orientation_log_odds: np.ndarray
     orientation_groups: np.ndarray
     failure_probability: np.ndarray
     latent: np.ndarray | None = None
     consensus_alt_probability: np.ndarray | None = None
     witness: np.ndarray | None = None
     leader: int = 0
-
-    @property
-    def calibrated_alt_probability(self):
-        from .local_release import _calibrated
-
-        return _calibrated(self.alt_probability, self.failure_probability)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -97,7 +93,7 @@ def _latent(release, scored):
 
 
 def _resolve(block, original, release, scored, latent):
-    return LocalRows(scored.calls, scored.alt_probability, scored.row_orientation,
+    return LocalRows(scored.calls, scored.bit_log_odds, scored.orientation_log_odds,
                      scored.orientation_groups, scored.failure_probability, latent,
                      getattr(scored, "consensus_alt_probability", None), getattr(scored, "witness", None),
                      getattr(scored, "leader", 0), block=int(block), original=original, release=release)
@@ -195,7 +191,7 @@ def _leaders(release):
     return release.search.candidates[:release.tied] if getattr(release, "tied", 1) > 1 else ()
 
 
-def _incumbents(release):
+def _incumbents(release, swapped):
     """Every previously selected complete panel competes on the new evidence.
 
     Public calls can contain abstentions. Only a stored complete hypothesis
@@ -204,13 +200,16 @@ def _incumbents(release):
     """
     search = getattr(release, "search", None)
     if search is not None:
-        return sorted((c.panel for c in search.candidates[:search.tied]), key=_words)
+        return sorted((c.panel for c in search.candidates[:search.tied]),
+                      key=lambda panel: _words(panel, swapped))
     latent = getattr(release, "latent", None)
     return [] if latent is None else [latent]
 
 
-def _words(panel):
-    """Canonical sequence key for representation, independent of row order."""
+def _words(panel, swapped):
+    """Canonical physical alleles for a tie, independent of coding and row order."""
+    if swapped is not None:
+        panel = panel ^ swapped
     return sorted(row.tobytes() for row in panel)
 
 
@@ -258,7 +257,7 @@ def _exterior(data, blocks, tied, morgans, mass, map_work, cuts=None):
         cuts = path_search.partition(morgans, blocks, map_work)
     pilot = list(blocks)
     for i in tied:
-        p = np.full((1, len(blocks[i].indices)), .5)
+        p = np.zeros((1, len(blocks[i].indices)))
         off = _Selected(np.full(p.shape, -1, np.int8), p, p, np.zeros(p.shape, np.int64), np.ones(p.shape[1]))
         pilot[i] = replace(blocks[i], selected=off)
     grid = path_search.prepare(data, pilot, morgans, mass, map_work, cuts)
@@ -325,7 +324,7 @@ def _condition(data, blocks, source, morgans, mass, map_work, cuts):
     product of tied dictionaries is fitted. Record the full comparisons
     omitted even when one exterior proposal is clearly preferred.
     """
-    from .local_release import predictions
+    from .local_release import leader_odds
 
     tied = [i for i, block in enumerate(blocks) if _leaders(block.selected)]
     if not tied:
@@ -337,7 +336,7 @@ def _condition(data, blocks, source, morgans, mass, map_work, cuts):
         release = block.selected
         a, z = spans[i]
         ratios, rows = [], []
-        for candidate, p, keep, group in predictions(release):
+        for candidate, p, keep, group in leader_odds(release):
             row = _Selected(candidate.panel, p, keep, group, release.failure_probability, candidate.panel)
             grid = path_search.prepare(data, [replace(block, selected=row)], morgans, mass,
                                        map_work, (cuts[i],))
@@ -350,7 +349,8 @@ def _condition(data, blocks, source, morgans, mass, map_work, cuts):
         # never a witness for its phase or a preference in the score.
         threshold = max(ratios)*np.exp(-path_search._SCORE_TOLERANCE)
         equal = [j for j, ratio in enumerate(ratios) if ratio >= threshold]
-        chosen = min(equal, key=lambda j: _words(rows[j].latent))
+        swapped = None if data.swapped is None else data.swapped[block.indices]
+        chosen = min(equal, key=lambda j: _words(rows[j].latent, swapped))
         scored[i] = replace(block, selected=_representative(release, chosen))
         events.append(dict(operation="leader", block=int(source[i]), score_ratios=ratios, selected=chosen,
                            tied=len(equal), omitted=len(rows)-1,
@@ -410,7 +410,7 @@ def _change(left, right):
         return "count" if len(left.calls) != len(right.calls) else "calls"
     if not np.array_equal(left.orientation_groups, right.orientation_groups):
         return "orientation"
-    for field in ("alt_probability", "row_orientation", "failure_probability"):
+    for field in ("bit_log_odds", "orientation_log_odds", "failure_probability"):
         if not close(getattr(left, field), getattr(right, field)):
             return "probability"
     return None
@@ -424,8 +424,7 @@ def _reselect(data, blocks, grid, panel, update, *, row_room, scored, selection_
     block. The pooled local search also nominates residual sequences
     from the observations, including a row missed on both flanks.
     """
-    from .local import LargerPanel, LocalResult, _frontier, _release
-    from .local_release import _calibrated
+    from .local import _frontier, _release
 
     # Nested native sample work needs an independent executor. A direct
     # caller with a single map can distribute blocks without nesting it.
@@ -442,32 +441,25 @@ def _reselect(data, blocks, grid, panel, update, *, row_room, scored, selection_
         swapped = None if data.swapped is None else data.swapped[sites]
         # A search restart cannot settle an existing tie just by losing
         # the competing starts. All compete on the same observations.
-        seeds = _incumbents(block.selected)
+        seeds = _incumbents(block.selected, swapped)
         # Reconsider the same per-count starts used by local selection.
         # Rescore them, never add their earlier objectives to this fit.
         if block.initial is not None:
             seeds.extend(_frontier(block.initial.search))
-        try:
-            operation = partial(_release, starts=(templates, *seeds), feedback=True)
-            raw = execute(operation, target, swapped, data.outlier, grid.mass)
-        except LargerPanel as need:
-            # A reservation request reaches the owner after every outstanding
-            # tile finishes. Do not release the shared inputs any earlier.
-            return need.args[0]
+        # Let the block owner close admissions and drain its active
+        # siblings on a growth request, just as in first selection.
+        operation = partial(_release, starts=(templates, *seeds), feedback=True)
+        raw = execute(operation, target, swapped, data.outlier, grid.mass)
         if raw is None:
             return block, None
         failure = block.selected.failure_probability
-        row = replace(raw, calibrated_alt_probability=_calibrated(raw.alt_probability, failure),
-                      failure_probability=failure)
+        row = replace(raw, failure_probability=failure)
         reason = _change(block.selected, row)
         if reason is None:
             return block, None
-        return LocalResult(block.start,block.stop,sites,block.initial,row), reason
+        return replace(block, indices=sites, selected=row), reason
 
     revised = list(block_map(select, list(enumerate(blocks))))
-    needed = max((size for size in revised if isinstance(size,int)), default=0)
-    if needed:
-        raise LargerPanel(needed)
     changes = tuple((i, reason) for i, (_, reason) in enumerate(revised) if reason)
     return [block for block, _ in revised], changes
 
@@ -589,13 +581,14 @@ def _assemble(data, blocks, source, morgans, mass, map_work, rounds, *, row_room
     if searched is None or isinstance(searched, path_hierarchy.Continuation):
         levels = getattr(progress, "levels", None)
         with (levels(saved, searched) if levels else nullcontext({})) as options:
-            searched = path_search.reconstruct(grid, current, data, morgans, row_room, **options)
+            live = PanelRoom.limits(row_room).rows
+            searched = path_search.reconstruct(grid, current, data, morgans, live, **options)
         del options
         if progress is not None:
             progress.save(saved, searched)
     panel, events, rivals = searched
     del saved
-    events.extend(leaders)
+    events = [*events, *leaders]
     trace.extend(dict(row, iteration=iteration) for row in events)
     revised, comparison, best_fit = path_refit.challenge(data, current, grid, panel, map_work=map_work)
     trace.append(dict(comparison, iteration=iteration, best_fit=best_fit.frequency_trace()))
@@ -695,13 +688,14 @@ def workspace(panels, samples, sites, gaps, *, row_room=None, path_room=0, parti
     directions, a transient local tile, observation evidence, records
     and search. Reserve on the actual map and local dimensions.
     """
-    from .local import ARCHIVE_BYTES
     from .path_sum import scratch_bytes
     from .path_refit import scratch_bytes as refit_bytes
     from .path_levels import _FAN_IN
 
     if partitioning is None:
         partitioning = partition(panels, gaps)
+    room = PanelRoom.limits(row_room)
+    live = room.rows
     retained = peak = scratch = longest = mesh_base = 0
     for group in _islands(panels.blocks):
         bins = pairs = largest = width = length = leader_bytes = span = 0
@@ -710,7 +704,7 @@ def workspace(panels, samples, sites, gaps, *, row_room=None, path_room=0, parti
             leaders = _leaders(block.selected)
             widest = max((len(c.panel) for c in leaders), default=len(block.selected.calls))
             leader_bytes = max(leader_bytes, 8*sum(c.panel.size for c in leaders))
-            m = max(widest, row_room or 0)+1
+            m = max(widest, live or 0)+1
             if row_room:
                 longest = max(longest, len(block.indices))
             b = len(partitioning[index])-1
@@ -749,12 +743,15 @@ def workspace(panels, samples, sites, gaps, *, row_room=None, path_room=0, parti
         # per-sample flags and a score per possible copy count separately.
         archive = 0
         if row_room:
-            archive = ARCHIVE_BYTES*length*row_room**2 + len(group)*(2*samples + 8*(2*samples+1))
+            archive = length*room.retained_site() + len(group)*(2*samples + 8*(2*samples+1))
             retained += archive
         # One block mask per library, plus the fit's selected indices
         # and temporary coverage reduction on disjoint sibling spans.
         presence = samples*(len(group)+9*bins+length)
-        base = archive + leader_bytes + presence + 8*(20*length*width + 6*samples*width**2 + 8*bins*width**2)
+        # The current site law carries twelve channels per bit instead
+        # of four. Its candidate revision and the four-channel donor
+        # description can coexist. Sign and bit odds stay in the record.
+        base = archive + leader_bytes + presence + 8*(37*length*width + 6*samples*width**2 + 8*bins*width**2)
         # One depth-first stack at a time. Candidate words use int32,
         # including an old and a doubled buffer during growth. Across
         # simultaneous roles and both assignments their actual counts

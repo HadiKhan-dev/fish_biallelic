@@ -1,5 +1,6 @@
 """Shared local words, live end-to-end joins and owner comparisons."""
 
+from scipy.special import logit
 from dataclasses import replace
 
 import numpy as np
@@ -215,7 +216,7 @@ def _three_founders(truth):
     from haploom.local import LocalResult
 
     rows = np.repeat(np.eye(3, dtype=np.int8), 3, axis=1)
-    panel = chromosome._Selected(rows, rows.astype(float), np.ones_like(rows, float),
+    panel = chromosome._Selected(rows, logit(rows.astype(float)), logit(np.ones_like(rows, float)),
                                  np.broadcast_to(np.arange(3)[:, None], rows.shape), np.zeros(9))
     blocks = [LocalResult(t, t+9, t+np.arange(9), None, panel) for t in range(0, 45, 9)]
     haplotypes = np.hstack([rows[words] for words in truth])

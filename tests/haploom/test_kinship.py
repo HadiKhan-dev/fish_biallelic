@@ -14,13 +14,24 @@ from haploom.observation_law import observation_law
 from haploom.resources import NodeBudget, _workload
 
 
+def test_pair_disagreement_matches_explicit_pairs():
+    from haploom.kinship import _disagreement
+
+    x = np.array([1, 0, 1, 2, 3, 1, 0])
+    for y in (3-x, np.arange(len(x)), np.zeros_like(x), x[::-1]):
+        same = x[:, None] == x
+        other = y[:, None] == y
+        assert _disagreement(x, y) == np.count_nonzero(same != other)//2
+
+
 def _mates(fit, order):
     return {frozenset(order[g]) for g in fit.members}
 
 
 @pytest.mark.parametrize("depth", [6, 7])
 @pytest.mark.parametrize("markers", [3, 4, 5])
-def test_balanced_alleles_do_not_let_input_order_choose_a_sibling(depth, markers):
+@pytest.mark.parametrize("extra", [0, 8])
+def test_balanced_alleles_do_not_let_input_order_choose_a_sibling(depth, markers, extra):
     balanced = markers != 5
     ad = np.zeros((4, markers, 2), np.int32)
     ad[:3, :, 0] = 6
@@ -29,6 +40,11 @@ def test_balanced_alleles_do_not_let_input_order_choose_a_sibling(depth, markers
     if balanced:
         ad = np.concatenate((ad[:3], ad[:3, :, ::-1]))
     ad[1, 0, 0] = depth
+    # The original tiny panel alone no longer pays the prior price
+    # of a family. Add independent concordant markers to exercise a
+    # positive placement with the same permutation and encoding ties.
+    ad = np.concatenate((ad, np.repeat(ad[:, :1], extra, axis=1)), axis=1)
+    markers += extra
     raw, seen = emissions(ad, independent=True)
     freq, base = cohort(raw, seen, leave_one_out=True)
     p = freq[:, 2] + .5 * freq[:, 1]
@@ -49,7 +65,7 @@ def test_balanced_alleles_do_not_let_input_order_choose_a_sibling(depth, markers
         if expected is None:
             expected = pairs
         assert pairs == expected
-    assert max(map(len, expected)) >= 2
+    assert (max(map(len, expected)) >= 2) == bool(extra)
 
 
 def test_empty_panel_stays_unassigned_with_no_directional_evidence():
@@ -57,6 +73,19 @@ def test_empty_panel_stays_unassigned_with_no_directional_evidence():
     assert len(fit.members) == 4 and fit.converged
     assert np.all(fit.parents == -1) and np.isnan(fit.parent_support).all()
     assert not len(fit.half_sib) and not np.any(fit.support)
+
+
+def test_support_compares_only_distinct_placements():
+    # Opposite homozygotes favor separate families. With just one
+    # sample there is no competing placement and no vote to cast.
+    calls = np.repeat([[0], [2]], 40, axis=1)
+    gl = np.log(np.maximum(np.eye(3)[calls], .001))
+    for n, expected in ((2, [1., 1.]), (1, [0.])):
+        laws = one_source(gl[:n], np.full(40, .5))
+        result = fit_families(FamilyModel(laws, [(0, 40)]))
+        assert len(result.members) == n and (result.parents < 0).all()
+        # A whole-unit vote is well separated from rounding error.
+        np.testing.assert_allclose(result.support, expected, rtol=1e-8, atol=1e-9)
 
 
 def test_unrelated_families_and_no_parent_cycles():
@@ -104,11 +133,14 @@ def test_transfers_rescore_changed_destinations_and_recheck_ancestry():
             assert (a.family, a.slots, a.target, a.sample, a.keep) == (b.family, b.slots, b.target, b.sample, b.keep)
             # Each uses the same fitted evidence up to tile summation.
             assert a.gain == pytest.approx(b.gain, rel=1.e-9, abs=1.e-9)
-        assert part.blocked[labels[0], 2] == blocked
+        assert part._descendants([2], individuals=True)[0, part.position[labels[0]]] == blocked
         key = (tuple(np.flatnonzero(labels == labels[0])), slot, -1)
         if not blocked:
-            expected = model.score(6+labels[0], 2, slots=(slot, -1)) - np.log(6)
-            assert previous[key][2] == pytest.approx(expected, rel=1.e-9, abs=1.e-9)
+            # Three children contribute the log partition weight
+            # log(6) + log(2!), with one sampled-slot cost log(6).
+            expected = model.score(6+labels[0], 2, slots=(slot, -1)) + np.log(2)
+            column, score = previous[key]
+            assert score[column[2]] == pytest.approx(expected, rel=1.e-9, abs=1.e-9)
 
 
 def test_budgeted_generator_does_not_get_materialized():
@@ -137,6 +169,38 @@ def test_no_class_label_for_unresolved_latent_pair():
     assert np.all(fit.slot_class == -1)
     # An unordered off-diagonal event has two of the 36 prior orders.
     np.testing.assert_allclose(fit.slot_class_probability, 2/36, rtol=1e-9, atol=1e-10)
+
+
+@pytest.mark.parametrize("width", [1, 7, 1024])
+def test_tiled_median_finds_both_ranks_across_zero_and_repeated_buckets(width):
+    from haploom.family_sources import _middle
+
+    rng = np.random.default_rng(71486)
+    for values in (np.full(201, .5), np.repeat([-.99, .1], 17), np.repeat([-.0, 0., .25], 31),
+                   np.linspace(-1., 1., 112), rng.uniform(-1, 1, 113), .68+rng.normal(0, 1e-5, 1024)):
+        rng.shuffle(values)
+        def pieces():
+            for start in range(0, len(values), 13):
+                yield values[start:start+13]
+        # Permit the different tiling of the mean well below a meaningful
+        # change in frequency. The median uses both actual central values.
+        np.testing.assert_allclose(_middle(pieces, 8*width), [np.median(values), values.mean()],
+                                   rtol=1e-9, atol=1e-10)
+
+
+def test_batched_reachability_is_exact_for_samples_and_whole_groups():
+    n = 12
+    family = np.repeat([8, 1, 4, 10, 0, 9], 2)
+    slots = np.full((n, 2), -1)
+    slots[[1, 4, 10, 0, 9]] = [[0, -1], [1, 3], [4, 2], [2, 5], [6, 8]]
+    data = FamilyModel(one_source(np.zeros((n, 2, 3)), np.full(2, .5)))
+    part = _Partition(data, np.arange(n), np.ones(n, bool), family, slots)
+    expanded = [_ancestors(family, slots, f) for f in part.live]
+    per_sample = np.array([[s in above for above in expanded] for s in range(n)])
+    per_group = np.array([[g in family[above] for above in expanded] for g in part.live])
+    np.testing.assert_array_equal(part._descendants(np.arange(n), individuals=True), per_sample)
+    np.testing.assert_array_equal(part._descendants(part.live), per_group)
+    np.testing.assert_array_equal(part._descendants(part.live, both=True), per_group | per_group.T)
 
 
 def test_frequency_agreement_only_compares_jointly_informative_cells():
@@ -197,3 +261,125 @@ def test_orthogonal_agreements_are_numerical_zero(depth):
     # Four exact orthogonal and two identical pairs give a zero median.
     for x in (raw, raw[:, ::-1]):
         assert frequency_weight(x) == 1.  # unavailable, identity by construction
+
+
+def test_offer_tiles_share_one_score_and_keep_transfer_order():
+    from concurrent.futures import ThreadPoolExecutor
+    from haploom.family_sources import fit_sources
+    from haploom.kinship import offer_space
+
+    # Two-source ties, sample replacement and ordered support votes all
+    # pass through the same numerical law with and without queueing.
+    rng = np.random.default_rng(983)
+    n, markers = 48, 32
+    frequency = rng.uniform(.05, .95, markers)
+    dosage = rng.binomial(2, frequency, size=(n, markers))
+    dosage[1::4, :-4] = dosage[::4, :-4]
+    raw = np.where(dosage[..., None] == np.arange(3), 0., -6.)
+    raw[::11, ::3] = 0.
+    units = [(0, 16), (16, 32)]
+    laws = fit_sources(raw, frequency, np.r_[np.inf, np.full(markers-1, .001)],
+                       units, populations=2).laws
+    ref = fit_families(FamilyModel(laws, units))
+    seen = []
+    with ThreadPoolExecutor(3) as pool:
+        def jobs(work, items, *, scratch):
+            if getattr(work, 'func', work).__name__ == 'evaluate':
+                seen.append(scratch)
+            return pool.map(work, items, timeout=30)
+        jobs.workers = 3
+        actual = fit_families(FamilyModel(laws, units, map_jobs=jobs))
+    assert seen and 0 < max(seen) < offer_space(n, 10, 6)
+    for field in ("family_of", "parents", "half_sib", "slot_class", "sweeps", "converged"):
+        np.testing.assert_array_equal(getattr(actual, field), getattr(ref, field))
+    # The site and whole-offer reductions can have different groupings.
+    for field in ("support", "parent_support", "score", "half_sib_gain", "slot_class_probability"):
+        np.testing.assert_allclose(getattr(actual, field), getattr(ref, field), rtol=1.e-8, atol=1.e-9)
+
+
+def test_family_pair_jobs_renew_only_their_own_progress():
+    from time import sleep
+    from threading import Event
+
+    # The test durations are kept well apart. The full job lasts
+    # longer than its silence limit. Each contraction finishes in time.
+    node = NodeBudget(2, 64 << 20, resident_bytes=0)
+    model = FamilyModel(one_source(np.zeros((2, 3, 3)), np.full(3, .5)))
+    idx = np.arange(2)
+    fit = _Partition(model, idx, np.ones(2, bool), idx.copy(), np.full((2, 2), -1))
+    finished = Event()
+
+    def attempt(stalled=None):
+        with _workload(node, 2, node.capacity, .2) as client, family_jobs(
+                client, resident=1 << 20, scratch=8 << 20) as jobs:
+            model.map_jobs = jobs
+            lanes, distribute = fit._schedule(4, 2)
+            assert lanes == 2
+
+            def step(part, i):
+                def contract(j):
+                    if i == stalled and not j:
+                        finished.wait(.55)
+                    else:
+                        sleep(.045)
+                    return j*j
+                return sum(part.model._map(contract, range(7), 1 << 20))
+
+            return list(distribute(step, [0, 1], 2))
+
+    assert attempt() == [91, 91]
+    for slow in (0, 1):
+        finished.clear()
+        try:
+            with pytest.raises(TimeoutError, match="ordered task"):
+                attempt(slow)
+        finally:
+            finished.set()
+    assert node.snapshot().cpus == node.snapshot().reserved_bytes == 0
+
+
+def test_offers_reuse_only_unrestricted_negative_comparisons(monkeypatch):
+    # Compare a fresh calculation at each step. Whole-family renumbering
+    # preserves members. A transfer, a sampled parent and removal of the
+    # corresponding ancestry constraint each need their own evaluation.
+    calls = np.array([[0, 0, 0, 1], [0, 0, 0, 2], [2, 2, 1, 2],
+                      [1, 1, 0, 1], [1, 1, 0, 2], [0, 2, 2, 1]])
+    labels = np.repeat(np.arange(3), 2)
+    swap = np.array([0, 1, 1, 0, 2, 2])
+    order = np.arange(6)
+    prior = {}
+    unique = np.ones(6, bool)
+    raw = np.where(calls[..., None] == np.arange(3), 0., -8.)
+    model = FamilyModel(one_source(raw, np.full(4, .5)))
+
+    def offers(of, parents, cache):
+        part = _Partition(model, order, unique, of, parents, prior=cache)
+        moves = [*part.merges(), *part.assignments()]
+        if cache is not None:
+            cache.clear()
+            cache.update(part.rejections())
+        return [(m.family, m.slots, m.target) for m in moves], [m.gain for m in moves]
+
+    for of, parent in [(labels, -1), (labels+3, -1), (labels, 3), (labels, -1),
+                       (swap, -1), (swap, 4), (swap, -1)]:
+        parents = np.full((6, 2), -1)
+        parents[of[0], 0] = parent
+        a, x = offers(of, parents, prior)
+        b, y = offers(of, parents, None)
+        assert a == b
+        np.testing.assert_allclose(x, y, rtol=1e-8, atol=1e-9)  # Same offers up to reduction order.
+
+    # Completely flat information makes the penalty decisive. No
+    # previous comparison needs re-scoring after renumbering.
+    blank = FamilyModel(one_source(np.zeros_like(raw), np.full(4, .5)))
+    prior.clear()
+    parents = np.full((6, 2), -1)
+    # Merging two size-two groups at N=6 is exactly tied under
+    # the partition prior. Singletons have a strict negative margin.
+    first = _Partition(blank, order, unique, order, parents, prior=prior)
+    assert not list(first.merges()) and not list(first.assignments())
+    assert first.closed.all()
+    prior = first.rejections()
+    second = _Partition(blank, order, unique, order[::-1], parents, prior=prior)
+    monkeypatch.setattr(blank, "score", lambda *a, **kw: pytest.fail("repeated losing offer"))
+    assert not list(second.merges()) and not list(second.assignments())

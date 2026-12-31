@@ -166,13 +166,9 @@ def _experiment(args):
     else:
         if args.variants or args.pedigree:
             raise ValueError("use the simulation TOML for pedigree input and --output for all products")
-        # On a large draw the workers all use these same numerical
-        # libraries. Import once in the command's single-threaded server.
-        import multiprocessing as mp
-
-        mp.set_forkserver_preload(["haploom.experiment", "numba", "scipy.special", "scipy.optimize"])
         root = simulate_to_directory(args.input, args.output, replicate=args.replicate, cpus=args.cores,
-                                     memory_bytes=args.memory_bytes, resume=args.resume, reuse=args.reuse)
+                                     memory_bytes=args.memory_bytes, resume=args.resume, reuse=args.reuse,
+                                     timeout_s=600 if args.timeout_s is None else args.timeout_s)
     return {**simulation_status(root), "directory": str(root)}
 
 
@@ -197,7 +193,7 @@ def _run_commands(commands):
         ("quality", "Fit or recover quality-controlled evidence from committed observations."),
         ("relatedness", "Infer families and a working map with an optional outlier estimate."),
         ("discovery", "Infer local founder panels on selected chromosomes."),
-        ("assembly", "Assemble chromosome-scale founder haplotypes on selected chromosomes."),
+        ("assembly", "Assemble selected chromosomes. Subsets publish separately. Use report to gather."),
         ("evaluate", "Score completed founder panels against bound simulation truth."),
         ("report", "Rebuild available depth, QC, family, discovery and assembly tables without fitting."),
         ("status", "Show the last recorded attempt and the available chromosome products."),
@@ -287,8 +283,9 @@ def _managed(args):
         if command == "evaluate":
             from .evaluation import evaluate
 
-            return evaluate(args.source, args.output, truth=args.truth, stages=args.stages,
-                            contigs=args.contigs, budget=budget)
+            result = evaluate(args.source, args.output, truth=args.truth, stages=args.stages,
+                              contigs=args.contigs, budget=budget)
+            return dict(directory=str(args.output), **result)
         if command == "copy":
             return runs.copy_run(args.source, args.output, through=args.through, contigs=args.contigs, budget=budget)
         if command == "report":
@@ -368,6 +365,7 @@ def main(argv=None, *, standalone=False) -> int:
             mode.add_argument("--output", type=Path, help="publish BCF, CSI, settings and private truth from TOML")
             command.add_argument("--cores", type=int, help="maximum CPUs for the simulation")
             command.add_argument("--memory-bytes", type=int, help="total memory grant in bytes")
+            command.add_argument("--timeout-s", type=float, help="maximum seconds without progress (default 600)")
             command.add_argument("--replicate", type=int, default=0)
             state = command.add_mutually_exclusive_group()
             state.add_argument("--resume", action="store_true", help="finish an interrupted simulation")
@@ -388,7 +386,8 @@ def main(argv=None, *, standalone=False) -> int:
             sys.stdout.write(json.dumps(_experiment(args), allow_nan=False, indent=2) + "\n")
             return 0
         if args.command == "simulate" and (args.resume or args.reuse or args.cores is not None
-                                            or args.memory_bytes is not None or args.replicate):
+                                            or args.memory_bytes is not None or args.replicate
+                                            or args.timeout_s is not None):
             raise ValueError("execution and replicate options require --output and a simulation TOML")
         if args.command == "inspect":
             if standalone:
@@ -455,8 +454,12 @@ def main(argv=None, *, standalone=False) -> int:
         parser.exit(130, "Interrupted. Committed records are retained.\n")
     except (ValueError, TypeError, KeyError, OverflowError, InvalidOperation, FileExistsError) as exc:
         parser.error(str(exc))
-    except (MemoryError, BlockingIOError, TimeoutError) as exc:
+    except MemoryError as exc:
         parser.exit(4, f"{exc}\n")
+    except TimeoutError as exc:
+        parser.exit(5, f"{exc}\n")
+    except BlockingIOError as exc:
+        parser.exit(6, f"{exc}\n")
     except OSError as exc:
         parser.exit(3, f"{exc}\n")
     json.dump(result, sys.stdout, allow_nan=False, indent=2, default=lambda a: a.tolist())
@@ -466,7 +469,6 @@ def main(argv=None, *, standalone=False) -> int:
 
 def _startup(args):
     """Set the numerical policy after parsing, before any numerical imports."""
-    import multiprocessing as mp
     import signal
 
     from .bootstrap import configure
@@ -476,8 +478,6 @@ def _startup(args):
 
     configure()
     signal.signal(signal.SIGTERM, stop)
-    if args.command in ("init", "run", "evidence"):
-        mp.set_forkserver_preload(["haploom.experiment", "numba", "scipy.special", "scipy.optimize"])
 
 
 def _warm(tasks):

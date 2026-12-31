@@ -328,7 +328,7 @@ def libraries(model, samples, extra_donors, rng) -> Libraries:
         if model.exogenous_read_share:
             external = _affected(keys, rng("exogenous_level"), model.exogenous_sample_fraction,
                                  model.exogenous_read_share, _EXOGENOUS_LIMIT)
-        if model.contamination_share and n > 1:
+        if model.contamination_share:
             share = _affected(keys, rng("contamination"), model.contamination_sample_fraction,
                               model.contamination_share, 1.)
 
@@ -342,9 +342,13 @@ def libraries(model, samples, extra_donors, rng) -> Libraries:
             if name not in rows:
                 raise ValueError(f"unknown contamination donor {name!r}")
             donor[row] = rows[name]
-    if not model.contamination_donors and np.any(share):
-        if n < 2:
-            raise ValueError("random donors need at least two sequenced samples")
+    # Validate the donor pool against the design, independently of which
+    # libraries happened to be selected on this draw.
+    random_donors = not model.contamination_donors and (
+        bool(model.contamination_samples) or model.contamination_share > 0 and model.contamination_sample_fraction > 0)
+    if random_donors and n < 2:
+        raise ValueError("random donors need at least two sequenced samples")
+    if random_donors and np.any(share):
         order = np.fromiter(_donor_order(samples), dtype=np.int64, count=n)
         rank = np.flatnonzero(share[order])
         # The full, fixed-size draw also keeps each donor choice stable

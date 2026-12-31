@@ -19,13 +19,14 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
+from uuid import uuid4
 
 from .locking import _LOCK, _claim, _lock
 from .resources import NodeBudget, _workload
+from .scenario import RUN_STOPS
 
 # Record each stage independently of machine location and invocation logs.
 _EVIDENCE = "variants genetic_map _arrays records staging".split()
-RUN_STOPS = ("init", "evidence", "quality", "relatedness", "discovery", "assembly")
 
 
 _ASSEMBLY = ("chromosome", "path_data", "path_calibration", "path_sum", "path_search", "path_edit",
@@ -79,17 +80,14 @@ def _assembly_dir(root, home, state, contig=None):
 
 
 def _publish_assembly_dir(folder, home, state, names, family, options, budget, timeout_s, *,
-                          required=(), verify=False):
+                          quality, required=(), verify=False):
     """Select records under one lock and render one chromosome at a time."""
     from . import path_report, path_store, quality_stage, records
-    from .observations import read_inference
-
     required = set(required)
     folder.mkdir(parents=True, exist_ok=True)
     with _exclusive(folder, timeout_s), _workload(budget, budget.cpus, budget.capacity, timeout_s) as client:
         jobs, workspace = {}, 0
         with client.setup():
-            quality = _quality_options(read_inference(home/"input"))
             for name in names:
                 product = path_store.path(home, state, name)
                 key = path_store.key(state, name, family, options)
@@ -108,14 +106,18 @@ def _publish_assembly_dir(folder, home, state, names, family, options, budget, t
                 workspace = max(workspace, size*2 + item.decoded_bytes*2 + buffer)
             identity = [(n, row[0]) for n,row in jobs.items()]
             current = quality_stage._table_state(folder, identity, modules=_ASSEMBLY_REPORT)[-1]
-        with client.setup(client.maximum, workspace=workspace + (4 << 20), extra_slot_bytes=2 << 20) as threads:
+        with client.setup(workspace=workspace + (4 << 20)):
             def items():
                 for n, (key, product, _, _) in jobs.items():
-                    yield n, path_store.read(product, key, threads=threads)
+                    with client.expand(client.maximum, 2 << 20) as threads:
+                        result = path_store.read(product, key, threads=threads)
+                    yield n, result
+                    del result
 
             def positions(n):
                 _, _, fit, expected = jobs[n]
-                row = quality_stage.read_assessment(fit, expected, threads=threads)
+                with client.expand(client.maximum, 2 << 20) as threads:
+                    row = quality_stage.read_assessment(fit, expected, threads=threads)
                 return row.positions_bp[row.kept]
 
             if current and verify:
@@ -128,9 +130,16 @@ def _publish_assembly_dir(folder, home, state, names, family, options, budget, t
         return {row["contig"]: row for row in summary["contigs"]}, dict(summary["totals"], n_contigs=len(jobs))
 
 
-def _assemble(home, root, state, names, options, code, budget, timeout_s, lanes, note, progress_minutes):
-    """Publish disjoint contigs together. Excluded manual shards stay separate."""
-    from . import path_stage, records
+def _assembly_output(root, state, names):
+    """Each ordered selection owns its reports. Only a full gather writes the root."""
+    parent = root if names == state["included"] else root/"results"/_key(names)
+    return parent/"assembly"
+
+
+def _assemble(home, root, state, names, options, code, budget, timeout_s, lanes, note, progress_minutes,
+              linkage):
+    """Publish only the requested contigs. Excluded manual shards stay separate."""
+    from . import path_stage
 
     with ExitStack() as writers:
         revision = state["code"].get("assembly", code["assembly"])
@@ -145,23 +154,24 @@ def _assemble(home, root, state, names, options, code, budget, timeout_s, lanes,
             state["code"] = dict(saved["code"], assembly=revision)
             if saved != _read(home/"run.json"):
                 _publish(home/"run.json", saved)
-        result = path_stage.publish(home, state, names, options=options, budget=budget,
+        result = path_stage.publish(home, state, names, options=options, budget=budget, linkage=linkage,
                                     timeout_s=timeout_s, lanes=lanes, note=note, progress_minutes=progress_minutes)
-    family = records.payload_info(home/"relatedness"/"families")[0]
+    quality = _quality_options(linkage[0])
+    family = linkage[2]
     included = set(state["included"])
     requested = [n for n in names if n in included]
     summary = None
     if requested:
-        folder = _assembly_dir(root, home, state)
-        _, summary = _publish_assembly_dir(folder, home, state, state["included"], family,
-                                           options, budget, timeout_s, required=requested)
+        folder = _assembly_output(root, state, requested)
+        _, summary = _publish_assembly_dir(folder, home, state, requested, family,
+                                           options, budget, timeout_s, quality=quality, required=requested)
         for n in requested:
             result[n]["output"] = str(folder)
     for name in names:
         if name not in included:
             folder = _assembly_dir(root, home, state, name)
             _publish_assembly_dir(folder, home, state, (name,), family, options, budget, timeout_s,
-                                  required=(name,))
+                                  quality=quality, required=(name,))
             result[name]["output"] = str(folder)
     return result, summary
 
@@ -170,8 +180,8 @@ def _publish_ties(folder, budget, timeout_s, *, quality_dirs=None, fam_dir=None,
                   asm_dir=None, asm_names=(), mirror=None):
     """Select committed inputs under one publication lock, then render both views once.
 
-    A later shard must see the earlier shard's finished tables even when
-    it started first. Waiting for a directory never consumes a CPU lease.
+    Concurrent writers of the same selection see a committed producer.
+    Waiting for a directory never consumes a CPU lease.
     """
     from . import quality_stage
 
@@ -183,7 +193,7 @@ def _publish_ties(folder, budget, timeout_s, *, quality_dirs=None, fam_dir=None,
             target.mkdir(parents=True, exist_ok=True)
             stack.enter_context(_exclusive(target, timeout_s))
 
-        # The cumulative assembly changes membership in place. Take its
+        # A managed assembly report can change in place. Take its
         # producer claim after the destinations and before a CPU lease.
         # Writers release it before asking for either ties destination.
         if asm_dir is not None and (asm_dir/"tables.json").is_file():
@@ -199,8 +209,7 @@ def _publish_ties(folder, budget, timeout_s, *, quality_dirs=None, fam_dir=None,
             if not receipt.get("key"):
                 return False
             stamps = [receipt["files"].get(file) for file in files]
-            if any(not stamp or not (parent/file).is_file() or _stamp(parent/file) != stamp
-                   for file, stamp in zip(files, stamps, strict=True)):
+            if not all(quality_stage._table_matches(parent, receipt, file) for file in files):
                 raise ValueError(f"stale {group} tables in {parent}, regenerate the {group} report")
             inputs.append((group, name, stamps))
             return True
@@ -404,14 +413,20 @@ def _read(path):
 
 
 def _publish(path, value):
-    with TemporaryDirectory(dir=path.parent) as stage:
-        target = Path(stage) / path.name
-        with target.open("x", encoding="utf-8") as tmp:
-            json.dump(value, tmp, allow_nan=False, separators=(",", ":"))
-            tmp.write("\n")
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(target, path)
+    # No temporary directory can survive a successful rename. A killed
+    # writer can leave only its own uncommitted file alongside the target.
+    pending = path.with_name(f".haploom-{path.name}.{uuid4().hex}")
+    stage = pending.open("x", encoding="utf-8")
+    try:
+        with stage:
+            json.dump(value, stage, allow_nan=False, separators=(",", ":"))
+            stage.write("\n")
+            stage.flush()
+            os.fsync(stage.fileno())
+        os.replace(pending, path)
+    except BaseException:
+        pending.unlink(missing_ok=True)
+        raise
     fd = os.open(path.parent, os.O_DIRECTORY)
     try:
         os.fsync(fd)
@@ -419,28 +434,94 @@ def _publish(path, value):
         os.close(fd)
 
 
+class _WriterBusy(BlockingIOError):
+    """A peer holds this specific publication claim."""
+
+    def __init__(self, root, stamp):
+        super().__init__(f"another writer still owns {root}")
+        self.stamp = stamp
+
+    def defer(self, waiting, name, timeout):
+        """Extend only the contig whose writer has reported progress."""
+        now = monotonic()
+        first, stamp, last = waiting.get(name, (now, self.stamp, now))
+        if stamp != self.stamp:
+            last = now
+        if now - last >= timeout:
+            raise TimeoutError(str(self)) from None
+        waiting[name] = first, self.stamp, last
+
+
 @contextmanager
-def _exclusive(root, timeout=None):
-    """Block for a bounded time or defer immediately when no timeout was given."""
+def _exclusive(root, timeout=None, *, client=None):
+    """Bound silence while a peer owns the inode. Never displace a writer.
+
+    A long fit touches its existing empty lock file on actual completions.
+    Changes in the peer's timestamp renew the wait without comparing
+    clocks between hosts. No CPU slot is held while waiting.
+    """
     with _claim(root) as fd:
-        start = monotonic()
+        start = changed = monotonic()
+        stamp = os.fstat(fd).st_mtime_ns
         while True:
             try:
                 _lock(fd)
                 break
             except BlockingIOError:
                 if timeout is None:
-                    raise
-                if monotonic() - start >= timeout:
+                    raise _WriterBusy(root, stamp) from None
+                current = os.fstat(fd).st_mtime_ns
+                if current != stamp:
+                    stamp, changed = current, monotonic()
+                    if client is not None:
+                        client.progress()
+                if monotonic()-changed >= timeout:
                     raise TimeoutError(f"another writer still owns {root}") from None
-                sleep(.05)
-        yield monotonic() - start
+                sleep(min(.05, timeout/4))
+
+        acquired = monotonic()
+        if client is not None:
+            # Limit shared filesystem writes. A short fit releases
+            # the lock directly without writing any heartbeat.
+            interval = min(.5, client.timeout/4)
+            outer = client.pulse
+            last = acquired
+
+            def publish():
+                nonlocal last
+                if outer is not None:
+                    outer()
+                now = monotonic()
+                if now-last >= interval:
+                    os.utime(fd)
+                    last = now
+
+            client.pulse = publish
+        try:
+            yield acquired-start
+        finally:
+            if client is not None:
+                client.pulse = outer
 
 
 def _location(directory):
     root = Path(directory).resolve()
     path = root / "storage.json"
     return (root / _read(path)["checkpoints"]).resolve() if path.is_file() else root
+
+
+def _initial_entries(path, value):
+    """Recognize only pending writes of this initializer under its lock."""
+    expected = (json.dumps(value, separators=(",", ":")) + "\n").encode()
+    for entry in path.parent.iterdir():
+        if entry.name == _LOCK:
+            continue
+        if (entry.name.startswith(f".haploom-{path.name}.") and len(entry.suffix) == 33
+                and all(c in "0123456789abcdef" for c in entry.suffix[1:]) and not entry.is_symlink()
+                and entry.is_file() and entry.stat().st_size <= len(expected)
+                and expected.startswith(entry.read_bytes())):
+            continue
+        yield entry
 
 
 def _start(root, checkpoints, timeout):
@@ -456,10 +537,12 @@ def _start(root, checkpoints, timeout):
         home = checkpoints or root / "checkpoints"
         if home == root or home in root.parents:
             raise ValueError("choose a separate checkpoint directory")
+        locator = root / "storage.json"
+        binding = {"checkpoints": os.path.relpath(home, root)}
         # On retry only the path leading to the checkpoint may exist.
         directory = root
         while directory != home and directory.is_dir():
-            entries = [p for p in directory.iterdir() if p != root / _LOCK]
+            entries = list(_initial_entries(locator, binding) if directory == root else directory.iterdir())
             if not entries:
                 break
             if len(entries) != 1 or (entries[0] != home and entries[0] not in home.parents):
@@ -471,13 +554,13 @@ def _start(root, checkpoints, timeout):
             # Only resume that exact setup, never another run's checkpoint.
             layout = home / "layout.json"
             initial = {"format": 1, "owner_inode": root.stat().st_ino}
-            entries = set(home.iterdir()) - {home / _LOCK}
+            entries = set(_initial_entries(layout, initial))
             if entries:
                 if entries != {layout} or _read(layout) != initial:
                     raise FileExistsError(f"checkpoint destination is occupied: {home}")
             else:
                 _publish(layout, initial)
-        _publish(root / "storage.json", {"checkpoints": os.path.relpath(home, root)})
+        _publish(locator, binding)
         return home
 
 
@@ -521,13 +604,13 @@ def _map_settings(settings):
     return options.get("file"), options["rate_cm_per_mb"]
 
 
-def _map(settings):
+def _map(settings, *, working_rate=None):
     from .genetic_map import load_map
 
     files, rate = _map_settings(settings)
     # Same working fallback as the published reference settings. Never
     # substitute the rate or the map that generated the hidden chromosomes.
-    return load_map(files, fallback_cm_per_mb=rate)
+    return load_map(files, fallback_cm_per_mb=rate if working_rate is None else working_rate)
 
 
 def _map_bytes(settings):
@@ -547,7 +630,7 @@ def _map_key(settings):
     return _key([fallback_rate(rate), files or None])
 
 
-def _freeze(source, target, settings, threads):
+def _freeze(source, target, settings, threads, *, header_order):
     """Import a file or a public package. Never open the source's truth tree."""
     from .observations import write_inference
     from .variant_input import freeze_variants, header, indexed_bounds
@@ -565,9 +648,9 @@ def _freeze(source, target, settings, threads):
         write_inference(stage, settings, variant_name=filename)
         private = stage / filename
         lengths, _ = header(private, names)
-        # Reopened packages can have unknown or understated lengths too.
-        # Preserve genuine zero-site simulation products.
-        bounds = indexed_bounds(private, lengths, allow_empty=bundle)
+        # A default header axis or portable package can contain unused
+        # scaffolds. Explicit requests on external files require records.
+        bounds = indexed_bounds(private, lengths, allow_empty=bundle or header_order)
         files = _inputs(stage)
         # A plain file or ordinary gzip may now be BGZF. Bind explicit
         # source retries to the original and later runs to our saved copy.
@@ -611,6 +694,7 @@ def _state(home):
     # A first commit owns the revision. Check all other frames on use.
     from .local_store import has_commit
     if "pending_relatedness" in state and ((home / "relatedness" / "families").is_file()
+                                           or (home / "relatedness" / "search").is_file()
                                            or has_commit(home / "relatedness" / "pilot")):
         state["code"]["relatedness"] = state.pop("pending_relatedness")
     if "pending_discovery" in state:
@@ -748,6 +832,7 @@ def _record_code(home, stage, code, timeout, writers=None):
         _intent(state, stage, code, active)
         if state != _read(home / "run.json"):
             _publish(home / "run.json", state)
+        return state
 
 
 def _validate_code(state, pins, through="relatedness"):
@@ -765,14 +850,17 @@ def _validate_code(state, pins, through="relatedness"):
 def _initialize(home, source, settings, budget, note, request, contigs, excluded, timeout, claim, through):
     """Only the initializer can choose a seed or bind a newly published package."""
     from .observations import read_inference
-    from .simulator import VerifiedSimulation, _identity, _work, simulate_to_directory
+    from .simulator import VerifiedSimulation, _identity, _work, manifest_bytes, simulate_to_directory
     from .variant_input import header
 
     package = home / "input"
     record = home / "run.json"
-    with _workload(budget, budget.cpus, budget.capacity, timeout) as client, _exclusive(home, timeout) as delay:
+    with _workload(budget, budget.cpus, budget.capacity, timeout) as client, _exclusive(
+            home, timeout, client=client) as delay:
         note.event("init", lock_wait_seconds=delay, state="admitted")
-        with client.setup():
+        manifest = package/"truth"/"manifest.json"
+        private = manifest_bytes(package) if settings and manifest.is_file() else 0
+        with client.setup(workspace=private):
             # The run lock serializes admission. The shared lock
             # spans actual work, so a new revision can replace an empty
             # intent only after all earlier shards have left.
@@ -781,7 +869,8 @@ def _initialize(home, source, settings, budget, note, request, contigs, excluded
             if settings:
                 inputs = settings["input"]
                 frozen = inputs["kind"] == "vcf"
-                if frozen and "contigs" not in inputs:
+                header_order = frozen and "contigs" not in inputs
+                if header_order:
                     declared, _ = header(inputs["vcf"])
                     inputs["contigs"] = list(declared)
             if state is None:
@@ -803,7 +892,10 @@ def _initialize(home, source, settings, budget, note, request, contigs, excluded
                             raise ValueError("changed import code after interruption")
                         _check_public(package, imported["files"])
                     else:
-                        with VerifiedSimulation(package) as previous:
+                        from .records import _team
+
+                        with (client.expand(len(names), 1 << 20) as slots, _team(slots) as distribute,
+                              VerifiedSimulation(package, distribute=distribute) as previous):
                             if previous.manifest["identity"] != _identity(settings, 0)[0]:
                                 raise ValueError("changed generation code or input after interruption")
             else:
@@ -821,9 +913,10 @@ def _initialize(home, source, settings, budget, note, request, contigs, excluded
                     # Streaming and HTS buffers need about 8 MiB plus
                     # 2 MiB per slot (12.85 MB measured at four slots).
                     with client.setup(budget.cpus, workspace=10 << 20, extra_slot_bytes=2 << 20) as slots:
-                        _freeze(source, package, settings, slots)
+                        _freeze(source, package, settings, slots, header_order=header_order)
                 else:
                     def progress(name):
+                        client.progress()
                         note.event("init", contig=name, state="published")
 
                     # Simulation has its own leases on the same budget.
@@ -855,7 +948,7 @@ def _initialize(home, source, settings, budget, note, request, contigs, excluded
             selected, included = _selection(state["contigs"], contigs, excluded)
             if through in ("relatedness", "discovery", "assembly"):
                 selected = state["contigs"]
-            elif through == "quality":
+            elif through == "quality" or (through is None and contigs is None):
                 selected = included if contigs is None else list(_named(selected, included, "included contigs"))
             if state["included"] != included:
                 if active:
@@ -978,6 +1071,18 @@ def _fit_status(root, home, state, names):
             joint = inspect(product, target, key, family=True)
         except (OSError, ValueError) as exc:
             joint = dict(state="error", error=str(exc))
+    elif (inflight := product.with_name("search")).is_file():
+        try:
+            _, _, _, key = family_stage._inputs(home, state, None, selected=())
+            (saved, phase, sweep), size, arrays = records.payload_info(inflight)
+            family_stage._check_key(saved, key)
+            joint = dict(state="partial", phase=phase, sweep=sweep, bytes=size,
+                         array_bytes=arrays, pilot_outlier=saved[1])
+        except FileNotFoundError:
+            # Publication can retire the search between stat and open.
+            joint = dict(state="partial")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            joint = dict(state="error", error=str(exc))
     local = {name: dict(state="missing") for name in names}
     completed = {c: local_stage._path(home, state, c)/"panels" for c in names}
     completed = {c: path for c, path in completed.items() if path.is_file()}
@@ -1026,6 +1131,17 @@ def status(directory, *, contigs=None, checkpoints=None):
     root = Path(directory).resolve()
     names = _named(contigs, state["contigs"], "contigs")
     rows = _snapshot(home, state, names)
+    if "evidence" in state["code"]:
+        # Report storage even when the installed reader cannot reuse it.
+        # Recovery also inspects unpublished intents via _snapshot, before
+        # the owner can choose equivalence, so apply code policy only here.
+        try:
+            _validate_code(state, state["reuse"], "evidence")
+        except ValueError as exc:
+            for row in rows.values():
+                if row["state"] in ("complete", "partial"):
+                    row.update(state="error", error=str(exc))
+                    row.pop("key", None)
     qc, family, local = _fit_status(root, home, state, names)
     from . import path_store, quality_stage, records
 
@@ -1075,6 +1191,29 @@ def status(directory, *, contigs=None, checkpoints=None):
                         except (OSError, ValueError) as exc:
                             tables[folder] = dict(tables_current=False, report_error=str(exc))
                     item.update(tables[folder])
+            # A scattered report can cover several contigs. Inspect existing
+            # selection receipts only on status, never on the shard write path.
+            missing = {n for n in requested & included if assembled[n]["complete"]
+                       and not assembled[n]["tables_current"]}
+            keys = dict(current)
+            if missing:
+                for folder in (root/"results").glob("*/assembly"):
+                    try:
+                        scope = _read(folder.parent/"output_selection.json").get("evidence", [])
+                        covered = missing.intersection(scope)
+                        if not covered or folder != _assembly_output(root, state, scope):
+                            continue
+                        identity = [(n, keys[n]) for n in scope]
+                        ready = quality_stage._table_state(folder, identity, modules=_ASSEMBLY_REPORT)[-1]
+                    except (OSError, ValueError, KeyError):
+                        continue
+                    if ready:
+                        for n in covered:
+                            assembled[n]["tables_current"] = True
+                            assembled[n].pop("report_error", None)
+                        missing -= covered
+                        if not missing:
+                            break
     included_set = set(state["included"])
     req_names = [n for n in names if n in included_set] or list(names)
     rel_entries = [family] + ([family["pilot"]] if "pilot" in family else [])
@@ -1194,7 +1333,7 @@ def report(directory, output, *, budget, contigs=None, reuse_records=None, timeo
             products = {n: p for n, p in products.items() if rows[n]["state"] not in ("pending", "partial")}
         quality = [n for n, (path, _) in products.items()
                    if stage == "quality" or stage is None and (_quality_folder(path)/"assessment").is_file()]
-        from . import local_stage, path_store, records
+        from . import local_stage, path_store
         from .observations import read_inference
 
         family = stage == "relatedness" or stage is None and (home/"relatedness"/"families").is_file()
@@ -1205,14 +1344,12 @@ def report(directory, output, *, budget, contigs=None, reuse_records=None, timeo
                      or stage is None and path_store.info(path_store.path(home, state, n)).complete]
         # Both outputs depend on one fitted pilot, including its selected
         # chromosomes. The public input alone cannot identify that fit.
-        fam_path = home/"relatedness"/"families"
-        if stage == "assembly" and not fam_path.is_file():
-            raise ValueError(f"missing or incomplete assembly checkpoint for {assembled[0]!r}" if assembled
-                             else "missing or incomplete assembly checkpoint")
-        family_key = records.payload_info(fam_path)[0] if family or discovery or assembled else None
+        family_key = (family_stage.binding(home, state, stage or "dependent")
+                      if family or discovery or assembled else None)
         binding = _key(family_key) if family_key is not None else None
         if assembled:
-            asm_opts = _assembly_options(read_inference(home / "input"), saved=state.get("assembly_options"))
+            settings = read_inference(home / "input")
+            asm_opts = _assembly_options(settings, saved=state.get("assembly_options"))
     # One writer owns the complete selection. Wait for this lock
     # without retaining a CPU or workspace needed by another writer.
     target.mkdir(parents=True, exist_ok=True)
@@ -1260,7 +1397,7 @@ def report(directory, output, *, budget, contigs=None, reuse_records=None, timeo
         if assembled:
             panels, summary = _publish_assembly_dir(
                 target/"assembly", home, state, assembled, family_key, asm_opts,
-                budget, timeout_s, required=assembled, verify=True)
+                budget, timeout_s, quality=_quality_options(settings), required=assembled, verify=True)
             result.update(assembly=panels, assembly_summary=summary)
         # The selection index owns membership. An omitted directory can
         # also hold user notes and remains reusable when the selection grows.
@@ -1305,7 +1442,7 @@ def copy_run(directory, destination, *, through=None, contigs=None, budget=None,
     if target.exists() and (not target.is_dir() or any(target.iterdir())):
         raise FileExistsError("copy needs a new or empty directory")
     node = budget or NodeBudget.application(1)
-    with _workload(node, node.cpus, node.capacity, timeout_s) as client:
+    with _workload(node, node.cpus, node.capacity, timeout_s) as client, ExitStack() as files:
         with client.setup():
             # Snapshot dependents before their inputs. A family publication
             # during the copy belongs to a later snapshot.
@@ -1331,20 +1468,39 @@ def copy_run(directory, destination, *, through=None, contigs=None, budget=None,
                 through = "assembly" if assembled else ("discovery" if panels else "relatedness")
             family = (_copy_file(home / "relatedness" / "families")
                       if through in ("relatedness", "discovery", "assembly") else None)
+            search = None
+            if not family and through in ("relatedness", "discovery", "assembly"):
+                # Pin this inode. A concurrent sweep can replace it
+                # without mixing generations or blocking the copy.
+                try:
+                    search = files.enter_context((home/"relatedness"/"search").open("rb"))
+                except FileNotFoundError:
+                    pass
             if (panels or assembled) and not family:
                 raise ValueError("local discovery and assembly require the saved family product")
             state = _state(home)
             target.parent.mkdir(parents=True, exist_ok=True)
             plan, payloads, scope, workspace = _copy_plan(
-                target, home, state, chosen, through, family, panels, assembled)
+                target, home, state, chosen, through, family, panels, assembled, search)
         if family:
             from .family_stage import saved_plan
 
             _, family_bytes = saved_plan(client, family[0], state)
             workspace = max(workspace, family_bytes)
+        if not state["frozen"]:
+            from .simulator import manifest_bytes
+
+            workspace = max(workspace, 2*manifest_bytes(home/"input"))
         # The index or decoded payload coexists with a transfer buffer.
         with client.setup(workspace=workspace + (2 << 20)):
-            with client.expand(client.maximum, 2 << 20) as slots:
+            # A few MiB per lane amortize dispatch. Larger individual
+            # products and independent simulation archives can use more.
+            largest = max((row[2] for row in plan.values()), default=0)
+            largest = max(largest, max((row[1] for row in payloads), default=0))
+            width = max(1, (largest + (4 << 20)-1) >> 22)
+            if not state["frozen"]:
+                width = max(width, len(state["contigs"]))
+            with client.expand(width, 2 << 20) as slots:
                 return _transfer(source, target, home, state, plan, payloads, scope, threads=slots)
 
 
@@ -1356,7 +1512,7 @@ def _copy_file(path):
         return None
 
 
-def _copy_plan(target, home, state, chosen, through, family, panels, assembled=None):
+def _copy_plan(target, home, state, chosen, through, family, panels, assembled=None, search=None):
     from .records import IncompleteObservation, observation_reader
 
     assembled = assembled or {}
@@ -1365,7 +1521,7 @@ def _copy_plan(target, home, state, chosen, through, family, panels, assembled=N
     from . import local_stage, local_store, path_store, records
     pilot_path = home / "relatedness" / "pilot"
     pilot = local_store.progress_info(pilot_path) if through in ("relatedness", "discovery", "assembly") else None
-    joint = bool(family or (pilot and pilot.bytes))
+    joint = bool(family or search or (pilot and pilot.bytes))
     names = state["contigs"] if joint else chosen
     plan, completed, largest = {}, [], 0
     fits = {}
@@ -1399,6 +1555,8 @@ def _copy_plan(target, home, state, chosen, through, family, panels, assembled=N
             state["code"].setdefault(stage, revision)
         else:
             state["code"].pop(stage, None)
+    # The new copy has its own inode and must verify its family product.
+    state.pop("family_summary", None)
     if not assembled:
         state.pop("assembly_options", None)
     state["reuse"] = [stage for stage in state["reuse"] if stage in state["code"]]
@@ -1409,11 +1567,11 @@ def _copy_plan(target, home, state, chosen, through, family, panels, assembled=N
 
         if len(fits) != len(names):
             raise ValueError("relatedness requires an assessment for every configured chromosome")
-        _, _, locations, family_key = _inputs(home, state, None)
+        _, _, locations, family_key = _inputs(home, state, None, through=None)
     elif fits:
         from .quality_stage import _locations, _settings
 
-        _, options, code = _settings(home, state)
+        _, options, code = _settings(home, state, through=None)
         locations = {n: _locations(home, state, n, options, code) for n in fits}
     if fits:
         from .quality import resident
@@ -1425,6 +1583,12 @@ def _copy_plan(target, home, state, chosen, through, family, panels, assembled=N
     if pilot and pilot.bytes:
         largest = max(largest, local_stage._decoded_space(pilot))
         payloads.append((pilot_path, pilot.bytes, family_key, local_store.verify_progress))
+    if search is not None:
+        from .family_stage import _metadata_bytes, _read_search
+
+        _, length, arrays = records.payload_info(search)
+        largest = max(largest, _metadata_bytes(len(state["samples"]), names) + 2*arrays)
+        payloads.append((search, length, family_key, _read_search))
     if family:
         payloads.append((*family, family_key, read_families))
         if panels or assembled:
@@ -1454,64 +1618,73 @@ def _copy_plan(target, home, state, chosen, through, family, panels, assembled=N
         for stage in code_changes
     ]
     scope = dict(through=through, selected=chosen, complete=completed, assessed=list(fits),
-                 relatedness=bool(family), pilot_blocks=pilot.initial if pilot else 0,
+                 relatedness=bool(family), family_search=search is not None,
+                 pilot_blocks=pilot.initial if pilot else 0,
                  discovery=list(panels), assembly=list(assembled),
                  code_changes=code_changes, code_warnings=code_warnings)
     return plan, payloads, scope, largest
 
 
-def _copy_bytes(path, dest, length, *, inode=None):
+def _copy_bytes(path, dest, length, *, inode=None, distribute=map):
     """Pin a replaceable progress file or copy the committed prefix of a stream."""
     try:
-        stream = path.open("rb")
+        stream = path if hasattr(path, "fileno") else path.open("rb")
     except FileNotFoundError:
         if inode is None:
             raise
         return False
     with stream, ExitStack() as stack:
+        stream.seek(0)
         if inode is not None:
             current = os.fstat(stream.fileno())
             if (current.st_ino, current.st_size) != (inode, length):
                 return False
         new = stack.enter_context(dest.open("xb"))
-        while length:
-            data = stream.read(min(length, 1 << 20))
-            if not data:
+        size = 1 << 20
+
+        def read(offset):
+            length_here = min(size, length-offset)
+            data = os.pread(stream.fileno(), length_here, offset)
+            if len(data) != length_here:
                 raise ValueError(f"truncated checkpoint at {path}")
-            new.write(data)
-            length -= len(data)
+            return data
+
+        # Consume concurrent reads in file order. Separate positioned
+        # writes fought over the same destination on shared storage.
+        new.writelines(distribute(read, range(0, length, size)))
         new.flush()
         os.fsync(new.fileno())
     return True
 
 
 def _transfer(source, target, home, state, plan, payloads, scope, *, threads=1):
-    from .records import observation_reader
+    from .records import _team, observation_reader
     from .simulator import copy_simulation
 
     base = home / "input"
     _check_public(base, state["files"], state["stamps"])
-    with TemporaryDirectory(dir=target.parent) as tmp:
+    with TemporaryDirectory(dir=target.parent) as tmp, _team(threads) as distribute:
         root = Path(tmp) / "run"
         out = _start(root, None, 30)
         if state["frozen"]:
             shutil.copytree(base, out / "input")
             _check_public(out / "input", state["files"])
         else:
-            copy_simulation(base, out / "input")
+            copy_simulation(base, out / "input", distribute=distribute)
         state["stamps"] = {n: _stamp(out / "input" / n) for n in state["files"]}
         copied = {}
         for name, (path, identity, length, sites, required) in plan.items():
             dest = out / path.name
-            _copy_bytes(path, dest, length)
+            _copy_bytes(path, dest, length, distribute=distribute)
             with observation_reader(dest, identity, partial=True, index_bytes=required) as reader:
-                reader.verify()
+                reader.verify(distribute=distribute)
             del reader
             copied[name] = sites
         for path, length, key, read in payloads:
-            dest = out / path.relative_to(home)
+            original = Path(path.name) if hasattr(path, "fileno") else path
+            dest = out / original.relative_to(home)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            _copy_bytes(path, dest, length)
+            _copy_bytes(path, dest, length, distribute=distribute)
             read(dest, key, threads=threads)
         # A transfer selector limits what is copied, not what can be
         # computed. Preserve the original ordered axes and dependencies.
@@ -1545,7 +1718,7 @@ def run(source, *, output=None, checkpoints=None, cores=None, memory_limit=None,
     """
     from .invocations import invocation
     from .observations import read_inference
-    from .scenario import read_run_config, validate_controls
+    from .scenario import read_run_config
 
     source = Path(source).resolve()
     settings = None
@@ -1554,16 +1727,12 @@ def run(source, *, output=None, checkpoints=None, cores=None, memory_limit=None,
             raise ValueError("use copy to continue at a different path")
         root = source
     else:
-        if source.is_dir():
-            settings = read_inference(source)
-            validate_controls(settings)
-        else:
-            settings = read_run_config(source)
+        settings = read_run_config(source)
         run_options = settings.get("run", {})
         _quality_options(settings)
         _family_settings(settings)
         if exclude is None:
-            exclude = run_options.get("exclude_contigs", [])
+            exclude = run_options.get("exclude_contigs")
         if "contigs" in settings["input"]:
             _selection(settings["input"]["contigs"], contigs, exclude)
         if stop_after is None:
@@ -1614,9 +1783,22 @@ def run(source, *, output=None, checkpoints=None, cores=None, memory_limit=None,
     opts = dict(source=str(source), checkpoints=str(home), stop=stop_after, contigs=contigs, exclude=exclude,
                 scratch=str(budget.scratch), outlier_rate=outlier_rate, feedback_rounds=feedback_rounds,
                 progress_minutes=progress_minutes, timeout_s=timeout_s, lanes=lanes, profile=profile)
-    with invocation(root, _command, budget, options=opts) as note, (home / "layout.json").open("rb") as claim:
+    with invocation(root, _command, budget, options=opts) as note, (home / "layout.json").open("r+b") as claim:
         state, selected, code = _initialize(home, source, settings, budget, note, reuse_records, contigs,
                                             exclude, timeout_s, claim, stop_after)
+        report_names = selected if stop_after == "quality" else state["included"]
+        shard = False
+        if stop_after in ("discovery", "assembly"):
+            names = state["included"]
+            if contigs is not None:
+                requested = set(contigs)  # validated at initialization
+                names = [c for c in state["contigs"] if c in requested]
+                report_names = [c for c in state["included"] if c in requested]
+                # A fresh joint fit still needs every configured chromosome.
+                # Only a committed family allows a bounded upstream selection.
+                shard = names != state["included"] and (home/"relatedness"/"families").is_file()
+                if shard:
+                    selected = names
         if stop_after == "assembly":
             asm_settings = settings if settings is not None else read_inference(home/"input")
             assembly_options = _assembly_options(asm_settings, feedback_rounds=feedback_rounds,
@@ -1631,63 +1813,67 @@ def run(source, *, output=None, checkpoints=None, cores=None, memory_limit=None,
             if progress is not None:
                 progress(name, sites, complete)
 
-        report_names = selected if stop_after == "quality" else state["included"]
-
-        def sealed():
+        def completed():
             with _workload(budget, 1, budget.capacity, timeout_s) as client, client.setup():
                 rows = _snapshot(home, state, report_names)
-                return rows if all(v["state"] == "complete" for v in rows.values()) else None
+                return {name: row for name, row in rows.items() if row["state"] == "complete"}
 
         if stop_after != "init":
-            # Report reads and verifies every payload, even when all tables
-            # are intact. Avoid a second scan only if it covers this request.
+            # The report verifies each included payload even when all
+            # its tables are intact. A family fit can also require excluded
+            # chromosomes. Check them through the observation reader once.
             gather = stop_after != "evidence"
             family = stop_after in ("relatedness", "discovery", "assembly")
-            ready = None
-            if gather and "evidence" in state["code"] and set(selected) <= set(report_names):
-                ready = sealed()
-            if not ready:
+            ready = completed() if gather and "evidence" in state["code"] else {}
+            # Only defer verification to a report when this invocation
+            # can finish every remaining input. A shard can be partial.
+            if set(report_names).difference(ready, selected):
+                ready = {}
+            remaining = [name for name in selected if name not in ready]
+            if remaining:
                 start = monotonic()
-                written = _evidence(home, state, selected, code["evidence"], budget, progress_minutes,
+                written = _evidence(home, state, remaining, code["evidence"], budget, progress_minutes,
                                     timeout_s, saved, lanes or budget.cpus)
                 note.event("evidence", state="complete", wall_seconds=monotonic() - start, written=written)
                 result.update(written=written, stage="evidence")
-            if gather and (ready or sealed()):
+            if gather and (len(ready) == len(report_names) or len(completed()) == len(report_names)):
                 target = root / "results" / _key(report_names)
                 start = monotonic()
-                products = report(root, target, budget=budget, contigs=report_names,
-                                  timeout_s=timeout_s, stage="evidence", reuse_records=state["reuse"] or ["none"])
+                # An excluded-only request has raw checkpoints but no pooled report.
+                products = (report(root, target, budget=budget, contigs=report_names,
+                                   timeout_s=timeout_s, stage="evidence", reuse_records=state["reuse"] or ["none"])
+                            if report_names else dict(files=[], written=0, reused=0))
                 if ready:
                     for name in selected:
-                        saved(name, ready[name]["sites"], True)
-                    note.event("evidence", state="complete", verified_by="report", written={})
+                        if name in ready:
+                            saved(name, ready[name]["sites"], True)
+                    if not remaining:
+                        note.event("evidence", state="complete", verified_by="report", written={})
                 note.event("observations", wall_seconds=monotonic() - start,
                            written=products["written"], reused=products["reused"])
                 from . import quality_stage
 
-                assessed = quality_stage._publish(home, root, None if family else report_names, budget, timeout_s,
-                                                  state=state, configured=family, lanes=lanes, note=note)
-                result.update(stage="quality", state="complete", output=str(target),
+                assessed = quality_stage._publish(home, root, selected if family else report_names, budget, timeout_s,
+                                                  state=state, configured=family, lanes=lanes, note=note,
+                                                  flag_names=report_names)
+                result.update(stage="quality", state="complete", output=str(target) if report_names else None,
                               reports=products["files"], quality=assessed["contigs"],
                               flagged_libraries=assessed["flagged_libraries"])
-                publish_ties = True
+                publish_ties = bool(report_names)
                 if family:
                     from .family_stage import _fit
-                    fit = _fit(root, state, budget, outlier_rate, assessed, timeout_s, note)
+                    fit, linkage = _fit(root, state, budget, outlier_rate, assessed, timeout_s, note, shard=shard)
                     result.update(stage="relatedness", relatedness=fit)
                     if stop_after in ("discovery", "assembly"):
                         from . import local_stage
 
-                        requested = set(_named(contigs, state["contigs"], "contigs"))
-                        axis = state["included"] if contigs is None else state["contigs"]
-                        names = [c for c in axis if c in requested]
                         panels, ambiguity = local_stage._publish(
-                            home, state, names, root / "discovery", budget=budget,
+                            home, state, names, root / "discovery", budget=budget, linkage=linkage,
                             timeout_s=timeout_s, note=note, lanes=lanes)
                         result.update(stage="discovery", discovery=panels, discovery_ambiguity=ambiguity)
                         if stop_after == "assembly":
                             per, summary = _assemble(home, root, state, names, assembly_options,
-                                                     code, budget, timeout_s, lanes, note, progress_minutes)
+                                                     code, budget, timeout_s, lanes, note, progress_minutes, linkage)
                             publish_ties = summary is not None
                             result.update(stage="assembly", assembly=per, assembly_summary=summary)
                 if publish_ties:
@@ -1699,9 +1885,12 @@ def run(source, *, output=None, checkpoints=None, cores=None, memory_limit=None,
                     family_dir = root / "results" / _key(state["contigs"]) / "relatedness"
                     discovery_dirs = {c: root / "discovery" / _product(home, state, c)[0].stem
                                       for c in report_names}
+                    asm_dir = _assembly_output(root, state, report_names)
+                    if stop_after not in ("discovery", "assembly") and not (asm_dir/"tables.json").is_file():
+                        asm_dir = root/"assembly"
                     result["ties"] = _publish_ties(
                         target / "ties", budget, timeout_s, quality_dirs=q_dirs, fam_dir=family_dir,
-                        disc_dirs=discovery_dirs, asm_dir=root/"assembly", asm_names=report_names,
+                        disc_dirs=discovery_dirs, asm_dir=asm_dir, asm_names=report_names,
                         mirror=root / "ties" if report_names == state["included"] else None,
                     )
         if reuse_records is not None:
@@ -1717,7 +1906,11 @@ def run(source, *, output=None, checkpoints=None, cores=None, memory_limit=None,
 def assembly(source, *, output=None, contigs=None, cores=None, memory_limit=None, lanes=None,
              scratch=None, timeout_s=600, reuse_records=None, outlier_rate=None,
              feedback_rounds=None, progress_minutes=None, budget=None):
-    """Assemble chromosome-scale founder haplotypes on an initialized run or source."""
+    """Assemble the requested chromosomes. Each receipt names its report directory.
+
+    A strict subset publishes independently. Use report for a combined view
+    of committed shards or omit contigs to fit and publish the included set.
+    """
     return run(source, output=output, contigs=contigs, cores=cores, memory_limit=memory_limit,
                lanes=lanes, scratch=scratch, timeout_s=timeout_s, reuse_records=reuse_records,
                outlier_rate=outlier_rate, feedback_rounds=feedback_rounds, budget=budget,

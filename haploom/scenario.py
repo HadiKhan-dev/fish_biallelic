@@ -2,7 +2,6 @@
 
 import json
 import math
-import tomllib
 from numbers import Integral
 from pathlib import Path
 
@@ -14,6 +13,11 @@ _SECTIONS = {
 }
 _SCHEMA_VERSION = 4  # The input schema used by the repository's synthetic designs.
 RUN_STOPS = ("init", "evidence", "quality", "relatedness", "discovery", "assembly")
+INFERENCE_TABLES = (
+    ("genetic_map", "file", "genetic_map.tsv"),
+    ("family_phase", "protected_intervals", "protected_intervals.tsv"),
+    ("recombination", "order_breakpoints", "order_breakpoints.tsv"),
+)
 _VALID_READ_CLASSES = (1, 3, 5, 7, 9)
 DEFAULT_FEEDBACK_ROUNDS = 2
 DEFAULT_DISCOVERY_CM = 0.25
@@ -146,6 +150,31 @@ def validate_controls(settings):
             assembly["feedback_rounds"] = _normalize_feedback_rounds(assembly["feedback_rounds"])
 
 
+def _toml(path):
+    # The standalone JSON examples also import the parser on Python 3.10.
+    import tomllib
+
+    return tomllib.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def read_inference(directory):
+    """Read only the portable analysis inputs, resolving paths after relocation."""
+    root = Path(directory).resolve()
+    sections = _toml(root / "inference.toml")
+    sections["input"]["vcf"] = str(root / sections["input"]["vcf"])
+    for name, key, _ in INFERENCE_TABLES:
+        source = sections.get(name, {}).get(key)
+        if isinstance(source, dict):
+            sections[name][key] = {contig: str(root / file) for contig, file in source.items()}
+        elif source == "":
+            # An unset optional path uses TOML's empty string. In memory
+            # load_map(None, ...) selects the declared fallback throughout.
+            sections[name][key] = None
+        elif source:
+            sections[name][key] = str(root / source)
+    return sections
+
+
 def read_scenario(path):
     """Read a simulation design for Experiment and write_inference."""
     settings = read_run_config(path)
@@ -155,7 +184,9 @@ def read_scenario(path):
 
 
 def read_run_config(path):
-    """Load simulator or external VCF/BCF TOML without opening observations.
+    """Load a TOML file or portable directory without opening observations.
+
+    A portable directory owns all its inputs, even after relocation.
 
     Existing inputs relative to the caller's working directory support
     repository examples. Otherwise resolve beside the TOML. If both paths
@@ -165,7 +196,7 @@ def read_run_config(path):
     means header order. Resolve that axis under the run's resource grant.
     """
     path = Path(path).expanduser().resolve()
-    settings = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    settings = read_inference(path) if path.is_dir() else _toml(path)
     validate_controls(settings)
     inputs = settings.setdefault("input", {})
     sim = settings.get("simulation", {})
@@ -194,14 +225,12 @@ def read_run_config(path):
             source.setdefault("kind", "file")
     for section, key in (
         (source, "file"), (sites, "positions"), (sim, "pedigree"), (sim, "generating_map"),
-        (settings.get("genetic_map", {}), "file"),
-        (settings.get("family_phase", {}), "protected_intervals"),
-        (settings.get("recombination", {}), "order_breakpoints"),
+        *((settings.get(name, {}), key) for name, key, _ in INFERENCE_TABLES),
     ):
         if key not in section or (key == "positions" and isinstance(section[key], list)):
             continue
         value = section[key]
-        if value == "":
+        if value in ("", None):
             del section[key]
         elif isinstance(value, dict) and (key == "generating_map" or section is settings.get("genetic_map")):
             section[key] = {name: _input_path(path.parent, file) for name, file in value.items()}

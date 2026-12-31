@@ -27,7 +27,7 @@ def _signal(value, *, unresolved=False):
     return SimpleNamespace(
         status=np.array(["unresolved" if unresolved else "resolved_within",
                          "unresolved", "none_detected", "unresolved"]),
-        range_bp=np.array([value, 0, 0, 0]),
+        range_bp=np.full(4, value),
         reach_bp=np.array([value if unresolved else value * 2, 0, 0, 0]))
 
 
@@ -74,6 +74,27 @@ def test_absent_and_zero_reach_do_not_conflate_absence_with_resolution(bp):
     empty = _pick(a)
     assert empty.report["selected"] == 0 and empty.report["minimum_gap_bp"] is None
     assert empty.positions_bp.size == empty.intervals_morgans.size == empty.fallback_bp.size == 0
+
+
+def test_long_library_keeps_the_short_libraries_on_their_own_axis():
+    from haploom.family_sites import space_libraries
+
+    a = _fit([1, 151, 301], sharing=_signal(150))
+    a.sharing.range_bp[1:] = 0
+    panel = _pick(a)
+    np.testing.assert_array_equal(panel.indices, [0, 1, 2])
+    assert panel.report["range_bp"] == 150 and panel.report["spacing_bp"] == 0
+    raw = np.tile([-4., 0., -4.], (4, 3, 1))
+    space_libraries(raw, panel, a.sharing)
+    # Unchanged input cells or exactly neutral log likelihoods.
+    np.testing.assert_array_equal(raw[1:], np.tile([-4., 0., -4.], (3, 3, 1)))
+    np.testing.assert_array_equal(raw[0, :, 0], [-4., 0., -4.])
+
+
+def test_pair_evidence_is_available_when_most_samples_have_no_read():
+    a = _fit([1, 21001, 42001], observed=np.array([127, 1, 2]))
+    a.samples = tuple(map(str, range(320)))
+    np.testing.assert_array_equal(_pick(a).indices, [0, 2])
 
 
 def test_inclusive_lag_exact_boundary_and_unresolved_horizon():

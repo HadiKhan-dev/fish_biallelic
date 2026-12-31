@@ -1,7 +1,7 @@
 """Execute relatedness under the same node grant as the observation stage."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from functools import partial
 from time import monotonic
@@ -9,14 +9,15 @@ from time import monotonic
 import numpy as np
 
 from . import quality_stage, records, runs
+from .family_model import FamilySteps
 from .family_report import write_tables
-from .family_sites import FamilySites, select_sites, site_bound
+from .family_sites import FamilySites, site_bound
 from .family_sources import SourceFit
 from .kernels import prepare
 from .quality import _slices, resident
 from .quality_store import _metadata, _named, read_assessment
 from .relatedness import Relatedness, _fit_selected
-from .resources import NodeBudget, _ordered, _workers, _workload
+from .resources import NodeBudget, _ordered, _within, _workers, _workload
 from .scenario import discovery_target
 from .working_rate import FamilyRate, WorkingRate
 
@@ -28,9 +29,15 @@ _MODULES = ("relatedness", "family_stage", "family_axis", "family_model", "famil
 @contextmanager
 def family_jobs(client, *, resident, scratch, cache=0):
     """One owner for the family search, ordered reductions and shared contrasts."""
-    with client.setup(workspace=resident + scratch, optional=cache), _workers(
-            client, ThreadPoolExecutor(client.maximum)) as team:
-        yield partial(_ordered, team, client, owner_bytes=scratch)
+    with client.setup(workspace=resident + scratch, optional=cache):
+        # Worker heaps can retain scratch between batches. Limit the
+        # lifetime team as well as each live wave, even as prices vary.
+        lanes = min(client.maximum, 1 + (client.limit - client.held)//scratch)
+        with _workers(client, ThreadPoolExecutor(lanes)) as team:
+            jobs = partial(_ordered, team, client, owner_bytes=scratch, window=lanes, tiled=True)
+            jobs.within = _within
+            jobs.workers = lanes
+            yield jobs
 
 
 def _check_key(saved, identity):
@@ -42,21 +49,56 @@ def _check_key(saved, identity):
     _check_outlier(saved[1])
 
 
+def _rate(value):
+    rate = _named(WorkingRate, value)
+    rate["families"] = tuple(FamilyRate(*f) for f in rate["families"])
+    return WorkingRate(**rate)
+
+
+def _read_search(path, identity, threads=1):
+    (key, _, _), saved = records.read_payload(path, threads=threads)
+    _check_key(key, identity)
+    data = _metadata(saved, writing=False)
+    if "rate" in data:
+        data["rate"] = _rate(data["rate"])
+    return data
+
+
+def _search(client, path, key):
+    """The family lock covers one replaceable snapshot of completed work.
+
+    Source frequencies, accepted partitions and support take O(M + N).
+    Rebuild likelihoods, class messages and optional caches on restart.
+    No link list or sample-by-site panel is in the progress file.
+    """
+    values = _read_search(path, key) if path.is_file() else {}
+
+    def publish(phase, completed):
+        sweep = None
+        if phase == "sweep":
+            sweep = completed[phase][2]
+            phase = "content" if "gain" in completed else "gain" if "merges" in completed else "merges"
+        data = _metadata(completed, writing=True)
+        records.write_payload(path, ((key, phase, sweep), data))
+        client.progress()
+
+    return FamilySteps(values, publish)
+
+
 def _read(path, identity, threads=1):
     saved, value = records.read_payload(path, threads=threads)
     _check_key(saved, identity)
     data = _named(Relatedness, _metadata(value, writing=False))
     data["sources"] = SourceFit(*data["sources"])
     data["sites"] = tuple(FamilySites(*s) for s in data["sites"])
-    rate = _named(WorkingRate, data["rate"])
-    rate["families"] = tuple(FamilyRate(*f) for f in rate["families"])
-    data["rate"] = WorkingRate(**rate)
+    data["rate"] = _rate(data["rate"])
     return Relatedness(**data)
 
 
 def _tasks(populations):
     tasks = ["dosage-frequencies", "read-emissions", "family-transmission", "family-sums",
-             "family-slot-availability", "family-evidence", "family-contrasts", "family-links", "family-rate-pairs"]
+             "family-slot-availability", "family-evidence", "family-classes", "family-contrasts", "family-links",
+             "family-rate-pairs", "family-grid"]
     if populations == 2:
         tasks.extend(("family-source-states", "family-source-update", "family-source-link", "family-source-refine"))
     return tasks
@@ -71,9 +113,9 @@ def _workspace(n, counts, span, populations):
     are local to a family and chromosome.
     """
     from .family_model import _TILE_BYTES, site_bytes
-    from .family_sources import _contrast_bytes, _linked_bytes
-    from .kinship import batch_limit
-    from .working_rate import _NUISANCE, _RATES, rate_scratch
+    from .family_sources import _contrast_bytes, _linked_bytes, agreement_storage
+    from .kinship import batch_limit, offer_space, pair_stripe, transfer_space
+    from .working_rate import _NUISANCE, _RATES, _grid_bytes, rate_scratch, rate_shared
 
     m = sum(counts)
     longest = max(counts)
@@ -82,14 +124,17 @@ def _workspace(n, counts, span, populations):
     cells = n*m
     states = 10 if dual else 3
     classes = 6 if dual else 1
-    queries = max(min(batch_limit(classes), n*n), n*2)
-    table = 8*queries*classes**3
+    queries = max(min(batch_limit(classes, linked=False), n*n), n*2)
+    links = min(batch_limit(classes), n*n)
+    table = 8*classes**2*max(queries, links*classes)
+    # A full row stripe of scores and the two relationship masks.
+    stripe = 10*n*pair_stripe(n, classes)
     grid = len(_NUISANCE)
-    shared = (4 << 20) + 32*n*n + 24*cells + (1536 + 80*grid)*m + 8192*n
-    # The 32 bytes per pair include consecutive destination score
-    # matrices (16), graph masks and link buffers at different stages.
+    shared = (4 << 20) + 24*cells + (1536 + 80*grid)*m + 8192*n
+    # Computing the background precedes both destination caches.
+    shared += max(agreement_storage(n), 2*transfer_space(n))
     # Query descriptors and candidate indices scale with batch size.
-    shared += 8*n*units + 3*table + 192*queries + 16*n*grid*len(_RATES)
+    shared += stripe + 8*n*units + 3*table + 192*queries + 16*n*grid*len(_RATES)
     # The pooled estimator holds contrast, support and squared contrast.
     # The two-source fit needs instead a smoothed three-vector per cell.
     shared += 24*cells + (200*n*(units+1) if dual else 0)
@@ -97,10 +142,12 @@ def _workspace(n, counts, span, populations):
     width = max(1, min(longest, records._COLS, (32 << 20)//max(1, 384*n)))
     reader = (2 << 20) + 384*n*width
     shared += reader
+    shared += rate_shared(n, longest, m)
     rate = rate_scratch(n, longest, max(len(_RATES), 3*longest))
     # Each sample can occur once as a singleton and once in a sibship.
     tile = max(_TILE_BYTES, site_bytes(2*n, 2*n, n, states, classes))
-    scratch = max(reader, tile + table + 8192, rate, _contrast_bytes(n), _linked_bytes(m, units))
+    scratch = max(reader, tile + table + 8192, rate, _contrast_bytes(n), _linked_bytes(m, units),
+                  2*_grid_bytes(n) + (256 << 10), offer_space(n, states, classes))
     per_site = 8*n*(states*(states+1)//2 + states)
     return shared, scratch, width, m*per_site
 
@@ -111,33 +158,43 @@ def _metadata_bytes(n, names):
 
 
 def _output_bytes(n, names, markers):
-    # Reserve potential links only before their actual size is known.
-    return _metadata_bytes(n, names) + 16*n*n + 256*markers
+    # Add the actual half-sib links as they are emitted.
+    return _metadata_bytes(n, names) + 256*markers
 
 
-def _compute(client, state, paths, settings, options, outlier, counts, span, output, publish):
+def _compute(client, state, paths, settings, options, outlier, counts, span, output, publish, *,
+             search, key, pilot):
     n = len(state["samples"])
     with client.setup():
         retained, peak = runs._map_bytes(settings)
         plans = {c: records.index_plan(row[0]) for c, row in paths.items()}
-        retained += sum(resident(n, k, state["bounds"][c]) for c, (_, _, k) in plans.items())
-        retained += max(size for size, _, _ in plans.values())
+        retained += max(size + resident(n, k, state["bounds"][c])
+                        for c, (size, _, k) in plans.items())
         peak += max(128*k for _, _, k in plans.values()) + (2 << 20)
         common, scratch, width, cache = _workspace(n, counts, span, options["populations"])
     # Never park a partial product while waiting for space to finish it.
     # The optional immutable prefix comes only from current headroom.
     shared = output + retained + max(common, peak - scratch)
-    with family_jobs(client, resident=shared, scratch=scratch, cache=cache) as jobs:
+    with family_jobs(client, resident=shared, scratch=scratch, cache=cache) as jobs, ExitStack() as extra:
+        def reserve_links(count):
+            # Two int64 endpoints and one float64 gain per reported
+            # link, including the simultaneous chunks at concatenation.
+            size = 48*count
+            client.extend_result(size)
+            extra.callback(client.retired, size)
+
         cache = client.held - shared - scratch
         working = runs._map(settings)
-        fitted = {c: read_assessment(folder / "assessment", key)
-                  for c, (_, _, key, folder) in paths.items()}
-        sites = tuple(select_sites(fit, fallback_cm_per_mb=working._fallback_cm_per_mb) for fit in fitted.values())
+        def assessments():
+            for _, _, key, folder in paths.values():
+                yield read_assessment(folder / "assessment", key)
+                client.progress()
+
         flips = {}
 
-        def tiles(name, indices):
+        def tiles(fit, indices, transform):
+            name = fit.contig
             path, source, _, _ = paths[name]
-            fit = fitted[name]
             with records.observation_reader(path, source, index_bytes=plans[name][0]) as reader:
                 original = fit.kept[indices]
                 ref = reader.read("ref", sites=original)
@@ -145,20 +202,23 @@ def _compute(client, state, paths, settings, options, outlier, counts, span, out
                 flips[name] = ref > alt
 
                 def fetch(section):
-                    return fit.gather(reader, indices[section])
+                    return transform(fit.gather(reader, indices[section]))
 
                 yield from jobs(fetch, _slices(len(indices), width), scratch=(2 << 20) + 384*n*width)
 
         def allele_order(name, indices):
             return flips[name] if len(indices) else np.empty(0, bool)
 
-        result = _fit_selected(tuple(fitted.values()), sites, tiles, working, outlier=outlier, misread=0.,
-                               allele_order=allele_order, map_jobs=jobs, cache_bytes=cache, **options)
+        progress = _search(client, search, key)
+        if pilot is not None:
+            progress.values["pilot"] = pilot
+        result = _fit_selected(assessments(), tiles, working, outlier=outlier, misread=0.,
+                               allele_order=allele_order, map_jobs=jobs, cache_bytes=cache,
+                               reserve_links=reserve_links, progress=progress, **options)
         # Keep the fitted frequencies and shares. The likelihood arrays
         # and messages are workspace, recoverable from the public counts.
-        fit = replace(result, sources=replace(result.sources, laws=None))
+        fit = replace(result, sources=replace(result.sources, laws=None), pilot=progress.values["pilot"])
         del result
-        fitted.clear()
         return publish(fit)
 
 
@@ -167,16 +227,36 @@ def _check_outlier(outlier):
         raise ValueError("outlier must be a probability")
 
 
-def _inputs(home, state, outlier):
+def _inputs(home, state, outlier, *, selected=None, through="relatedness"):
     """Bind both fitting and reopening to the same ordered public evidence."""
-    settings, qc, code = quality_stage._settings(home, state, "relatedness")
+    settings, qc, code = quality_stage._settings(home, state, through)
     options = runs._family_settings(settings)
-    paths = {c: quality_stage._locations(home, state, c, qc, code) for c in state["contigs"]}
+    names = state["contigs"] if selected is None else selected
+    paths = {c: quality_stage._locations(home, state, c, qc, code) for c in names}
     revision = state["code"].get("relatedness") or _revision()
     # The pilot's chosen ordinals refer to this partition. Even with a
     # supplied outlier rate the block target binds downstream panels.
-    base = runs._key([[(c, p[2]) for c, p in paths.items()], options, discovery_target(settings), revision])
+    # All assessment identities are functions of the same public input,
+    # evidence version, QC settings and code, plus the contig name. Bind
+    # that ordered axis once without rebuilding every path for a shard.
+    base = runs._key([state["public"], state["code"]["evidence"], qc, code, state["contigs"],
+                      options, discovery_target(settings), revision])
     return settings, options, paths, (base, None if outlier is None else float(outlier), runs._key(state["included"]))
+
+
+def binding(home, state, stage):
+    """Validate the shared family identity for a report or a dependent reader.
+
+    The caller already checked installed revisions and reuse decisions.
+    Inspect the header alone, including an automatic pilot's selected axis.
+    """
+    product = home / "relatedness" / "families"
+    if not product.is_file():
+        raise ValueError(f"missing or incomplete {stage} checkpoint, a complete family fit is required")
+    _, _, _, expected = _inputs(home, state, None, selected=(), through=None)
+    key = records.payload_info(product)[0]
+    _check_key(key, expected)
+    return key
 
 
 def _revision():
@@ -207,7 +287,7 @@ def _saved(home, node, timeout_s, *, state=None, outlier=None):
         with client.setup():
             if state is None:
                 state = runs._state(home)
-            _, _, _, expected = _inputs(home, state, outlier)
+            _, _, _, expected = _inputs(home, state, outlier, selected=())
         with _reopen(client, product, state, expected) as saved:
             yield saved
 
@@ -258,7 +338,19 @@ def _render(target, key, fit, timeout_s):
                                      modules=_REPORT)
 
 
-def _fit(root, state, budget, outlier, assessed, timeout_s, note):
+def _linkage(home, state, budget, timeout_s, supplied):
+    """Pass the same checked family key and rate to both chromosome stages."""
+    if supplied is not None:
+        return supplied
+    # Direct stage calls and read-only reports have no enclosing managed fit.
+    with _workload(budget, budget.cpus, budget.capacity, timeout_s) as client:
+        with client.setup():
+            settings, _, paths, expected = _inputs(home, state, None)
+        with _reopen(client, home/"relatedness"/"families", state, expected) as (fit, key):
+            return settings, paths, key, fit.rate.adopted_rate
+
+
+def _fit(root, state, budget, outlier, assessed, timeout_s, note, *, shard=False):
     home = runs._location(root)
     span = sum(row["span_morgans"] for row in assessed["contigs"].values())
 
@@ -266,7 +358,8 @@ def _fit(root, state, budget, outlier, assessed, timeout_s, note):
         with client.setup():
             names = state["contigs"]
             revision = state["code"].setdefault("relatedness", _revision())
-            settings, options, paths, key = _inputs(home, state, outlier)
+            selected = assessed["contigs"] if shard else None
+            settings, options, paths, key = _inputs(home, state, outlier, selected=selected)
             _, rate = runs._map_settings(settings)
             counts = [site_bound(row["kept"], row["span_morgans"], row["fallback_bp"], rate)
                       for row in assessed["contigs"].values()]
@@ -276,44 +369,63 @@ def _fit(root, state, budget, outlier, assessed, timeout_s, note):
             target = root / "results" / runs._key(names) / "relatedness"
             target.mkdir(parents=True, exist_ok=True)
 
-        with runs._exclusive(folder, timeout_s) as wait:
-            runs._record_code(home, "relatedness", revision, timeout_s)
+        with runs._exclusive(folder, timeout_s, client=client) as wait:
+            saved = runs._record_code(home, "relatedness", revision, timeout_s)
             start = monotonic()
             reuse = product.exists()
             n = len(state["samples"])
+            # A shard needs only scalar decisions from this immutable joint fit.
+            # A changed file, copied run, interrupted writer or stale report
+            # takes the ordinary verified reopen once under the family lock.
+            prior = saved.get("family_summary")
+            cached = (shard and reuse and prior and prior["stamp"] == runs._stamp(product)
+                      and quality_stage._table_state(target, prior["key"], modules=_REPORT)[-1])
 
             def publish(fit):
                 if not reuse:
-                    fit = replace(fit, pilot=pilot)
                     with client.expand(budget.cpus, 2 << 20) as team:
                         records.write_payload(product, (key, _metadata(fit, writing=True)), threads=team)
-                rendered = _render(target, key, fit, timeout_s)
-                if note is not None:
-                    note.event("relatedness", state="reused" if reuse else "complete",
-                               lock_wait_seconds=wait, wall_seconds=monotonic()-start, identity=key,
-                               rendered=rendered, families=len(fit.members), converged=fit.converged)
-                return dict(directory=str(root), output=str(target), checkpoint=str(product),
-                            contigs=names, samples=n, sites=sum(len(s.indices) for s in fit.sites),
-                            families=len(fit.members), converged=fit.converged,
-                            working_rate_cm_per_mb=fit.rate.working_rate_cm_per_mb,
-                            pilot_outlier=key[1], pilot_source=fit.pilot["source"],
-                            pilot_estimated=fit.pilot.get("estimated"),
-                            pilot_informative=fit.pilot.get("informative"),
-                            reused=reuse, rendered=rendered)
+                sites = sum(len(s.indices) for s in fit.sites)
+                summary = dict(sites=sites, assessed=bool(sites),
+                               families=len(fit.members), converged=bool(fit.converged),
+                               working_rate_cm_per_mb=fit.rate.working_rate_cm_per_mb,
+                               adopted_rate=fit.rate.adopted_rate, pilot_source=fit.pilot["source"],
+                               pilot_estimated=fit.pilot.get("estimated"),
+                               pilot_informative=fit.pilot.get("informative"))
+                return summary, _render(target, key, fit, timeout_s)
 
-            if reuse:
+            if cached:
+                _check_key(prior["key"], key)
+                key = tuple(prior["key"])
+                summary, rendered = prior["summary"], False
+            elif reuse:
                 with _reopen(client, product, state, key) as (fit, key):
-                    result = publish(fit)
+                    summary, rendered = publish(fit)
                     del fit
             else:
+                if set(assessed["contigs"]) != set(names):
+                    raise ValueError("family checkpoint disappeared during chromosome selection")
                 output = _output_bytes(n, names, sum(counts))
                 from . import local, local_stage
 
+                search = folder / "search"
+                resume = search.is_file()
+                if resume:
+                    with client.setup(workspace=_metadata_bytes(n, names)):
+                        (saved_key, phase, sweep), _, _ = records.payload_info(search)
+                        _check_key(saved_key, key)
+                    # The completed pilot travels with the search. Reuse
+                    # its stored decision and diagnostics on every host.
+                    key, outlier = saved_key, saved_key[1]
+                    if note is not None:
+                        note.event("family_resume", phase=phase, sweep=sweep)
                 tasks = _tasks(options["populations"])
                 if outlier is None:
                     tasks.extend(local.kernel_tasks())
                 warm = prepare(tasks, budget, timeout_s=timeout_s)
-                if outlier is None:
+                if resume:
+                    pilot = None
+                elif outlier is None:
                     estimate, chosen, prefix = local_stage.strict_pilot(
                         client, state, paths, warm["directory"], folder / "pilot", key, discovery_target(settings))
                     if note is not None:
@@ -327,5 +439,23 @@ def _fit(root, state, budget, outlier, assessed, timeout_s, note):
                         raise ValueError("a discovery pilot already started, copy through quality to supply a rate")
                     pilot = dict(source="supplied", rate=float(outlier))
                     key = key[0], float(outlier), None
-                result = _compute(client, state, paths, settings, options, outlier, counts, span, output, publish)
-    return result
+                summary, rendered = _compute(client, state, paths, settings, options, outlier, counts,
+                                             span, output, publish, search=search, key=key, pilot=pilot)
+                # Only the provisional search is retired. The complete
+                # product, including its link report, is already durable.
+                search.unlink()
+            if not cached:
+                current = dict(stamp=runs._stamp(product), key=list(key), summary=summary)
+                if current != prior:
+                    with runs._exclusive(home, timeout_s):
+                        updated = runs._state(home)
+                        updated["family_summary"] = current
+                        runs._publish(home/"run.json", updated)
+            if note is not None:
+                note.event("relatedness", state="reused" if reuse else "complete",
+                           lock_wait_seconds=wait, wall_seconds=monotonic()-start, identity=key,
+                           rendered=rendered, families=summary["families"], converged=summary["converged"])
+            result = dict(directory=str(root), output=str(target), checkpoint=str(product),
+                          contigs=names, samples=n, pilot_outlier=key[1], reused=reuse,
+                          rendered=rendered, **summary)
+    return result, (settings, paths, key, summary["adopted_rate"])

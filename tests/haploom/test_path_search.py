@@ -1,4 +1,5 @@
 """Verify the complete search, including changes above the local row count."""
+from scipy.special import logit
 from itertools import combinations_with_replacement
 
 import numpy as np
@@ -62,7 +63,7 @@ def staggered(*, carriers, seed=791, reverse=False, recode=False):
         calls = source[:,order[columns]%8] ^ bit[order[columns]]
         if reverse:
             calls = calls[::-1].copy()
-        selected = chromosome._Selected(calls, calls.astype(float), np.ones_like(calls,float),
+        selected = chromosome._Selected(calls, logit(calls.astype(float)), logit(np.ones_like(calls,float)),
                                         np.broadcast_to(np.arange(3)[:,None],calls.shape), np.zeros(8))
         blocks.append(LocalResult(columns[0],columns[-1]+1,columns,None,selected))
     from haploom import path_data
@@ -104,7 +105,7 @@ def test_parent_selects_its_own_paths_across_uneven_local_dictionaries(k):
         label = rng.permutation(width)[(np.arange(k)-j) % k % width]
         transmitted.append(panel[label])
         labels.append(label)
-        selected = chromosome._Selected(panel, panel.astype(float), np.ones_like(panel, float),
+        selected = chromosome._Selected(panel, logit(panel.astype(float)), logit(np.ones_like(panel, float)),
                                         np.broadcast_to(np.arange(width)[:, None], panel.shape), np.zeros(16))
         first = 16*j
         blocks.append(LocalResult(first, first+16, first+np.arange(16), None, selected))
@@ -150,7 +151,7 @@ def test_repeated_splits_recover_two_incorrect_connections(reverse):
                                   1+np.arange(24), depth=12*seen, outlier=.001)
     blocks = []
     for start in (0, 12):
-        panel = chromosome._Selected(patterns, patterns.astype(float), np.ones_like(patterns, float),
+        panel = chromosome._Selected(patterns, logit(patterns.astype(float)), logit(np.ones_like(patterns, float)),
                                      np.broadcast_to(np.arange(4)[:, None], patterns.shape), np.zeros(12))
         blocks.append(LocalResult(start, start+12, np.arange(start, start+12), None, panel))
     m = np.repeat([0., .01], 12)
@@ -172,7 +173,7 @@ def test_empty_libraries_cannot_change_a_count_decision(length):
     sites = np.arange(length)
     axis = np.zeros(length)
     calls = np.repeat(np.arange(2, dtype=np.int8)[:, None], length, axis=1)
-    selected = chromosome._Selected(calls, calls.astype(float), np.ones_like(calls, float),
+    selected = chromosome._Selected(calls, logit(calls.astype(float)), logit(np.ones_like(calls, float)),
                                     calls.astype(np.int64), np.zeros(length))
     blocks = [LocalResult(0, length, sites, None, selected)]
 
@@ -211,7 +212,7 @@ def test_child_frequency_uses_its_own_observations_and_parent_keeps_partial_libr
     data = path_data.prepare_data(gl, np.broadcast_to([.25, .5, .25], gl.shape), observed,
                                   1+np.arange(3), depth=12*observed, gaps=np.diff(m), outlier=.001)
     h = np.arange(2, dtype=np.int8)[:, None]
-    selected = chromosome._Selected(h, h.astype(float), np.ones_like(h, float),
+    selected = chromosome._Selected(h, logit(h.astype(float)), logit(np.ones_like(h, float)),
                                     h.astype(np.int64), np.zeros(1))
     blocks = [LocalResult(i, i+1, np.array([i]), None, selected) for i in (0, 2)]
     grid = path_search.prepare(data, blocks, m, .005, map)
@@ -392,7 +393,7 @@ def test_one_transmitted_set_supplying_different_founder_assignments(reverse):
                                   depth=np.full_like(observed,12), outlier=.001)
     blocks=[]
     for start in (0,8):
-        selected = chromosome._Selected(rows,rows.astype(float),np.ones_like(rows,float),
+        selected = chromosome._Selected(rows,logit(rows.astype(float)),logit(np.ones_like(rows,float)),
                                         np.broadcast_to(np.arange(2)[:,None],rows.shape),np.zeros(8))
         blocks.append(LocalResult(start,start+8,start+np.arange(8),None,selected))
     m = np.repeat([0.,.001],8)
@@ -457,7 +458,7 @@ def test_transmission_refinement_precedes_owner_projection(reverse):
     data = path_data.prepare_data(gl, np.broadcast_to([.25, .5, .25], gl.shape),
                                   np.ones_like(observed, bool), 1+np.arange(32),
                                   depth=np.full_like(observed, 12), outlier=.001)
-    selected = chromosome._Selected(rows, rows.astype(float), np.ones_like(rows, float),
+    selected = chromosome._Selected(rows, logit(rows.astype(float)), logit(np.ones_like(rows, float)),
                                     np.broadcast_to(np.arange(2)[:, None], rows.shape), np.zeros(8))
     blocks = [LocalResult(i, i+8, i+np.arange(8), None, selected) for i in range(0, 32, 8)]
     m = np.repeat(np.arange(4)*.001, 8)
@@ -492,7 +493,7 @@ def test_revisited_width_keeps_the_supported_higher_scoring_panel(shift):
                                   depth=np.full_like(observations, 10), outlier=.001)
     blocks = []
     for start in (0, 12):
-        release = chromosome._Selected(rows, rows.astype(float), np.ones_like(rows, float),
+        release = chromosome._Selected(rows, logit(rows.astype(float)), logit(np.ones_like(rows, float)),
                                         np.broadcast_to(np.arange(4)[:, None], rows.shape), np.zeros(12))
         blocks.append(LocalResult(start, start+12, np.arange(start, start+12), None, release))
     m = np.repeat([0., .01], 12)

@@ -31,7 +31,7 @@ def _small_control(design, children):
     return (len(design["founders"]) + children) * len(design["positions_bp"]) <= 24
 
 
-def control_tasks(design, *, threads=1):
+def control_tasks(design):
     """Select the native calls of simulate_cross from a resolved control design.
 
     Include all eligible depths for random cohorts. Inspect the marker and
@@ -40,7 +40,6 @@ def control_tasks(design, *, threads=1):
     from .molecules import _profile
 
     cohorts = design.get("cohorts")
-    founders = design["founders"]
     if cohorts is None:
         children = len(design["offspring"])
         depths = (row[2] for row in design["observed"])
@@ -51,26 +50,8 @@ def control_tasks(design, *, threads=1):
         return ()
 
     tasks = []
-    if children and threads == 1:
+    if children:
         tasks.append("inheritance")
-    elif children:
-        # Generated cohorts always have at least two siblings or cousins.
-        # Explicit levels can also be singletons in an otherwise wide draw.
-        if cohorts is not None:
-            widths = cohorts["sizes"]
-        else:
-            level = dict.fromkeys(founders, 0)
-            widths = []
-            for child, first, second in design["offspring"]:
-                depth = max(level[first], level[second])
-                level[child] = depth + 1
-                if depth == len(widths):
-                    widths.append(0)
-                widths[depth] += 1
-        if 1 in widths:
-            tasks.append("inheritance")
-        if max(widths) > 1:
-            tasks.append("inheritance-threaded")
 
     independent = physical = False
     for depth in depths:
@@ -104,6 +85,8 @@ def simulation_tasks(plan, contigs=None, *, replicates=False):
         cascade = sites.get("profile") == "cascade"
         if cascade and sites.get("masked_fraction", .1):
             tasks.append("mask")
+        if "positions" not in sites:
+            tasks.append("overlay")
         if "count" in sites or cascade and sites.get("spurious_fraction"):
             tasks.append("race")
         if "positions" not in sites or sites.get("spurious_fraction"):
@@ -159,15 +142,17 @@ def _requirements():
     geometry = t.Tuple((real, real, integer, integer, real))
     painting = (pair, cube, t.Tuple((vector, vector, real)), ids, t.Tuple((matrix, matrix)),
                 ids, vector, cube, matrix, real[:, :, :, ::1])
-    mapping = (ids, vector, real, ids, vector, ids, integer)
+    mapping = (ids, vector, real, ids, vector, ids, integer, integer)
     truth = copies.copy(readonly=True)
     flags = t.boolean[:, ::1].copy(readonly=True)
+    likelihood = cube.copy(readonly=True)
     bp, floats = ids.copy(readonly=True), vector.copy(readonly=True)
+    sharing = t.Tuple((bp, t.int32[:, ::1].copy(readonly=True), matrix.copy(readonly=True), matrix))
     depths, keep = t.int32[:, :, ::1].copy(readonly=True), t.boolean[::1].copy(readonly=True)
     scoring = (truth, truth, cube.copy(readonly=True), flags, flags, counts, vector)
     inheritance = (ids, counts, pair, ids, vector, vector, copies, t.uint8[:, :, :, ::1])
-    transmission = (copies, vector, cube, cube)
-    parents = (matrix.copy(readonly=True), matrix, matrix, matrix, vector, integer, matrix, integer)
+    transmission = (copies, vector, cube, cube, integer, integer)
+    parents = (matrix.copy(readonly=True), matrix, matrix, matrix, vector, integer, matrix, integer, integer, integer)
     continuity = (t.UniTuple(cube.copy(readonly=True), _BATCH), counts.copy(readonly=True),
                   vector.copy(readonly=True), integer, integer, matrix, matrix, cube, matrix)
     plane = real[:, :, :, ::1]
@@ -235,7 +220,7 @@ def _requirements():
             matrix.copy(readonly=True), bp, bp, cube.copy(readonly=True), counts.copy(readonly=True),
             floats, matrix, matrix)),
         "path-donor-cuts": ("path_data", "_donor_cuts", None, (
-            floats, matrix.copy(readonly=True), matrix.copy(readonly=True), counts.copy(readonly=True),
+            floats, cube.copy(readonly=True), counts.copy(readonly=True),
             floats, real, t.boolean[::1])),
         "path-donor-order": ("path_donor", "_gain_order", None, (vector,)),
         "path-donor-forks": ("path_donor", "_forks", None, (ids, counts, counts)),
@@ -249,18 +234,13 @@ def _requirements():
         "path-sum": ("path_sum", "_sweep", None, (
             ids, cube, ids, ids, counts, vector, vector, counts, prefix, t.boolean, t.boolean,
             vector, plane, plane, plane, plane, real[:, :, :, :, ::1], matrix, t.boolean, t.boolean, cube, matrix)),
-        "painting-threaded": ("ancestry", "_kernels", 1, painting),
-        "painting": ("ancestry", "_kernels", 0, painting),
-        "continuity-threaded": ("continuity", "_kernels", 1, continuity),
-        "parents-threaded": ("parents", "_kernels", 1, parents),
-        "transmission-threaded": ("transmission", "_kernels", 1, transmission),
-        "continuity": ("continuity", "_kernels", 0, continuity),
-        "parents": ("parents", "_kernels", 0, parents),
-        "transmission": ("transmission", "_kernels", 0, transmission),
-        "inheritance-threaded": ("simulation", "_kernels", 1, inheritance),
+        "painting": ("ancestry", "_kernel", None, painting),
+        "continuity": ("continuity", "_kernel", None, continuity),
+        "parents": ("parents", "_kernel", None, parents),
+        "transmission": ("transmission", "_kernel", None, transmission),
         "inheritance": ("simulation", "_kernels", 0, inheritance),
-        "chances": ("simulation", "_kernels", 2, (pair, real)),
-        "channels": ("simulation", "_kernels", 3, (pair, ids, ids, counts)),
+        "chances": ("simulation", "_kernels", 1, (pair, real)),
+        "channels": ("simulation", "_kernels", 2, (pair, ids, ids, counts)),
         "molecule-sweep": ("molecules", "_kernels", 0, (counts, counts, counts)),
         "molecule-channels": ("molecules", "_kernels", 1, (counts, pair, counts)),
         "trees": ("genealogy", "_kernel", None, (
@@ -280,18 +260,20 @@ def _requirements():
             integer, real, real, real, rng)),
         "external": ("extra_reads", "_kernels", 0, (ids, ids, ids, ids, ids, integer, ids, ids)),
         "prefix": ("long_reads", "_prefix_kernel", None, (copies, present)),
-        "race": ("sites", "_kernels", 1, (ids, vector, integer, rng)),
+        "race": ("sites", "_kernels", 1, (ids, vector, vector, ids, integer, rng)),
+        "overlay": ("sites", "_kernels", 3, (ids, vector, ids, vector)),
         "mask": ("sites", "_kernels", 0, (integer, integer, real, real, rng)),
         "locations": ("sites", "_kernels", 2, (ids, ids, ids, rng)),
         "project": ("descent", "_projector", None, (pair, integer, ids, pair, vector, t.int32[::1], ids)),
-        "map": ("genetic_map", "_kernels", 0, (*mapping, integer)),
-        "map-threaded": ("genetic_map", "_kernels", 1, mapping),
+        "map": ("genetic_map", "_kernel", None, mapping),
         "variants": ("variants", "_normalize", None, (t.int32[:, ::1],)),
         "variants-text": ("variants", "_text_ad", None, (t.uint8[::1].copy(readonly=True), integer, t.int32[:, ::1])),
         "read-margins": ("read_dependence", "_kernels", 0, (depths, keep)),
         "read-moments": ("read_dependence", "_kernels", 1, (
             bp, depths, keep, floats, bp, floats, bp, bp)),
         "neighbor-weights": ("read_dependence", "_kernels", 2, (bp, bp, floats)),
+        "group-exposure": ("read_dependence", "_kernels", 3, (
+            flags, bp, t.int32[:, ::1].copy(readonly=True), matrix.copy(readonly=True))),
         "read-emissions": ("emissions", "_kernel", None, (ids, ids, ids, vector, vector, real, t.boolean)),
         "read-index": ("emissions", "_indexer", None, (t.int32[:, :, ::1],)),
         "read-predict": ("emissions", "_predictor", None, (matrix, ids, counts, vector, vector)),
@@ -300,42 +282,59 @@ def _requirements():
         "local-cuts": ("local_blocks", "_cuts", None, (vector, vector, real, integer, integer, t.boolean)),
         "local-roles": ("read_overlap", "_roles", None, (
             flags, counts.copy(readonly=True), bp, bp, matrix.copy(readonly=True))),
-        "local-emissions": ("local_copy", "_emissions", None, (cube, t.boolean[:, ::1], cube, matrix)),
+        "local-emissions": ("local_copy", "_emissions", None, (
+            cube, t.boolean[:, ::1], cube, matrix, cube, t.boolean[::1])),
         "local-copy": ("local_sweep", "_copy_batch", None, (
             pair, t.Tuple((cube, cube, matrix, real[:, :, :, ::1], vector, t.boolean[::1], t.boolean[::1], vector)),
-            vector, integer, integer, vector, matrix, t.UniTuple(cube, 11), matrix, counts, t.boolean,
-            t.Tuple((real[:, :, :, ::1], t.int8[::1])))),
-        "local-intervals": ("local_search", "_intervals", None, (matrix, integer)),
-        "local-separation": ("local_search", "_erasure_gains", None, (pair, matrix)),
+            vector, integer, integer, vector, matrix, t.UniTuple(cube, 14), matrix, counts, t.boolean,
+            t.Tuple((real[:, :, :, ::1], t.int8[::1])), counts)),
+        "local-radii": ("local_search", "_radius_bounds", None, (
+            integer, integer, sharing, t.int32[:, ::1], cube, matrix, matrix)),
+        "local-intervals": ("local_search", "_interval_bound", None, (
+            vector, vector, integer, vector, vector, sharing, t.int32[:, ::1], matrix, counts)),
+        "local-yield": ("local_search", "_yield_support", None, (
+            matrix, matrix, matrix, t.UniTuple(vector, 3), vector, matrix, matrix)),
+        "local-contenders": ("local_search", "_loss_pairs", None, (pair, matrix, matrix, matrix, real)),
+        "local-separation": ("local_search", "_pair_odds", None, (
+            integer, integer, pair, matrix, matrix, cube, matrix, t.UniTuple(vector, 3),
+            sharing, cube, matrix, matrix)),
         "local-birth-cells": ("local_search", "_birth_cells", None, (cube,)),
         "local-birth": ("local_search", "_soft_birth_em", None, (
             t.Tuple((ids, ids, matrix)), pair, ids, vector, vector, vector, vector)),
-        "local-flow": ("local_search", "_pair_flow", None, (cube,)),
+        "local-contacts": ("local_search", "_phase_tables", None, (cube, cube)),
+        "local-bridges": ("local_search", "_phase_pair", None, (
+            integer, integer, pair, cube, pair, ids, cube, matrix, t.boolean[:, ::1], matrix, vector, cube, matrix,
+            t.Tuple((t.int32[:, :, ::1], t.int32[:, ::1], present, t.int32[:, :, ::1])))),
+        "local-flow": ("local_search", "_flow", None, (cube, cube, integer, integer)),
         "local-children": ("local_search", "_children", None, (
             bases, vector, vector, matrix, matrix, matrix, matrix)),
         "local-mates": ("local_search", "_mate_terms", None, (cube, pair, vector)),
         "local-paired-edits": ("local_search", "_pair_edits", None, (pair, matrix, cube)),
         "local-swap": ("local_search", "_swap_gains", None, (pair, cube, cube, cube, cube, counts)),
-        "local-phase": ("local_release", "_phase_tree", None, (cube, pair, t.boolean[::1])),
+        "local-phase": ("local_release", "_phase_tree", None, (
+            cube, pair, counts, prefix, present, t.boolean[:, ::1], integer, integer)),
         "pilot-pairs": ("observation_law", "_pair_scores", None, (matrix, counts, integer)),
-        "dosage-frequencies": ("dosages", "_cohort", None, (cube, t.boolean[:, ::1], vector, matrix, cube)),
+        "dosage-frequencies": ("dosages", "_cohort", None, (
+            likelihood, flags, vector.copy(readonly=True), matrix, cube)),
         "observation-report": ("observation_report", "_kernel", None, (
             t.int32[:, :, ::1].copy(readonly=True), integer, counts, counts,
             t.uint8[::1].copy(readonly=True), t.uint8[::1])),
-        "family-transmission": ("family_model", "_mendelian", None, (cube, cube, matrix, integer, integer, ids, ids)),
-        "family-slot-availability": ("family_model", "_observed", None, (cube, integer, integer)),
+        "family-transmission": ("family_model", "_mendelian", None, (likelihood, likelihood, matrix, integer, integer, ids, ids)),
+        "family-slot-availability": ("family_model", "_observed", None, (likelihood, integer, integer)),
         "family-sums": ("family_model", "_sums", None, (cube, ids)),
+        "family-classes": ("family_model", "_integrate_classes", None, (matrix,)),
         "family-evidence": ("family_model", "_contract", None, (cube, cube, counts, counts, integer, t.boolean)),
-        "family-source-update": ("family_sources", "_update", None, (cube, matrix, matrix, integer)),
-        "family-source-link": ("family_sources", "_linked", None, (cube, matrix, matrix, matrix, counts, integer)),
-        "family-source-refine": ("family_sources", "_refine", None, (cube, matrix, cube, integer)),
-        "family-source-states": ("family_sources", "_expand", None, (cube, cube, matrix, integer, integer, ids, ids)),
+        "family-source-update": ("family_sources", "_update", None, (likelihood, matrix, matrix, integer)),
+        "family-source-link": ("family_sources", "_linked", None, (likelihood, matrix, matrix, matrix, counts, integer)),
+        "family-source-refine": ("family_sources", "_refine", None, (likelihood, matrix, cube, integer)),
+        "family-source-states": ("family_sources", "_expand", None, (likelihood, cube, matrix, integer, integer, ids, ids)),
+        "family-grid": ("working_rate", "_integrate", None, (cube, vector)),
         "family-contrasts": ("working_rate", "_contrasts", None, (cube.copy(readonly=True), ids, integer, cube)),
         "family-links": ("working_rate", "_links", None, (cube, matrix, vector, integer, integer)),
         "family-rate-pairs": ("working_rate", "_pair_scores", None, (
             cube, matrix, vector, ids, vector, matrix, integer, integer, integer, real)),
-        "scoring": ("scoring", "_kernels", 0, scoring),
-        "scoring-threaded": ("scoring", "_kernels", 1, scoring),
+        "local-comparison": ("local_score", "_compare", None, (pair, pair, pair)),
+        "scoring": ("scoring", "_kernel", None, scoring),
     }
 
 
@@ -348,6 +347,8 @@ def _select(tasks):
     inventory = _requirements()
     if "assembly" in wanted:
         wanted.remove("assembly")
+        # The path input uses linked observations even without feedback.
+        wanted.add("local-roles")
         wanted.update(name for name in inventory if name.startswith("path-"))
     unknown = wanted - inventory.keys() - {"all"}
     if unknown:
@@ -385,7 +386,7 @@ def _identity():
     from numba.core.registry import cpu_target
 
     # Include dependencies inlined by the read sampler and ordered copying.
-    modules = sorted({entry[0] for entry in _requirements().values()} | {"libraries", "local"})
+    modules = sorted({entry[0] for entry in _requirements().values()} | {"_arrays", "libraries", "local"})
     digest = hashlib.sha256()
     for module in modules:
         digest.update(Path(__file__).with_name(module + ".py").read_bytes())
@@ -622,6 +623,7 @@ def prepare(tasks, budget, *, cpus=None, memory_bytes=None, timeout_s=120, manif
         rows = {}
         deadline = monotonic() + client.timeout
         while len(rows) < len(names):
+            completed = len(rows)
             missing = []
             with client.setup():
                 for name in names:
@@ -637,8 +639,12 @@ def prepare(tasks, budget, *, cpus=None, memory_bytes=None, timeout_s=120, manif
                     if row:
                         rows[row["task"]] = row
             if len(rows) < len(names):
-                # Other invocations own the remaining indexes. Return the
-                # grant while waiting so unrelated tasks can proceed.
+                # A peer may already have released its index while we
+                # were building other kernels. Check again immediately.
+                # Only completed receipts renew this no-progress limit.
+                if len(rows) > completed:
+                    deadline = monotonic() + client.timeout
+                    continue
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise TimeoutError(f"waiting for kernels {sorted(set(names) - rows.keys())}")

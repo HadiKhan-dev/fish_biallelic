@@ -1,4 +1,6 @@
 """The same zero-distance seam applies to the full grid and each local leader."""
+from scipy.special import logit
+from tests.haploom.bit_fixtures import ProbabilityRows
 from types import SimpleNamespace
 
 import numpy as np
@@ -20,7 +22,7 @@ def _example(arms):
     for indices in arms:
         at = np.array(indices)
         p = np.repeat([[0.], [1.]], len(at), axis=1)
-        row = SimpleNamespace(calls=p.astype(np.int8), alt_probability=p, row_orientation=np.ones_like(p),
+        row = ProbabilityRows(calls=p.astype(np.int8), alt_probability=p, row_orientation=np.ones_like(p),
                               orientation_groups=p.astype(int), failure_probability=np.zeros(len(at)),
                               has_depth=np.ones(1, bool))
         blocks.append(local.LocalResult(at[0], at[-1]+1, at, None, row))
@@ -108,7 +110,7 @@ def test_witnessed_single_row_span_preserves_map_and_ambiguity(center, bridge, s
     panels = []
     for i, group in enumerate(region):
         q = np.array([[.001], [.999]]) if group >= 0 else np.array([[.001]])
-        row = chromosome._Selected((q > .5).astype(np.int8), q, np.ones_like(q),
+        row = chromosome._Selected((q > .5).astype(np.int8), logit(q), logit(np.ones_like(q)),
                                    np.arange(len(q))[:, None], np.zeros(1))
         panels.append(local.LocalResult(i, i+1, blocks[i:i+1], None, row))
     morgans = np.zeros(13)
@@ -174,7 +176,7 @@ def test_separate_middle_requires_an_informative_connection(bridge, mass, linked
     for start in range(0, 8, 2):
         at = start+np.arange(2)
         alt = words.astype(float)
-        release = SimpleNamespace(calls=words, alt_probability=alt, calibrated_alt_probability=alt,
+        release = ProbabilityRows(calls=words, alt_probability=alt, calibrated_alt_probability=alt,
                                   row_orientation=np.ones_like(alt), failure_probability=np.zeros(2),
                                   orientation_groups=np.broadcast_to(np.arange(2)[:, None], words.shape),
                                   has_depth=seen[:, at].any(axis=1))

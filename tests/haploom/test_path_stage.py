@@ -1,5 +1,6 @@
 """The managed assembly worker uses the real evidence and selected panels."""
 
+from scipy.special import logit
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from threading import Event, get_ident
@@ -46,6 +47,44 @@ def _expected_depth(tile):
     # Both AD counts are required. Partial AD can have a positive sum
     # and is just as unobserved as two missing counts.
     return np.where((tile.ad >= 0).all(axis=2), tile.ad.sum(axis=2), -1)
+
+
+@pytest.mark.parametrize("start", [1000, 4800])
+def test_feedback_measures_read_linkage_only_between_selected_observations(start, monkeypatch):
+    from types import SimpleNamespace
+    from haploom.read_overlap import roles
+
+    # The middle marker has depth, but too few cohort reads to enter the
+    # panel. Its proximity to the right marker must not bridge the left.
+    bp = np.array([start, 5000, 5100, 5500, 6000])
+    seen = np.ones((3, len(bp)), bool)
+    depth = np.ones_like(seen, np.int64)
+    depth[:, [0, 2, 3, 4]] = 4
+    sites = np.array([0, 2, 3, 4])
+    sharing = SimpleNamespace(upper_bp=np.array([500, 10000]), reach_bp=np.full(3, 500),
+                              weights=np.tile([.9, 0.], (3, 1)))
+    gl = np.zeros((3, len(bp), 3))
+    q = np.broadcast_to([.25, .5, .25], gl.shape)
+    gaps = np.full(len(bp)-1, 1.e-5)
+    choice = SimpleNamespace(calls=np.ones((1, 4), np.int8), has_depth=seen.any(axis=1))
+    block = local.LocalResult(0, len(bp), sites, choice, choice)
+    panels = SimpleNamespace(blocks=(block,), mass=.01)
+    received = []
+
+    def check(data, blocks, *args, **kwargs):
+        received.append(data.block(blocks[0].indices, map, None))
+
+    monkeypatch.setattr(chromosome, "_assemble", check)
+    monkeypatch.setattr(chromosome, "release", tuple)
+    chromosome.assemble(gl, q, seen, bp, gaps, panels, depth=depth, outlier=.01, sharing=sharing,
+                        heterozygote_skew=np.full_like(depth, .1, dtype=float))
+    actual, = received
+    expected = roles(seen[:, sites], depth[:, sites], bp[sites], (sharing.upper_bp, sharing.weights))
+    _close(actual.persistence, expected)
+    mass = local._depth_weights(depth[:, sites], seen[:, sites], bp[sites], sharing)
+    _close(actual.depth_weight, mass)
+    assert bool(actual.persistence[0, 1] > .9) == (start == 4800)
+    _close(actual.gaps, [2.e-5, 1.e-5, 1.e-5])
 
 
 def test_retained_projection_adopted_map_and_resume_with_one_slot(discovery, monkeypatch):
@@ -208,10 +247,10 @@ def test_interruption_after_component_preserves_recovered_calls(discovery, monke
         working = fit.rate.working_map(runs._map(settings))
     local_input = local_stage._path(home, state, name) / "panels", local_stage._key(state, name, family)
     with path_store.writing(path, key), _workload(node, 2, node.capacity, 2) as client:
-        with ThreadPoolExecutor(1) as pool:
-            got = path_stage._assemble(client, (pool, None), (path, key), paths[name], working, local_input,
-                                       state["bounds"][name], len(state["samples"]), family[1], options)
-        assert got is None
+        with ThreadPoolExecutor(1) as pool, pytest.raises(runs._WriterBusy) as busy:
+            path_stage._assemble(client, (pool, None), (path, key), paths[name], working, local_input,
+                                 state["bounds"][name], len(state["samples"]), family[1], options)
+        assert busy.value.stamp == (path.parent/runs._LOCK).stat().st_mtime_ns
     _check_grant(node)
 
     # A real controller probe drops headroom just after metadata decode.
@@ -342,7 +381,7 @@ def test_writer_collision_does_not_block_an_unrelated_contig_on_one_lane():
     def claim(c):
         visits.append(c)
         if c == "busy" and "free" not in visits:
-            return None
+            raise runs._WriterBusy(c, 1)
         return c
 
     with ThreadPoolExecutor(1) as pool:
@@ -351,7 +390,9 @@ def test_writer_collision_does_not_block_an_unrelated_contig_on_one_lane():
         assert visits == ["busy", "free", "busy"]
         assert got == {"busy": "busy", "free": "free"}
         with pytest.raises(TimeoutError, match="writer"):
-            path_stage._collect(pool, lambda _: None, ["unavailable"], .01, node)
+            def stalled(name):
+                raise runs._WriterBusy(name, 73)
+            path_stage._collect(pool, stalled, ["unavailable"], .01, node)
 
 
 def test_contested_contigs_return_independently_and_never_repeat_a_success():
@@ -364,7 +405,7 @@ def test_contested_contigs_return_independently_and_never_repeat_a_success():
         claims[i] += 1
         # Only two independent products have an existing writer.
         if claims[i] == 1 and i in (0, 19):
-            return None
+            raise runs._WriterBusy(i, 4)
         return i
 
     with ThreadPoolExecutor(3) as pool:
@@ -404,7 +445,8 @@ def _islands(tmp_path, node):
     return root
 
 
-def test_feedback_expansion_drains_blocks_and_keeps_the_committed_prefix(tmp_path, monkeypatch):
+@pytest.mark.parametrize("storage_only", [False, True])
+def test_feedback_expansion_drains_blocks_and_keeps_the_committed_prefix(tmp_path, monkeypatch, storage_only):
     node = NodeBudget.application(2, "2GiB")
     root = _islands(tmp_path, node)
     options = dict(OPTIONS, feedback_rounds=1)
@@ -449,8 +491,12 @@ def test_feedback_expansion_drains_blocks_and_keeps_the_committed_prefix(tmp_pat
         # Both second-island jobs must be consumed before readmission.
         first = bool(block.observed[0].any())
         width = block.observed.shape[1]
-        visits.append((first, width, block.row_room))
-        if not first and block.row_room == initial:
+        visits.append((first, width, block.archive_room))
+        if storage_only:
+            assert block.row_room == initial
+        if not first and block.archive_room == initial:
+            if storage_only:
+                raise local.LargerPanel(0, archive=2*initial + width)
             raise local.LargerPanel(2*initial + width)
         return release(block, swapped, rate, mass, **kwargs)
 
@@ -459,7 +505,7 @@ def test_feedback_expansion_drains_blocks_and_keeps_the_committed_prefix(tmp_pat
             assert inputs[-1]() is None
         inputs.append(ref(gl))
         writer = kwargs["progress"]
-        attempts.append((kwargs["row_room"], writer.snapshot.components, id(writer),
+        attempts.append((kwargs["row_room"].archive, writer.snapshot.components, id(writer),
                          node.snapshot().active_bytes))
         return assemble(gl, *args, **kwargs)
 
@@ -504,7 +550,7 @@ def test_parent_growth_uses_the_actual_grant_and_releases_the_old_grid(discovery
         assert kw["map_work"].workers == budget.cpus
         used = budget.snapshot()
         assert used.cpus == 1 and used.reserved_bytes <= budget.capacity
-        attempts.append((kw["row_room"], id(kw["progress"]), used.reserved_bytes))
+        attempts.append((kw["row_room"].rows, id(kw["progress"]), used.reserved_bytes))
         return assemble(*args, **kw)
 
     def expand(grid, blocks, data, morgans, room, **options):
@@ -633,7 +679,7 @@ def test_wider_beam_keeps_the_writer_prefix_and_physical_width(tmp_path, monkeyp
 
         expected = jobs.keywords["scratch"] + writer.mesh_limit
         assert list(jobs.batches(occupied, range(2))) == [expected, expected]
-        attempts.append((id(writer), kw["row_room"], writer.snapshot.components, writer.mesh_limit))
+        attempts.append((id(writer), kw["row_room"].rows, writer.snapshot.components, writer.mesh_limit))
         return assemble(gl, *args, **kw)
 
     monkeypatch.setattr(path_mesh, "require", check)
@@ -703,10 +749,12 @@ def test_feedback_child_reports_progress_past_the_block_timeout(monkeypatch):
     # Isolate the timeout from forkserver startup. Exercise the actual
     # child packet, shared counters, wait and block deadlines.
     def workers(width, *, mp_context, initializer, initargs):
-        # The worker initializer receives both the child-written progress
-        # and the parent-written number of separately charged helpers.
-        monkeypatch.setattr(local_stage, "_progress", initargs[-2], raising=False)
-        monkeypatch.setattr(local_stage, "_helpers", initargs[-1], raising=False)
+        # Use the real counter binding. Undo the in-process globals
+        # at teardown. Only the subprocess cache setup is unnecessary.
+        for name in ("_progress", "_helpers", "_demand"):
+            monkeypatch.setattr(local_stage, name, None, raising=False)
+        monkeypatch.setattr(local_stage, "seed_cache", lambda *args, **kwargs: None)
+        initializer(*initargs)
         return ThreadPoolExecutor(width)
 
     monkeypatch.setattr(local_stage, "ProcessPoolExecutor", workers)
@@ -847,7 +895,7 @@ def test_parallel_join_slots_and_paths_agree_with_an_inline_parent(tmp_path, mon
     gl = np.where(dosage[..., None] == np.arange(3), 0., -8.)
     d = path_data.prepare_data(gl, np.broadcast_to([.25,.5,.25],gl.shape), seen,
                                1+np.arange(len(full)), depth=16*seen, outlier=.001, gaps=np.diff(full))
-    row = chromosome._Selected(words, words.astype(float), np.ones_like(words, float),
+    row = chromosome._Selected(words, logit(words.astype(float)), logit(np.ones_like(words, float)),
                                 np.broadcast_to(np.arange(3)[:, None], words.shape), np.zeros(sites))
     blocks = tuple(local.LocalResult(ix[0], ix[-1]+1, ix, None, row) for ix in selected)
     grid = path_search.prepare(d, blocks, full, .005, map)

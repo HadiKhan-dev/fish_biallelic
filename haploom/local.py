@@ -8,10 +8,11 @@ from functools import cached_property
 from hashlib import blake2b
 from math import isqrt
 from operator import call
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
+from ._arrays import integer_order, readonly
 from .dosages import cohort
 from .observation_law import (
     STRICT_RATE,
@@ -35,15 +36,31 @@ if TYPE_CHECKING:
 # same loss tradeoff when challenging an apparent private allele.
 WITHHOLD = .1
 
-# Start with space for two one-byte arrays per squared row and site.
-# These cover a candidate's binary word and its loss mask. The release
-# measures all arrays and asks for more space before materializing ties.
+# Per squared alternative row, reserve a binary word and a loss mask.
+# Calls and supporting arrays of the representative have a *linear*
+# cost, separate from the competing panels.
 ARCHIVE_BYTES = 2
 
 
 def archive_rows(size, width):
     """Least row reservation covering the array bytes for a projection."""
     return 1 + isqrt((size-1) // (ARCHIVE_BYTES*width))
+
+
+class _Molecules(NamedTuple):
+    bp: np.ndarray
+    upper: np.ndarray
+    weights: np.ndarray
+
+    def subset(self, rows, step=1):
+        # Preserve the physical distances on the reflected site axis.
+        bp = self.bp if step > 0 else self.bp[-1] - self.bp[::-1]
+        return _Molecules(bp, self.upper, self.weights[rows])
+
+
+# One native layout, including when no two eligible markers share reads.
+_EMPTY_BP = readonly([], np.int64)
+_INDEPENDENT = (_EMPTY_BP, readonly([[]], np.int32), readonly([[]], float), np.empty((0, 0)))
 
 
 @dataclass(frozen=True)
@@ -68,6 +85,53 @@ class LocalBlock:
     row_room: int | None = None  # reserved capacity only, never a search limit
     heterozygote_skew: np.ndarray | None = None  # [sample, site]
     persistence: np.ndarray | None = None       # [sample, site]
+    depth: np.ndarray | None = None             # complete AD total, -1 for missing
+    archive_room: int | None = None             # independent retained array capacity
+    depth_weight: np.ndarray | None = None       # effective observations per depth measurement
+    molecules: _Molecules | None = None
+
+    @cached_property
+    def loss_geometry(self):
+        """A positive allele observation can share fragments with other ones.
+
+        Missing and zero-depth cells have no allele evidence. Only members
+        of an overlapping pair can need correction on a smaller footprint.
+        """
+        from .read_dependence import group_exposure
+
+        if self.molecules is None:
+            return _INDEPENDENT
+        geometry = group_exposure(self.observed, *self.molecules)
+        return geometry if (geometry[-1] < 1.).any() else _INDEPENDENT
+
+    @cached_property
+    def coverage(self):
+        """Fit relative library yield and marker yield on the current samples.
+
+        Condition on observed totals. Unavailable AD is absent from both
+        margins. A measured zero is a depth observation, unlike a missing
+        cell. Fit the raw marker yield before weighting. Reduce both
+        counts and exposure so unequal molecule lengths cannot imitate
+        a change in coverage between groups of carriers.
+        """
+        if self.depth is None:
+            width = self.observed.shape[1]
+            empty = np.empty((0, width))
+            return empty, empty, (np.empty(0), np.zeros(width), np.zeros(width))
+        d = np.asarray(self.depth)
+        if d.shape != self.observed.shape:
+            raise ValueError("depth must follow the observation axes")
+        valid = _measured(d, self.observed)
+        counts = np.ascontiguousarray(np.where(valid, d, 0.), dtype=float)
+        expected = np.empty_like(counts)
+        np.multiply(valid, counts.sum(axis=0), out=expected)
+        if self.depth_weight is not None:
+            counts *= self.depth_weight
+            expected *= self.depth_weight
+        total = counts.sum(axis=1)
+        exposure = expected.sum(axis=1)
+        expected *= np.divide(total, exposure, out=np.zeros_like(total), where=exposure > 0)[:, None]
+        return counts, expected, (total, counts.sum(axis=0), expected.sum(axis=0))
 
     @cached_property
     def copying(self):
@@ -82,8 +146,49 @@ class LocalBlock:
 _VALIDATION_SHARE = .2
 
 
+class PanelRoom(NamedTuple):
+    """Reservation widths for live copying and stored alternatives respectively."""
+
+    rows: int
+    archive: int
+
+    def retained_site(self):
+        """Bytes for one pass over one projected site.
+
+        The release retains 36 bytes per called or withheld haplotype
+        cell and one float64 failure probability per column. Only the
+        competitors and their tied forecasts draw on the squared term.
+        """
+        return 8 + 36*self.rows + ARCHIVE_BYTES*self.archive**2
+
+    def covers(self, rows, archive):
+        """Live copying needs its own width. Retained arrays share one byte grant.
+
+        An unused representative row releases 36 bytes per site to the
+        alternatives. Storage can never license an extra live copying row.
+        """
+        return rows <= self.rows and PanelRoom(rows, archive).retained_site() <= self.retained_site()
+
+    @classmethod
+    def limits(cls, request):
+        # Fixed-width callers reserve both dimensions at the same size.
+        return request if isinstance(request, cls) else cls(request, request)
+
+    def merged(self, prior):
+        if prior is None:
+            return self
+        return PanelRoom(max(self.rows, prior.rows), max(self.archive, prior.archive))
+
+    def request(self):
+        return LargerPanel(self.rows, archive=self.archive)
+
+
 class LargerPanel(MemoryError):
-    """Ask the controller for space before fitting a larger local dictionary."""
+    """A transient signal. Only its two integers may outlive an attempt."""
+
+    def __init__(self, rows, *, archive=0):
+        super().__init__(max(rows, archive))
+        self.required = PanelRoom(rows, archive)
 
 
 @dataclass(frozen=True)
@@ -91,11 +196,17 @@ class Projected:
     """One retained interval's usable observations in input order."""
 
     block: LocalBlock
-    depth: np.ndarray
     bp: np.ndarray
     swapped: np.ndarray | None
     reach_bp: np.ndarray | None = None
-    curve: tuple[np.ndarray, np.ndarray] | None = None  # lag edges (bp), sample × lag weights
+
+    @property
+    def depth(self):
+        return self.block.depth
+
+    @property
+    def gaps(self):
+        return self.block.gaps
 
 
 @dataclass(frozen=True)
@@ -107,6 +218,7 @@ class LocalResult:
     indices: np.ndarray
     initial: LocalRelease | None
     selected: LocalRelease | None
+    span_cm: float | None = None  # first through last discovery marker
 
 
 @dataclass(frozen=True)
@@ -120,9 +232,10 @@ class ContigPanels:
 
 def kernel_tasks():
     return (
-        "local-cuts", "local-roles", "local-emissions", "local-copy",
-        "local-intervals", "local-separation", "local-birth-cells", "local-birth",
-        "local-flow", "local-swap", "local-phase", "local-paired-edits", "local-children", "local-mates",
+        "local-cuts", "local-roles", "group-exposure", "local-emissions", "local-copy",
+        "local-radii", "local-intervals", "local-yield", "local-contenders", "local-separation",
+        "local-birth-cells", "local-birth", "local-flow", "local-swap", "local-contacts", "local-bridges",
+        "local-phase", "local-paired-edits", "local-children", "local-mates",
         "dosage-frequencies", "pilot-pairs",
     )
 
@@ -144,12 +257,17 @@ def _holdout(depth, observed):
     def key(row):
         return blake2b(min(row.tobytes(), row[::-1].tobytes()), digest_size=16).digest()
 
-    ordered = sorted((key(depth[i]), i) for i in active)
-    cuts = [i for i in range(1, len(ordered)) if ordered[i-1][0] != ordered[i][0]]
-    if not cuts:
+    # Digest bytes are compared in big-endian order. Two stable
+    # integer passes retain the original order of identical profiles.
+    data = b"".join(key(depth[i]) for i in active)
+    tags = np.frombuffer(data, dtype=">u8").reshape(-1, 2).astype(np.uint64)
+    order = integer_order(*tags.T)
+    ordered = tags[order]
+    cuts = 1 + np.flatnonzero(np.any(ordered[:-1] != ordered[1:], axis=1))
+    if not len(cuts):
         return None
-    stop = min(cuts, key=lambda i: abs(i - len(active) * _VALIDATION_SHARE))
-    rows = np.array([i for _, i in ordered])
+    stop = cuts[np.argmin(np.abs(cuts - len(active)*_VALIDATION_SHARE))]
+    rows = active[order]
     return rows[stop:], rows[:stop]
 
 
@@ -160,7 +278,9 @@ def _libraries(block, rows):
 
     return replace(block, log_gl=block.log_gl[rows], observed=block.observed[rows],
                    background=np.broadcast_to(block.background, block.log_gl.shape)[rows],
-                   heterozygote_skew=take(block.heterozygote_skew), persistence=take(block.persistence))
+                   heterozygote_skew=take(block.heterozygote_skew), persistence=take(block.persistence),
+                   depth=take(block.depth), depth_weight=take(block.depth_weight),
+                   molecules=None if block.molecules is None else block.molecules.subset(rows))
 
 
 def _split(data):
@@ -236,7 +356,11 @@ def _fit_panel(block, swapped, rate, mass, *, starts, context, initial, feedback
                           initial=initial, feedback=feedback)
 
     def restore(candidate):
-        return replace(candidate, panel=axis.alleles(candidate.panel))
+        mask = candidate.loss_ambiguous
+        phase = candidate.phase_peer
+        return replace(candidate, panel=axis.alleles(candidate.panel),
+                       loss_ambiguous=None if mask is None else axis.sites(mask),
+                       phase_peer=None if phase is None else axis.sites(phase))
 
     return replace(search, candidates=tuple(map(restore, search.candidates))), axis.sites(axis.unoriented)
 
@@ -325,10 +449,28 @@ _FRONTIER_BAND = 10.0
 
 
 def _frontier(search):
-    """The fitted search has already deduplicated and ordered the panels."""
-    from .local_search import _contenders
+    """Transfer close competitors and the best single birth and death.
 
-    return tuple(c.panel for c in _contenders(search.candidates, search.by_count))
+    Every count still competes in the independent growth search. Only
+    these proposals cross into a fit with a different sample set or mass.
+    """
+    from .local_search import _tie
+
+    winner = search.candidates[0]
+    k = len(winner.panel)
+
+    selected = set()
+    for i, c in enumerate(search.candidates):
+        if not c.distinguishable:
+            continue
+        near = abs(len(c.panel)-k) <= 1 and search.by_count[len(c.panel)]-c.objective <= _tie(c.objective)
+        if near or winner.objective-c.objective <= _FRONTIER_BAND:
+            selected.add(i)
+            # The supporting modes must be available to the next fit.
+            # Only their sequences cross the boundary, never their prices.
+            if c.mode_source >= 0:
+                selected.add(c.mode_source)
+    return tuple(search.candidates[i].panel for i in sorted(selected))
 
 
 def _select(data, initial, outlier, mass, context=None):
@@ -366,16 +508,39 @@ def _linked(block, depth, bp, curve):
     return replace(block, heterozygote_skew=np.where(block.observed, block.heterozygote_skew, 0.), persistence=rho)
 
 
+def _measured(depth, observed):
+    return ((depth == 0) | observed) & (depth >= 0)
+
+
+def _depth_weights(depth, observed, bp, sharing):
+    """Quasi-likelihood weights for the physical loss comparison.
+
+    One cluster of m perfectly correlated depths has weight one in
+    total. Use the library's measured overdispersion as an additional
+    variance factor, without claiming more reads under underdispersion.
+    Missing AD does not count as another observation on the molecule.
+    """
+    from .read_dependence import group_exposure
+
+    weight = group_exposure(_measured(depth, observed), bp, sharing.upper_bp, sharing.weights)[-1]
+    dispersion = getattr(sharing, "dispersion", None)
+    if dispersion is not None:
+        weight /= np.maximum(1., dispersion)[:, None]
+    return weight
+
+
 def _projected(block, depth, bp, swapped, sharing, reach_bp=None):
     """Use one sample and physical axis for managed and direct discovery."""
-    curve = None
+    curve = weight = molecules = None
     if sharing is not None:
+        molecules = _Molecules(bp, sharing.upper_bp, sharing.weights)
+        weight = _depth_weights(depth, block.observed, bp, sharing)
         if reach_bp is None:
             reach_bp = sharing.reach_bp
         if block.heterozygote_skew is not None:
             curve = sharing.upper_bp, sharing.weights
-    block = _linked(block, depth, bp, curve)
-    return Projected(block, depth, bp, swapped, reach_bp, curve)
+    block = replace(block, depth=depth, depth_weight=weight, molecules=molecules)
+    return Projected(_linked(block, depth, bp, curve), bp, swapped, reach_bp)
 
 
 def _inputs(log_gl, background, observed, gaps, discovery, information, depth, bp, swapped,
@@ -439,8 +604,10 @@ def _contig(spans, load, outlier, contexts, map_blocks, progress=None, execute=c
     def select(i):
         at, initial, _ = fitted[i]
         ctx = None if contexts is None else contexts.get(i)
-        selected = execute(_select, load(i)[1], initial, outlier, support.mass, ctx)
-        return LocalResult(*spans[i], at, initial, selected)
+        _, data = load(i)
+        selected = execute(_select, data, initial, outlier, support.mass, ctx)
+        span = 100.*float(np.sum(data.gaps)) if len(at) else None
+        return LocalResult(*spans[i], at, initial, selected, span)
 
     chosen = collect(select, "selected")
     calibration = fit_calibration(terms for _, _, terms in fitted)
@@ -459,7 +626,7 @@ def _pilot_prediction(fold):
     region. These are composite predictions of individual cells.
     """
     from .local_copy import copying
-    from .local_release import predictions
+    from .local_release import leader_odds
 
     if fold.split is None:
         return None
@@ -469,7 +636,8 @@ def _pilot_prediction(fold):
     absent = np.zeros_like(known)
     eligible = np.zeros_like(test.observed)
     depth = data.depth[indices]
-    curve = None if data.curve is None else (data.curve[0], data.curve[1][indices])
+    law = test.molecules
+    curve = None if law is None or test.heterozygote_skew is None else (law.upper, law.weights)
     # Hold an exactly symmetric centre so reversing the input cannot move
     # a boundary. A population prior without independent flanks cannot
     # distinguish dictionary absence from systematic observation error.
@@ -496,11 +664,11 @@ def _pilot_prediction(fold):
             absent[:, target] = test.background[:, target]
             continue
         if ties is None:
-            ties = tuple(predictions(fold.training))
+            ties = tuple(leader_odds(fold.training))
         block = _linked(replace(fold.conditioned, observed=context), depth, data.bp, curve)
-        for candidate, probability, orientation, groups in ties:
+        for candidate, bit, sign, groups in ties:
             fit = copying(block, candidate.panel, candidate.frequency, fold.mass, details=True,
-                          probability=probability, orientation=orientation, groups=groups)
+                          bit_log_odds=bit, orientation_log_odds=sign, groups=groups, summaries=True)
             known[:, target] += fit.soft_known[:, target] / len(ties)
             absent[:, target] += fit.soft_unexplained[:, target] / len(ties)
     return test, test.observed & eligible, known, absent, indices

@@ -9,6 +9,7 @@ fill. It never denotes a call. Per-contig tables include the original ID.
 import csv
 import math
 from collections import Counter
+from io import StringIO
 from pathlib import Path
 
 import numpy as np
@@ -104,37 +105,87 @@ def write_decisions(path, folders):
             writer.writerow(("selection", "", "quality", *labels, *counts))
 
 
-def _markers(a, removals, histogram, totals):
-    """Merge the sorted kept indices with the original axis in one pass."""
+# Keep per-task transfers small while amortizing the process exchange.
+_PAGE = 8192
+
+
+def marker_work(assessment, cold_sites=None):
+    """Bound packet values, the tabular text and its transport copies."""
+    n = len(assessment.positions_bp)
+    # An active fit pays back a helper at about 65k markers. Starting
+    # the interpreter for saved tables alone cost another 2 s across
+    # chromosomes. Amortize that once over the requested report.
+    useful = n >= 8*_PAGE and (cold_sites is None or cold_sites >= 24*_PAGE)
+    jobs = (n+_PAGE-1)//_PAGE if useful else 0
+    return jobs, _PAGE*(2048 + 8*len(assessment.contig))
+
+
+def _marker_pages(a):
+    """Slice one raw and one kept axis, carrying all three output ordinals."""
+    kept = discovery = 0
+    removed = tuple(",".join(r for r in flags if r in a.sites.applied_rules) for flags in _FLAGS)
+    for start in range(0, len(a.positions_bp), _PAGE):
+        stop = min(start+_PAGE, len(a.positions_bp))
+        raw = slice(start, stop)
+        last = int(np.searchsorted(a.kept, stop))
+        chosen = slice(kept, last)
+        edges = slice(max(0, kept-1), max(0, last-1))
+        yield (a.contig, start, kept, discovery, removed,
+               (a.positions_bp[raw], a.sites.rule_bits[raw], a.sites.carriers[raw],
+                a.source[raw], a.common[raw], a.ref_total[raw], a.alt_total[raw], a.sites.weights(raw)),
+               (a.kept[chosen], a.discovery[chosen], a.depth[chosen], a.observed_samples[chosen],
+                a.information[chosen], a.frequencies[chosen]),
+               (a.intervals_morgans[edges], a.fallback_bp[edges]))
+        discovery += int(np.count_nonzero(a.discovery[chosen]))
+        kept = last
+
+
+def _put_markers(stream, page):
+    """The same row conversion serves the direct writer and format workers."""
+    name, start, first, discovery, removed, raw, selected, distances = page
+    # Convert each page in bulk. The CSV writer otherwise constructs
+    # and formats a NumPy scalar at every column of every marker.
+    bp, masks, carriers, sources, common, ref, alt, extra = (
+        a.tolist() if a is not None else None for a in raw)
+    kept, use, depths, counts, scores, frequencies = (a.tolist() for a in selected)
+    gaps, uncovered = (a.tolist() for a in distances)
     flags = tuple(",".join(labels) for labels in _FLAGS)
-    removed = tuple(",".join(labels) for labels in removals)
-    kept = discovery = excluded = 0
-    for i, bp in enumerate(a.positions_bp):
-        mask = int(a.sites.rule_bits[i])
+    histogram, totals = Counter(), Counter()
+    write = csv.writer(stream, dialect="excel-tab").writerow
+    j = 0
+    for i, pos in enumerate(bp):
+        origin = start+i
+        mask = int(masks[i])
         histogram[mask] += 1
         k = d = x = info = depth = observed = gap = fallback = None
-        frequencies = (None, None, None)
-        if kept < len(a.kept) and a.kept[kept] == i:
-            k = kept
-            depth, observed, info = a.depth[k], a.observed_samples[k], a.information[k]
+        freq = (None, None, None)
+        if j < len(kept) and kept[j] == origin:
+            k = first+j
+            depth, observed, info, freq = depths[j], counts[j], scores[j], frequencies[j]
             if k:
-                gap, fallback = a.intervals_morgans[k-1], a.fallback_bp[k-1]
-            frequencies = a.frequencies[k]
-            if a.discovery[k]:
+                at = j if first else j-1
+                gap, fallback = gaps[at], uncovered[at]
+            if use[j]:
                 d = discovery
                 discovery += 1
-            kept += 1
+            j += 1
         else:
-            x = excluded
-            excluded += 1
-        source, common = a.source[i], int(a.common[i])
+            x = origin-first-j
+        source, allele = sources[i], int(common[i])
         if source:
             totals[source] += 1
-            totals[common] += 1
-        yield (i, bp, k, d, x, mask, flags[mask], removed[mask], a.sites.carriers[i],
-               info, *frequencies, source, a.ref_total[i] if source else None,
-               a.alt_total[i] if source else None, common, depth, observed, gap, fallback,
-               a.sites.weights(i))
+            totals[allele] += 1
+        write((name, origin, pos, k, d, x, mask, flags[mask], removed[mask], _cell(carriers[i]),
+               _cell(info), *map(_cell, freq), source, ref[i] if source else None,
+               alt[i] if source else None, allele, depth, observed, _cell(gap), fallback,
+               None if extra is None else _cell(extra[i])))
+    return histogram, totals
+
+
+def _format_markers(page):
+    stream = StringIO(newline="")
+    counts, totals = _put_markers(stream, page)
+    return stream.getvalue(), counts, totals
 
 
 def _rules(sites, histogram):
@@ -156,7 +207,7 @@ def _rules(sites, histogram):
         yield (name, status, reason, flagged[name], overlap, exclusive.get(name), *fields)
 
 
-def _libraries(a):
+def _libraries(a, reason):
     qc, sharing, clean = a.libraries, a.sharing, a.clean
     details = a.fit.diagnostics
     fitted = details["status"] == "fitted"
@@ -165,7 +216,7 @@ def _libraries(a):
     pending = next(untrained, None)
     for i, name in enumerate(a.samples):
         if qc is None:
-            sample = ("not_run", None, clean[i], None, *((None,) * (len(_QC) + 4)))
+            sample = ("not_run", reason, clean[i], None, *((None,) * (len(_QC) + 4)))
         else:
             row = qc.libraries[i]
             tested = row.score is not None
@@ -242,7 +293,7 @@ def _dependence(a):
         lower = int(upper) + 1
 
 
-def write_tables(directory, assessment) -> list[str]:
+def write_tables(directory, assessment, *, distribute=None, progress=None) -> list[str]:
     """Stream eight UTF-8 tables into a new or empty directory and return basenames.
 
     The caller owns the temporary directory, publication and recovery.
@@ -251,8 +302,6 @@ def write_tables(directory, assessment) -> list[str]:
     storage scales with markers plus samples, not their product. Model i owns
     the m{i}_ parameter columns in libraries.tsv. Scores are in nats.
     """
-    # Body formatting for 64 libraries and 32,768 sites took .459 s on
-    # one thread and .462 s on four. Keep the single ordered writer.
     a = assessment
     root = Path(directory)
     root.mkdir(exist_ok=True)
@@ -268,19 +317,30 @@ def write_tables(directory, assessment) -> list[str]:
         return filename
 
     histogram, totals = Counter(), Counter()
-    removals = tuple(tuple(r for r in flags if r in a.sites.applied_rules) for flags in _FLAGS)
-    markers = table("markers.tsv",
-                    "original_index position_bp kept_index discovery_index excluded_index rule_bits flags "
-                    "removed_by expected_carriers information q0 q1 q2 source ref_total alt_total common depth "
-                    "observed_samples previous_kept_gap_morgans previous_kept_fallback_bp extra_copy_weight",
-                    _markers(a, removals, histogram, totals))
+    markers = "markers.tsv"
+    columns = ("contig original_index position_bp kept_index discovery_index excluded_index rule_bits flags "
+               "removed_by expected_carriers information q0 q1 q2 source ref_total alt_total common depth "
+               "observed_samples previous_kept_gap_morgans previous_kept_fallback_bp extra_copy_weight")
+    with (root / markers).open("x", encoding="utf-8", newline="") as stream:
+        csv.writer(stream, dialect="excel-tab").writerow(columns.split())
+        pages = _marker_pages(a)
+        results = (((None, *_put_markers(stream, page)) for page in pages)
+                   if distribute is None else distribute(_format_markers, pages))
+        for text, counts, values in results:
+            if text is not None:
+                stream.write(text)
+            histogram.update(counts)
+            totals.update(values)
+            if progress is not None:
+                progress()
     sites, qc, d = a.sites, a.libraries, a.fit.diagnostics
+    reason = qc.reason if qc else ("sample filter off" if sites.applied else sites.reason)
     support = "missing partial zero observed fold_bp train held max_training_depth".split()
     summary = (len(a.samples), len(a.positions_bp), len(a.kept), np.count_nonzero(a.discovery),
                len(a.positions_bp) - len(a.kept), sites.enabled, sites.applied, sites.reason,
                sites.background_reason, sites.error, *(sites.balance or (None, None)),
                sites.fits["r3"].classifier_error if "r3" in sites.fits else None,
-               qc.applied if qc else None, qc.reason if qc else None,
+               qc.applied if qc else None, reason,
                sum(r.score is not None for r in qc.libraries) if qc else None,
                np.count_nonzero(qc.flagged) if qc else None, len(qc.segments) if qc else None,
                len(a.sharing.upper_bp) if a.sharing else None,
@@ -303,7 +363,7 @@ def write_tables(directory, assessment) -> list[str]:
         table("libraries.tsv",
               "sample_index sample qc_status reason clean_weight flagged " + " ".join(_QC) +
               " converged amplitude_at_ceiling related_capped divergent_capped " +
-              " ".join("sharing_" + key for key in _SHARING) + " untrained " + parameters, _libraries(a)),
+              " ".join("sharing_" + key for key in _SHARING) + " untrained " + parameters, _libraries(a, reason)),
         table("segments.tsv",
               "sample_index sample partner_index partner start_bp end_bp events cells minor_fraction partner_fraction",
               _segments(a)),

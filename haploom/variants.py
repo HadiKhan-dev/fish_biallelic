@@ -1,6 +1,7 @@
 """Read biallelic SNP depths with the analyst's working map. See docs/haploom.md."""
 
 import gzip
+from hashlib import blake2b
 import os
 import re
 from collections.abc import Iterator, Mapping, MutableMapping
@@ -520,6 +521,33 @@ def allele_totals(path, contig, positions, samples=None, *, indexed=False) -> Al
         return _count_alleles(contig, positions, samples, names, groups)
 
 
+def _export_regions(reader, contig, positions, progress):
+    """Visit requested starts in order on the already verified input.
+
+    Cut at the largest gaps. A deletion spanning the chromosome can be
+    seen at most once per seek, so use the same logarithmic seek bound
+    as a staging cursor. Decode AD only at the requested coordinates.
+    """
+    count = len(positions)
+    steps = np.diff(positions)
+    cuts = np.flatnonzero(steps > 1)
+    limit = int(positions[-1]).bit_length() - 1
+    if len(cuts) > limit:
+        cuts = np.sort(cuts[np.argpartition(-steps[cuts], limit)[:limit]])
+    i = 0
+    for end in (*cuts, count - 1):
+        last = positions[end]
+        for j, record in enumerate(_window(reader, contig, positions[i], last)):
+            if progress is not None and j % 16384 == 0:
+                progress()
+            at = record.start + 1
+            while i < end and positions[i] < at:
+                i += 1
+            if positions[i] == at:
+                yield record
+        i = end + 1
+
+
 @contextmanager
 def export_counter(path):
     """One lazy indexed source for export lookups across a managed run.
@@ -533,17 +561,16 @@ def export_counter(path):
     lock = Lock()
     reader = None
     with ExitStack() as stack:
-        def count(contig, positions, samples):
+        def count(contig, positions, samples, *, progress=None):
             nonlocal reader
             with lock:
                 if reader is None:
                     source = stack.enter_context(_open(path, indexed=True))
-                    declared, names = _header(source)
-                    reader = source, declared, names
-                source, declared, names = reader
-                bounds = {contig: (positions[0], positions[-1])}
-                groups = _groups(source, declared, (contig,), True, bounds)
-                return _count_alleles(contig, positions, samples, names, groups)
+                    _, names = _header(source)
+                    reader = source, names
+                source, names = reader
+                records = _export_regions(source, contig, positions, progress)
+                return _count_alleles(contig, positions, samples, names, [(contig, records)])
         yield count
 
 
@@ -572,10 +599,27 @@ def _count_alleles(contig, positions, samples, names, groups):
     return AlleleTotals(ref[restore], alt[restore], source[restore])
 
 
+# A synthetic marker has two coded alleles but no physical bases. Give
+# all twelve assignments equal opportunity, independently of read bias.
+_SNP_PAIRS = tuple((x, y) for x in "ACGT" for y in "ACGT" if x != y)
+
+
+def _label_ids(contig, start, count):
+    """Dedicated stream indexed by public chromosome and marker ordinal.
+
+    One raw word per site permits direct access by parallel BCF encoders.
+    The imbalance from reducing one uint64 modulo twelve is below 2^-63.
+    """
+    seed = int.from_bytes(blake2b(contig.encode(), digest_size=16).digest(), "little")
+    stream = np.random.PCG64(seed)
+    stream.advance(int(start))
+    return stream.random_raw(count) % len(_SNP_PAIRS)
+
+
 def write_variants(path, observations: Observations):
     """Write one simulate_cross observation set to a new .vcf or .bcf file.
 
-    Encode 0 as A, 1 as C. Only public identifiers, positions and AD enter
+    Encode 0 as REF, 1 as ALT. Only public identifiers, positions and AD enter
     the file. The portable subset uses positive signed int32 bp, nonnegative
     int32 counts and whitespace-free names. No index is needed for streaming.
     """
@@ -603,9 +647,12 @@ def write_variants(path, observations: Observations):
     with NamedTemporaryFile(dir=path.parent) as stage:
         writer = Writer.from_string(stage.name, header, mode="wb" if path.suffix == ".bcf" else "w")
         try:
-            site = writer.variant_from_string(f"{chrom}\t1\t.\tA\tC\t.\tPASS\t.\tAD" + "\t.,." * len(samples))
-            # One ordered output stream. Reuse a record and format the entire sample axis in HTSlib.
+            sites = [writer.variant_from_string(
+                f"{chrom}\t1\t.\t{x}\t{y}\t.\tPASS\t.\tAD" + "\t.,." * len(samples))
+                for x, y in _SNP_PAIRS]
+            labels = _label_ids(chrom, 0, len(bp))
             for index, position in enumerate(bp):
+                site = sites[labels[index]]
                 site.set_pos(int(position) - 1)
                 site.set_format("AD", np.ascontiguousarray(ad[:, index], dtype=np.int32))
                 if writer.write_record(site) != 0:

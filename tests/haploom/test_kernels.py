@@ -39,6 +39,43 @@ print(json.dumps(prepare(sys.argv[2:], node)))
     return json.loads(process.stdout)
 
 
+def _fork_layout():
+    from haploom import variants
+
+    kernel = variants._normalize
+    return "haploom._forkserver" in sys.modules, len(kernel.signatures), sum(kernel.stats.cache_misses.values())
+
+
+def test_shared_worker_startup_does_not_require_an_available_cache(tmp_path):
+    # Use a new interpreter per forkserver. A formatting-only worker
+    # must start even when it cannot share an existing native object.
+    command = """
+import json, multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor
+from haploom.bootstrap import configure
+configure()
+from tests.haploom.test_kernels import _fork_layout
+with ProcessPoolExecutor(1, mp_context=mp.get_context('forkserver')) as pool:
+    print(json.dumps(pool.submit(_fork_layout).result(timeout=25)))
+"""
+
+    def probe():
+        out = subprocess.run([sys.executable, "-c", command], capture_output=True, check=True, text=True,
+                             timeout=40, env=os.environ | dict(NUMBA_CACHE_DIR=str(tmp_path)))
+        return json.loads(out.stdout)
+
+    folder = Path(_fresh(tmp_path, "variants", width=1)["directory"])
+    assert probe() == [True, 1, 0]
+    with (folder / ".in-use").open("rb") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        assert probe() == [True, 0, 0]
+    broken = next(folder.glob("*/variants.*.nbc"))
+    broken.write_bytes(b"")
+    assert probe() == [True, 0, 0]
+    assert broken.stat().st_size == 0
+    assert _fresh(tmp_path, "variants", width=1)["compiled"] == 1
+
+
 def test_manifest_and_real_worker_cache_under_changed_grant(tmp_path):
     first = _fresh(tmp_path, "variants", "project", "variants")
     assert first["compiled"] == 2 and first["hits"] == 0
@@ -157,9 +194,10 @@ def test_native_consumers_cover_declared_layouts_without_first_use_misses(tmp_pa
     declared = {row["task"]: row["signature"] for row in replay["overloads"]}
     dispatchers = dict(
         trees=genealogy._kernel(), project=descent._projector(), mask=sites._kernels()[0], race=sites._kernels()[1],
-        locations=sites._kernels()[2], paired=paired_reads._kernel(), long=long_reads._kernel(),
+        locations=sites._kernels()[2], overlay=sites._kernels()[3],
+        paired=paired_reads._kernel(), long=long_reads._kernel(),
         prefix=long_reads._prefix_kernel(), external=extra_reads._kernels()[0], collapsed=extra_reads._kernels()[1],
-        variants=variants._normalize, map=genetic_map._kernels()[0], painting=ancestry._kernels()[0])
+        variants=variants._normalize, map=genetic_map._kernel(), painting=ancestry._kernel())
     assert declared.keys() == dispatchers.keys()
     before = {key: sum(d.stats.cache_misses.values()) for key, d in dispatchers.items()}
     obs, truth = plan.draw("x", cpus=1, budget=node)
@@ -184,7 +222,8 @@ def test_native_consumers_cover_declared_layouts_without_first_use_misses(tmp_pa
 def _indexed_worker_check():
     from haploom import staging, variants
 
-    _, (packet, dropped) = staging._fetch("chr1", 1, 1000)
+    _, [(packet, dropped, through)] = staging._fetch("chr1", 1, 1000)
+    assert through == 1000
     kernel = variants._text_ad
     return (packet.sites, dropped, sum(kernel.stats.cache_hits.values()), sum(kernel.stats.cache_misses.values()),
             tuple(map(str, kernel.signatures)))
@@ -220,7 +259,7 @@ def test_indexed_text_layout_is_ready_before_decoder_use(tmp_path, monkeypatch):
     signature = next(row["signature"] for row in report["overloads"] if row["task"] == "variants-text")
     assert signature in map(str, dispatcher.signatures)
     node = _budget(1)
-    args = (path, load_map(None, fallback_cm_per_mb=5), 64, os.sched_getaffinity(0), tasks, report["directory"])
+    args = (path, load_map(None, fallback_cm_per_mb=5), 64, 0, os.sched_getaffinity(0), tasks, report["directory"])
     with _workload(node, 1, node.capacity, 30) as client, client.setup():
         pool = ProcessPoolExecutor(1, mp_context=mp.get_context("forkserver"),
                                    initializer=staging._start, initargs=args)
@@ -249,18 +288,42 @@ def test_blocked_kernel_does_not_prevent_publication_or_recovery(tmp_path, monke
     assert node.snapshot().reserved_bytes == node.resident_bytes
 
 
-def test_threaded_layouts_accept_actual_inputs_without_compiling(tmp_path):
-    import numba
+def test_finishing_a_cold_compile_rechecks_a_peers_cache_lock(tmp_path, monkeypatch):
+    monkeypatch.setenv("NUMBA_CACHE_DIR", str(tmp_path))
+    node = _budget(1)
+    ready = kernels.prepare("variants", node)
+    lock = next(Path(ready["directory"]).glob("*/variants.*.nbi.lock"))
+    build, clock = kernels._build, kernels.monotonic
+    with lock.open("r+b") as claimed:
+        fcntl.flock(claimed, fcntl.LOCK_EX)
 
+        def compile_in_parallel(*args):
+            # The peer finishes while this caller is compiling its own
+            # task. Charge the elapsed build time without a real delay.
+            for row in build(*args):
+                assert row["task"] == "project"
+                fcntl.flock(claimed, fcntl.LOCK_UN)
+                monkeypatch.setattr(kernels, "monotonic", lambda: clock()+30.)
+                yield row
+
+        monkeypatch.setattr(kernels, "_build", compile_in_parallel)
+        report = kernels.prepare(("variants", "project"), node, timeout_s=10)
+    assert report["hits"] == report["compiled"] == 1
+    assert not node.snapshot().cpus
+
+
+def test_threaded_layouts_accept_actual_inputs_without_compiling(tmp_path):
     from haploom import ancestry, genetic_map, scoring
 
     node = _budget(6)
-    if node.cpus < 2 or numba.config.NUMBA_NUM_THREADS < 2:
-        pytest.skip("needs two numerical threads for the explicit threaded calls")
-    tasks = ("painting", "painting-threaded", "scoring", "scoring-threaded", "map", "map-threaded")
+    if node.cpus < 2:
+        pytest.skip("needs two CPUs for the explicit threaded calls")
+    # Independent calls use Python worker threads and the same GIL-free
+    # kernels, including when the Numba internal team has one member.
+    tasks = ("painting", "scoring", "map")
     report = kernels.prepare(tasks, node)
     assert report["hits"] + report["compiled"] == len(tasks)
-    functions = (*ancestry._kernels(), *scoring._kernels(), *genetic_map._kernels())
+    functions = (ancestry._kernel(), scoring._kernel(), genetic_map._kernel())
     before = [sum(f.stats.cache_misses.values()) for f in functions]
     curve = tmp_path / "curve.map"
     curve.write_text("x a 0 1\nx b 1 100000\n")
@@ -269,7 +332,7 @@ def test_threaded_layouts_accept_actual_inputs_without_compiling(tmp_path):
     data = np.log(np.broadcast_to([.7, .2, .1], (3, 24, 3)))
     truth = np.tile(np.array([0, 1]), (3, 24, 1))
     outputs = []
-    for threads in (1, 2):
+    for threads in (2, 1):
         gaps = working.project("x", np.arange(1, 16385), threads=threads).intervals_morgans
         result = ancestry.paint(panel, gaps[:23], data, [1, 2], 1., threads=threads)
         scores = scoring.score_diploids(truth, truth, result.genotype_probability,
@@ -294,7 +357,7 @@ def _trace_worker(obs):
 
     # Inspect actual calls inside each fresh process, including any unexpected
     # dispatch in the unprepared default cache.
-    functions = dict(zip(("inheritance", "inheritance-threaded", "chances", "channels",
+    functions = dict(zip(("inheritance", "chances", "channels",
                           "molecule-sweep", "molecule-channels", "project", "long"),
                          (*simulation._kernels(), *molecules._kernels(), descent._projector(),
                           long_reads._kernel()), strict=True))
@@ -369,14 +432,14 @@ def test_control_tasks_match_small_zero_cohort_and_threaded_paths():
     assert kernels.control_tasks(design | dict(observed=[("C", "child", 0)])) == ("inheritance",)
     cohorts = {k: v for k, v in design.items() if k not in ("observed", "offspring")}
     cohorts["cohorts"] = dict(sizes=[3, 4], depths=[None, [dict(read_bp=10, depth=2)]])
-    assert set(kernels.control_tasks(cohorts, threads=2)) == {
-        "inheritance-threaded", "molecule-sweep", "molecule-channels"}
+    assert set(kernels.control_tasks(cohorts)) == {
+        "inheritance", "molecule-sweep", "molecule-channels"}
     node = _budget(6)
     if node.cpus < 2 or numba.config.NUMBA_NUM_THREADS < 2:
         pytest.skip("needs two numerical threads for the explicit threaded calls")
     design["offspring"].extend([("D", "A", "B"), ("E", "C", "D")])
-    tasks = kernels.control_tasks(design, threads=2)
-    assert "inheritance" in tasks and "inheritance-threaded" in tasks
+    tasks = kernels.control_tasks(design)
+    assert tasks.count("inheritance") == 1
     kernels.prepare(tasks, node)
     functions = (*simulation._kernels(), *molecules._kernels())
     before = [sum(d.stats.cache_misses.values()) for d in functions]
@@ -401,8 +464,8 @@ def test_standalone_signatures_cover_serial_and_parallel_inputs():
     if node.cpus < 2 or numba.config.NUMBA_NUM_THREADS < 2:
         pytest.skip("needs two numerical threads for the explicit threaded calls")
     names = ("parents", "transmission", "continuity")
-    kernels.prepare((*names, *(name + "-threaded" for name in names)), node)
-    functions = (*parents._kernels(), *transmission._kernels(), *continuity._kernels())
+    kernels.prepare(names, node)
+    functions = (parents._kernel(), transmission._kernel(), continuity._kernel())
     before = [sum(d.stats.cache_misses.values()) for d in functions]
     results = []
     for threads in (1, 2):

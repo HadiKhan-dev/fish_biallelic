@@ -1,5 +1,7 @@
 """Independent sums over all owner histories of a short emitted sequence."""
 
+from scipy.special import logit
+from tests.haploom.bit_fixtures import ProbabilityRows
 from itertools import product
 
 import numpy as np
@@ -18,7 +20,8 @@ def test_ordered_sign_groups_and_all_donor_histories(m, k):
     emitted = rng.choice([-33, 5, 8], (n, m))
     groups = rng.choice([-33, 5, 8], (n, k))
     p = rng.random((n, k))
-    owners = np.stack((1.-p, p, rng.random((n, k))), axis=-1)
+    conditional = rng.random((n, k))
+    owners = np.log(np.stack((1.-p, p, 1.-conditional, conditional), axis=-1))
     evidence = x, np.zeros((n, m, 3)), emitted, np.ones((1, m))
     paths, adjust, diagonal = histories(evidence, owners, groups, rates, map)
     if m == k:
@@ -32,7 +35,7 @@ def test_ordered_sign_groups_and_all_donor_histories(m, k):
     valid = mass > 0.
     for i in range(m):
         signed = groups == emitted[:, [i]]
-        alt = np.where(signed, owners[..., 2], p)
+        alt = np.where(signed, conditional, p)
         ref_term = np.where(signed, x[:, i, 3, None], x[:, i, 0, None])
         alt_term = np.where(signed, x[:, i, 4, None], x[:, i, 1, None])
         logp = np.log((1.-alt)*np.exp(ref_term) + alt*np.exp(alt_term))
@@ -53,7 +56,7 @@ def test_ordered_sign_groups_and_all_donor_histories(m, k):
 def test_unidentified_aliases_and_conflicting_plateau_evidence():
     x = np.zeros((3, 1, 6))
     ev = x, np.zeros((3, 1, 3)), np.full((3, 1), 40), np.ones((1, 1))
-    owners = np.tile(np.array([[1., 0., 0.], [0., 1., 1.]]), (3, 1, 1))
+    owners = np.tile(np.array([[0., -np.inf, 0., -np.inf], [-np.inf, 0., -np.inf, 0.]]), (3, 1, 1))
     labels = np.zeros((3, 2), np.int64)
     rates = np.array([0., .1])
     # Exactly tied donors have no name preference in the integral.
@@ -112,7 +115,7 @@ def _partner_inputs(reverse=False, resolve=False, *, copies=3, marks=1):
             labels[1:3, t] = 1
             calls[1:3, t] = -1
         end = first+calls.shape[1]
-        local = SimpleNamespace(calls=calls, alt_probability=p, calibrated_alt_probability=p,
+        local = ProbabilityRows(calls=calls, alt_probability=p, calibrated_alt_probability=p,
                                 row_orientation=keep, orientation_groups=labels,
                                 failure_probability=np.zeros(end-first), has_depth=seen[:, first:end].any(axis=1))
         blocks.append(LocalResult(first, end, np.arange(first, end), None, local))
@@ -182,8 +185,8 @@ def test_alias_mass_and_certified_excess_on_a_flat_map():
     for offset, calls in ((0, prefix), (5, np.array([[0], [1]]))):
         width = calls.shape[1]
         groups = np.broadcast_to(np.arange(len(calls))[:, None], calls.shape)
-        row = chromosome._Selected(calls.astype(np.int8), calls.astype(float),
-                                   np.ones(calls.shape), groups, np.zeros(width))
+        row = chromosome._Selected(calls.astype(np.int8), logit(calls.astype(float)),
+                                   logit(np.ones(calls.shape)), groups, np.zeros(width))
         blocks.append(LocalResult(offset, offset+width, offset+np.arange(width), None, row))
     grid = SimpleNamespace(starts=np.array([0, 5]), spans=np.array([[0, 1], [1, 2]]), map_work=map)
     roster = SimpleNamespace(paths=np.vstack((np.arange(k), np.arange(k) == k-1)), frequency=np.full(k, 1./k))
@@ -229,7 +232,7 @@ def test_multiple_donor_ties_leave_the_next_owner_edit_available(repeats, positi
         keep[:k, :size] = row.row_orientation
         groups = np.broadcast_to(np.arange(k+add)[:, None], p.shape).copy()
         groups[:k, :size] = row.orientation_groups
-        selected = chromosome._Selected(calls, p, keep, groups, np.zeros(length))
+        selected = chromosome._Selected(calls, logit(p), logit(keep), groups, np.zeros(length))
         blocks.append(LocalResult(first, first+length, first+np.arange(length), None, selected))
         extra.append(k)
         first += length

@@ -64,7 +64,7 @@ def _flips(parent, start, switches, bp, spurious, rate, rng):
     return np.setxor1d(previous, new, assume_unique=True)
 
 
-def descend(plan, panel, *, mutation_limit=None):
+def descend(plan, panel, *, mutation_limit=None, progress=None):
     """Simulate the entire pedigree before constructing any observations."""
     axis, structure = panel.axis, panel.structure
     initial = np.array([float(axis.first)])
@@ -107,6 +107,8 @@ def descend(plan, panel, *, mutation_limit=None):
                 flips.append(inherited)
             else:
                 flips.append(empty)
+        if progress is not None:
+            progress()
     return Inheritance(sources, founders, flips, starts, events, switches)
 
 

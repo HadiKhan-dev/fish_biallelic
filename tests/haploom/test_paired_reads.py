@@ -72,10 +72,30 @@ def test_shared_intensity_follows_both_physical_mates_and_nested_thinning():
     excess = counts[:, :, 1] - counts[:, :, 0]
     # Independent motifs give maximum mean SE .032 and covariance SE
     # about .064. The high target in the uncovered gap cannot reduce
-    # sharing. Heterozygous emitters keep the selected copy even at 20% error.
+    # sharing. A base flip multiplies the signed expectation by 1-2e
+    # independently at both ends. Depth covariance is unchanged.
     np.testing.assert_allclose(total.mean(axis=0), [4, 2, 20, 4], atol=.17, rtol=1e-9)
     np.testing.assert_allclose(np.cov(total.T)[0, 1:], [4 / 3, 0, 2], atol=.31, rtol=1e-9)
-    np.testing.assert_allclose(np.cov(excess.T)[0, 1:], [4 / 3, 0, -2], atol=.31, rtol=1e-9)
+    signed = (1-2*.2)**2 * np.array([4 / 3, 0, -2])
+    np.testing.assert_allclose(np.cov(excess.T)[0, 1:], signed, atol=.31, rtol=1e-9)
+
+
+@pytest.mark.parametrize("error", [0., .02, .2])
+def test_singleton_adjacent_heterozygotes_on_the_same_fragment(error):
+    # Adjacent sites share 118 of 120 starts. At unit depth, conditioning
+    # on one read per site leaves either one common or two private draws.
+    bp = (1 + 500 * np.arange(40_000)[:, None] + [0, 1]).ravel()
+    own = np.tile(np.array([0, 1], np.int8), (len(bp), 1))
+    counts = _sample(bp, _model(), 1., own=own, error=error).reshape(-1, 2, 2)
+    alt = counts[(counts.sum(2) == 1).all(1), :, 1]
+    overlap = 118 / 120
+    shared = overlap / (overlap + (1 - overlap)**2)
+    expected = shared * (2 * error * (1 - error)) + (1 - shared) / 2
+    # Independent motifs. Allow six binomial SEs plus one event.
+    assert len(alt) > 10_000
+    se = np.sqrt(expected * (1 - expected) / len(alt))
+    observed = np.mean(alt[:, 0] != alt[:, 1])
+    assert abs(observed - expected) <= 6 * se + 1 / len(alt)
 
 
 def test_full_replacement_by_hidden_donor_and_rescue_of_lost_first_mate():

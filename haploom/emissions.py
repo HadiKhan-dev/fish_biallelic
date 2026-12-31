@@ -12,7 +12,7 @@ from functools import cache
 import numpy as np
 from scipy.special import expit
 
-from ._arrays import check_entries, marker_positions, real_array
+from ._arrays import DENSE_DEPTH, check_entries, integer_order, marker_positions, real_array
 
 # One nominal wrong-read half count at a 2% rate. The preliminary QC
 # classifier and the conditional read fit use the same weak reference.
@@ -319,29 +319,25 @@ def emissions(ad, fit=None, *, independent=False, coding=None, skew_out=None, ex
 
 # A row of triangular counts through 32 reads needs 289 int64 counters,
 # about 2.3 KiB. All other pairs use the same keyed counts, stored sparsely.
-_DENSE_DEPTH = 32
-_DENSE_D = np.arange(_DENSE_DEPTH+1, dtype=np.int64)
+_DENSE_D = np.arange(DENSE_DEPTH+1, dtype=np.int64)
 _DENSE_D = np.repeat(_DENSE_D, _DENSE_D//2+1)
 _DENSE_A = np.arange(len(_DENSE_D)) - (_DENSE_D+1)**2//4
 _DENSE_KEY = (_DENSE_D.astype(np.uint64)<<np.uint64(32)) | _DENSE_A.astype(np.uint64)
 
 
 def _rare_counts(depth, minor, high):
-    """Exact folded counts for one library with at least one high-depth cell."""
-    code = (depth[high].astype(np.uint64)<<np.uint64(32)) | minor[high].astype(np.uint64)
-    code.sort(kind="stable")  # Fixed-width integer radix sort, also on whole rows.
-    starts = np.r_[0, 1 + np.flatnonzero(code[1:] != code[:-1])]
-    return code[starts], np.diff(starts, append=len(code))
+    """One sparse key per high-depth cell for both sizing and fitting."""
+    rows, cols = np.nonzero(high)
+    keys = (depth[rows, cols].astype(np.uint64) << np.uint64(32)) | minor[rows, cols].astype(np.uint64)
+    return _fold_counts(rows, keys)
 
 
-def sparse_bound(samples, length):
-    """Peak histogram scratch when every count pair is distinct and deep."""
-    return _pair_storage(samples * length)
-
-
-def _pair_storage(entries):
-    # Allow 176 B per Counter key, value and table slot including slack,
-    # plus 80 B during packing. Later fit arrays use 96 B per entry.
+def sparse_bound(entries):
+    """Bound storage for distinct deep counts in the fitted histogram."""
+    # Two input rows per distinct triple at compaction. Allow 48 B
+    # for their storage, 48 B for the join, 136 B for radix ordering,
+    # run boundaries and weights, and 24 B for the reduced triple.
+    # The incoming tile has its own workspace.
     return 256 * entries
 
 
@@ -356,37 +352,65 @@ def sparse_workspace(ad, passing):
     for row in ad:
         d = row[:,0].astype(np.int64) + row[:,1]
         minor = np.minimum(row[:,0], row[:,1])
-        high = passing & (minor >= 0) & (d > _DENSE_DEPTH)
+        high = passing & (minor >= 0) & (d > DENSE_DEPTH)
         if high.any():
-            entries += len(_rare_counts(d, minor, high)[0])
-    return _pair_storage(entries)
+            entries += len(_rare_counts(d[None], minor[None], high[None])[0])
+    return sparse_bound(entries)
+
+
+def _fold_counts(rows, keys, weights=None):
+    """Exact sorted (library, folded genotype counts, multiplicity) runs."""
+    order = integer_order(rows, keys)
+    rows, keys = rows[order], keys[order]
+    first = np.r_[0, 1 + np.flatnonzero((rows[1:] != rows[:-1]) | (keys[1:] != keys[:-1]))]
+    if weights is None:
+        counts = np.diff(first, append=len(order))
+    else:
+        counts = np.add.reduceat(weights[order], first)
+    return rows[first], keys[first], counts
 
 
 class _Training:
     """Folded sufficient statistics, one histogram per sample across all tiles."""
 
     def __init__(self,n):
-        from collections import Counter
-
         self.common = np.zeros((n,len(_DENSE_D)), np.int64)
-        self.rare = [Counter() for _ in range(n)]
+        self.rare = ()
+        self.used = 0
 
-    def add(self, counts):
+    @staticmethod
+    def fold(counts):
         # Entry zero has no likelihood and absorbs neutral cells.
         d = counts.sum(axis=2,dtype=np.int64)
         a = np.minimum(counts[...,0],counts[...,1]).astype(np.int64)
         # A single read contributes exactly log(1/2) to the training
         # objective for every parameter under either dosage class.
         d[(a < 0) | (d == 1)] = 0
-        high = d > _DENSE_DEPTH
+        high = d > DENSE_DEPTH
+        sparse = None
         if high.any():
-            for i in np.flatnonzero(high.any(axis=1)):
-                key, freq = _rare_counts(d[i], a[i], high[i])
-                self.rare[i].update(dict(zip(key.tolist(),freq.tolist(),strict=True)))
+            sparse = _rare_counts(d, a, high)
         d[high] = 0
         bins = (d+1)**2//4 + a
         bins[d == 0] = 0
         bins += len(_DENSE_D)*np.arange(len(d))[:,None]
+        return bins, sparse
+
+    def add(self, bins, sparse):
+        if sparse is not None:
+            # Compact only after accepting at least as many incoming
+            # runs as the previous distinct set. Total ordering work is
+            # linear in all tile entries even when the same pairs recur.
+            if not self.rare or self.used + len(sparse[0]) > len(self.rare[0]):
+                if self.rare:
+                    combined = tuple(np.concatenate((old[:self.used], fresh))
+                                     for old, fresh in zip(self.rare, sparse, strict=True))
+                    sparse = _fold_counts(*combined)
+                self.rare = tuple(np.empty(2*len(a), a.dtype) for a in sparse)
+                self.used = 0
+            for dest, a in zip(self.rare, sparse, strict=True):
+                dest[self.used:self.used+len(a)] = a
+            self.used += len(sparse[0])
         self.common += np.bincount(bins.ravel(),minlength=self.common.size).reshape(self.common.shape)
 
     def histogram(self):
@@ -396,23 +420,24 @@ class _Training:
         # a different mode. Sort folded sufficient statistics, never IDs.
         # Two fixed-size numeric sort keys allow stable radix sorting.
         self.common[:,0] = 0
+        if self.used:
+            ids, tail, values = _fold_counts(*(a[:self.used] for a in self.rare))
+            end = np.r_[0, np.bincount(ids, minlength=len(self.common)).cumsum()]
         keys, weights = [], []
         tags = np.empty((2,len(self.common)),np.uint64)
         for i,row in enumerate(self.common):
             cols = np.flatnonzero(row)
             key, count = _DENSE_KEY[cols], row[cols]
-            if self.rare[i]:
-                tail = np.fromiter(self.rare[i], np.uint64)
-                order = tail.argsort(kind="stable")
-                key = np.concatenate((key,tail[order]))
-                count = np.concatenate((count,np.fromiter(self.rare[i].values(),np.int64)[order]))
+            if self.used and end[i] < end[i+1]:
+                section = slice(end[i], end[i+1])
+                key = np.concatenate((key, tail[section]))
+                count = np.concatenate((count, values[section]))
             keys.append(key)
             weights.append(count)
             digest = blake2b(key.astype("<u8",copy=False),digest_size=16)
             digest.update(count.astype("<i8",copy=False))
             tags[:,i] = np.frombuffer(digest.digest(),"<u8")
-        order = tags[1].argsort(kind="stable")
-        order = order[tags[0,order].argsort(kind="stable")]
+        order = integer_order(*tags)
         sizes = np.fromiter(map(len,keys),np.int64,count=len(keys))[order]
         trained = sizes>0
         order = np.r_[order[trained],order[~trained]]
@@ -438,10 +463,9 @@ def _gradient(terms, r, a, ends, counts, e, h):
     contributions here avoids materializing cell-sized intermediate
     responsibilities and repeated maps from sample to histogram entries.
     """
-    he = np.zeros(len(e))
-    hb = np.zeros(len(e))
-    ht = np.zeros(len(h))
-    mass = dk = 0.
+    # Emit one score per person. Preserve the same person order in
+    # the final reduction when sample slices finish out of order.
+    scores = np.empty((5, len(h)))
     begin = 0
     for i in range(len(h)):
         group = i if len(e)>1 else 0
@@ -459,13 +483,13 @@ def _gradient(terms, r, a, ends, counts, e, h):
             bal += w * z * (sign*terms[4,j] + (1-sign)*terms[5,j])
             scale += w * z * (sign*terms[6,j] + (1-sign)*terms[7,j])
             prevalence += w * (z - h[i])
-        he[group] += err / (p * (1-p))
-        hb[group] += bal
-        ht[i] = prevalence
-        mass += value
-        dk += scale
+        scores[0, i] = value
+        scores[1, i] = err / (p * (1-p))
+        scores[2, i] = bal
+        scores[3, i] = prevalence
+        scores[4, i] = scale
         begin = ends[i]
-    return mass,he,hb,ht,dk
+    return scores
 
 
 @cache
@@ -483,7 +507,7 @@ def _model_name(individual, spread, fair):
     return f"{level}_{family}" + ("_fair" if fair else "")
 
 
-def _candidate(hist, initial, individual, spread, fair):
+def _candidate(hist, initial, individual, spread, fair, *, evaluate=None):
     """Profile the dosage mixture for each sample alongside the observation parameters.
 
     At each complete depth use two exchangeable allele orientations. In
@@ -508,7 +532,16 @@ def _candidate(hist, initial, individual, spread, fair):
         start = np.append(start, np.log(k0))
     total = float(counts.sum())
     per_person = np.bincount(s,minlength=n).cumsum()
-    ends = per_person if individual else np.array([len(s)],np.int64)
+    # Split only between people. The global and individual models use
+    # the same rows. An extra slice duplicates the small prefix table.
+    pieces = _parts(n, len(s))
+    spans = []
+    for j in range(pieces):
+        lo, hi = n*j//pieces, n*(j+1)//pieces
+        begin = int(per_person[lo-1]) if lo else 0
+        cells = slice(begin, per_person[hi-1])
+        ends = per_person[lo:hi] - begin
+        spans.append((slice(lo, hi), cells, ends))
 
     def decode(x):
         error = .5*expit(x[:width])
@@ -520,8 +553,25 @@ def _candidate(hist, initial, individual, spread, fair):
 
     def objective(x):
         e, q, b, h, rho = decode(x)
-        terms = _components(r,a,ends,e,q,rho,True)
-        mass,he,hb,ht,dk = _reducer()(terms,r,a,per_person,counts,e,h)
+        totals = np.empty((5, n))
+
+        def score(item):
+            rows, cells, ends = item
+            groups = rows if individual else slice(None)
+            limits = ends if individual else ends[-1:]
+            terms = _components(r[cells], a[cells], limits, e[groups], q[groups], rho, True)
+            totals[:, rows] = _reducer()(terms, r[cells], a[cells], ends, counts[cells], e[groups], h[rows])
+
+        if evaluate is None:
+            for span in spans:
+                score(span)
+        else:
+            evaluate(score, spans)
+        # Add in the original person order, including for a shared law.
+        values, he, hb, ht, scales = totals
+        mass, dk = values.cumsum()[-1], scales.cumsum()[-1]
+        if not individual:
+            he, hb = he.cumsum()[-1:], hb.cumsum()[-1:]
         # At low depth the folded mixture can assign virtually every wrong
         # read to a heterozygote. Use half a wrong read per library with
         # nominal frequency 0.02 and half a cell per genotype class.
@@ -633,7 +683,7 @@ def _held_pairs(ad):
             d = np.int64(x)+y
             if x < 0 or y < 0 or not d:
                 continue
-            slot = (d+1)**2//4 + min(x,y) if d <= _DENSE_DEPTH else 0
+            slot = (d+1)**2//4 + min(x,y) if d <= DENSE_DEPTH else 0
             code = table[slot] if slot else 0
             if code <= start:
                 r[used], a[used] = max(x,y), min(x,y)
@@ -841,14 +891,13 @@ def _combine(models, scores, diagnostics):
     return ReadFit(tuple(models), weights, signs[:, 1], diagnostics)
 
 
-def _blocks(batches,n,origin,width):
-    """Enumerate only occupied physical windows, retaining ownership across tile cuts."""
+def _blocks(batches, origin, width):
+    """Assign occupied windows once in physical order before scattering AD."""
     previous = last_window = group = -1
-    for raw,positions in batches():
-        ad = _counts(raw)
-        if len(ad) != n or np.shape(positions) != (ad.shape[1],):
-            raise ValueError("read tile must match sample and site axes")
-        if not ad.shape[1]:
+    cursor = 0
+    for raw, positions in batches():
+        if not len(positions):
+            yield raw, positions, None, None, cursor
             continue
         bp = marker_positions(positions)
         if bp[0] <= previous or bp[0] < origin:
@@ -857,7 +906,8 @@ def _blocks(batches,n,origin,width):
         changes = np.r_[windows[0]!=last_window, windows[1:]!=windows[:-1]]
         groups = group + np.cumsum(changes)
         previous, last_window, group = bp[-1], windows[-1], groups[-1]
-        yield ad, bp, groups, changes
+        yield raw, bp, groups, changes, cursor
+        cursor += len(bp)
 
 
 def _span(batches):
@@ -870,16 +920,31 @@ def _span(batches):
     return (first,last) if first is not None else (1,1)
 
 
+def _parts(active, cells):
+    # About 65k distinct count pairs per job amortized dispatch on the
+    # deep-read fits. Quarter-sized jobs were slower on both node types.
+    return min(active, max(1, cells // 65536))
+
+
 def _fit_candidates(hist, active, n, max_depth, report, map_fits):
     """Fit in model order until the first success supplies the common start."""
     initial = ReadLaw("initial", np.full(active,.02), np.full(active,.45), 0., np.full(active,.5))
     first = None
 
-    def solve(spec):
+    def solve(spec, evaluate=None):
         try:
-            return _candidate(hist, initial if first is None else first, *spec)
+            return _candidate(hist, initial if first is None else first, *spec, evaluate=evaluate)
         except (RuntimeError, FloatingPointError) as exc:
             return None, str(exc)
+
+    def solve_all(specs):
+        if map_fits is None:
+            return list(map(solve, specs))
+        # Histogram and starting values are shared. Each extra fit
+        # needs prefix tables, terms, parameters and optimizer storage.
+        cells = len(hist[0])
+        scratch = (2 << 20) + 96*cells + 4096*n
+        return map_fits(solve, specs, scratch, _parts(active, cells))
 
     names, results = {}, {}
     pending = []
@@ -892,18 +957,13 @@ def _fit_candidates(hist, active, n, max_depth, report, map_fits):
             if max_depth < 4 + 2*(spread + (not fair)):
                 results[spec] = None, "insufficient folded moments"
             elif first is None:
-                results[spec] = solve(spec)
+                results[spec], = solve_all([spec])
                 first = results[spec][0]
             else:
                 pending.append(spec)
 
     if pending:
-        # Each additional fit shares the histogram and start. Charge 2 MiB
-        # for prefix tables and overhead, 96 B per occupied pair for terms
-        # and temporaries, and 4 KiB per sample for L-BFGS-B and vectors.
-        additional_bytes = (2 << 20) + 96*len(hist[0]) + 4096*n
-        fits = map(solve, pending) if map_fits is None else map_fits(solve, pending, additional_bytes)
-        results.update(zip(pending, fits, strict=True))
+        results.update(zip(pending, solve_all(pending), strict=True))
 
     models = []
     for spec, name in names.items():
@@ -917,7 +977,7 @@ def _fit_candidates(hist, active, n, max_depth, report, map_fits):
 
 
 def fit_read_tiles(batches, samples, *, read_calibration=True, fold_bp=1_000_000, span=None, map_fits=None,
-                   alleles=None):
+                   alleles=None, map_tiles=map):
     """Fit one contig from a callable yielding (AD, positions_bp) in order.
 
     Each tile must contain all samples in the same order. samples is their
@@ -927,8 +987,11 @@ def fit_read_tiles(batches, samples, *, read_calibration=True, fold_bp=1_000_000
     Keep sufficient statistics for distinct training count pairs and scores
     by physical stretch. Return a ReadFit. No sample names or priors enter
     the input. Report the fixed law if the fit cannot be identified.
-    The optional map_fits(fn, specifications, additional_bytes) returns
-    fn(spec) in specification order under a caller-managed worker budget.
+    The optional map_fits(fn, specifications, additional_bytes, parts)
+    returns fn(spec, evaluate) in specification order. Its evaluator
+    runs each person slice under the same caller-managed grant.
+    map_tiles applies each scan in order. A reader can substitute site
+    selectors for AD in batches if its mapper decodes them under a lease.
     Direct calls use the same fits sequentially.
     """
     if not isinstance(fold_bp,(int,np.integer)) or fold_bp <= 0:
@@ -945,31 +1008,49 @@ def fit_read_tiles(batches, samples, *, read_calibration=True, fold_bp=1_000_000
     exposure, starts = [], []
     covered = np.zeros(n, bool)
     sites = 0
-    for ad,bp,group,changes in _blocks(batches,n,first,width):
-        if read_calibration and ((sites==0 and bp[0]!=first) or bp[-1]>last):
+    def tiles(operation):
+        def evaluate(item):
+            raw, bp, group, changes, offset = item
+            ad = _counts(raw)
+            if len(ad) != n or np.shape(bp) != (ad.shape[1],):
+                raise ValueError("read tile must match sample and site axes")
+            if len(bp):
+                return operation(ad, bp, group, changes, offset)
+        return filter(lambda x: x is not None, map_tiles(evaluate, _blocks(batches, first, width)))
+
+    def collect(ad, bp, group, changes, offset):
+        if read_calibration and ((offset == 0 and bp[0] != first) or bp[-1] > last):
             raise ValueError("span must match first and last retained positions")
-        sites += len(bp)
         valid = _observed(ad)
-        covered |= valid.any(axis=1)
         both = np.count_nonzero((ad[...,0]<0)&(ad[...,1]<0))
         partial = np.count_nonzero(ad<0)-2*both
         occupied = int(valid.sum())
-        report["missing"] += both
-        report["partial"] += partial
-        report["observed"] += occupied
-        report["zero"] += valid.size-both-partial-occupied
+        stats = both, partial, occupied, valid.size-both-partial-occupied
+        counts = added = part = None
+        if read_calibration:
+            held = group%2 == 1
+            counts = _Training.fold(ad[:, ~held])
+            added = bp[held & changes].tolist()
+            if held.any():
+                idx = group[held]//2
+                part = int(idx[0]), np.bincount(idx-idx[0], weights=valid[:,held].sum(axis=0))
+        return bp, valid.any(axis=1), stats, counts, added, part
+
+    for bp, seen, stats, counts, added, part in tiles(collect):
+        sites += len(bp)
+        covered |= seen
+        for key, value in zip(("missing", "partial", "observed", "zero"), stats, strict=True):
+            report[key] += value
         if read_calibration:
             end = bp[-1]
-            held = group%2==1
-            train.add(ad[:,~held])
-            if held.any():
-                starts.extend(bp[held & changes].tolist())
-                if len(exposure) < len(starts):
-                    exposure.extend([0]*(len(starts)-len(exposure)))
-                idx = group[held]//2
-                local = np.bincount(idx-idx[0],weights=valid[:,held].sum(axis=0))
-                for k,x in enumerate(local,int(idx[0])):
+            train.add(*counts)
+            starts.extend(added)
+            exposure.extend([0]*len(added))
+            if part is not None:
+                begin, values = part
+                for k, x in enumerate(values, begin):
                     exposure[k] += int(x)
+        del counts
 
     # Tile-level evidence needs the total exposure across the retained
     # chromosome. Reuse the count scan even when calibration is disabled.
@@ -1018,34 +1099,48 @@ def fit_read_tiles(batches, samples, *, read_calibration=True, fold_bp=1_000_000
 
     codes = _base_pairs(alleles) if alleles is not None else None
 
-    def validation():
-        cursor = 0
-        for ad, _, group, _ in _blocks(batches, n, first, width):
-            cursor += len(group)
+    def validation(contrast):
+        def held_out(ad, bp, group, changes, offset):
             held = group%2 == 1
-            if held.any():
-                code = None if codes is None else codes[cursor-len(group):cursor][held]
-                yield np.ascontiguousarray(ad[np.ix_(order,held)], dtype=np.int32), group[held]//2, code
+            if not held.any():
+                return None
+            idx = group[held]//2
+            code = None if codes is None else codes[offset:offset+len(bp)][held]
+            counts = np.ascontiguousarray(ad[np.ix_(order,held)], dtype=np.int32)
+            window = slice(idx[0], idx[-1]+1)
+            return window, contrast(counts, idx, code)
+        return tiles(held_out)
 
     if codes is not None:
-        moments = np.zeros((len(models), 13, len(starts), 6))
-        for counts, idx, code in validation():
-            for model, stats in zip(models, moments, strict=True):
+        def directions(counts, idx, code):
+            # At most half as many occupied test windows as tile markers,
+            # rounded up. Never allocate a chromosome-sized table per job.
+            out = np.zeros((len(models), 13, idx[-1]-idx[0]+1, 6))
+            for model, stats in zip(models, out, strict=True):
                 if np.any(model.balance != .5):
-                    _moments(counts, model, code, idx, stats)
+                    _moments(counts, model, code, idx-idx[0], stats)
+            return out
+
+        moments = np.zeros((len(models), 13, len(starts), 6))
+        for window, values in validation(directions):
+            moments[:, :, window] += values
+            del values
         models = [replace(m, direction=_direction(s)) for m, s in zip(models, moments, strict=True)]
         del moments
 
     # Cross-fit the orientation before scoring shared versus independent
-    # signs. The unordered score remains the common magnitude criterion.
-    scores = np.zeros((len(models), 3, len(starts)))
-    for counts, idx, code in validation():
+    # signs. Keep the absolute window index for exclusion, even within a tile.
+    def predict(counts, idx, code):
         pairs = _indexer()(counts)
         coding = None if code is None else _exclude(code, idx+1)
-        for model, tally in zip(models, scores, strict=True):
-            for row, site_scores in zip(tally, _held_scores(pairs, model, coding), strict=True):
-                np.add.at(row, idx, site_scores)
-        del pairs
+        return np.stack([_held_scores(pairs, model, coding) for model in models]), idx-idx[0]
+
+    scores = np.zeros((len(models), 3, len(starts)))
+    for window, (values, index) in validation(predict):
+        for tally, terms in zip(scores[:, :, window], values, strict=True):
+            for row, site_scores in zip(tally, terms, strict=True):
+                np.add.at(row, index, site_scores)
+        del values
     finite = np.isfinite(scores).all(axis=(1,2))
     restored = []
     for model,ok in zip(models,finite,strict=True):

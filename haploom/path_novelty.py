@@ -19,7 +19,7 @@ import numpy as np
 from numba import literally, njit
 
 from . import path_data
-from .local_sweep import _LANES, _add, _log, _mix_orders, _mul, _outside
+from .local_sweep import LOG, _LANES, _add, _log, _mix_orders, _mul, _outside
 from .local_release import redraw_share
 from .path_search import _SCORE_TOLERANCE
 from .path_sum import _sum_log
@@ -103,9 +103,8 @@ def _pairs(left, right, transfer, labels, outside, starts, ends, pairs=None, lin
 def _partner_weights(mass, row, shared, x, y, linear):
     """Accumulate the partner's two alleles for both possible read origins."""
     # The conditional sign is common only within the focal group.
-    ref, alt = (1.-row[0], row[0]) if shared else (row[2], row[3])
-    if not linear:
-        ref, alt = log(ref), log(alt)
+    off = 0 if linear else LOG
+    ref, alt = (row[off+5], row[off]) if shared else (row[off+2], row[off+3])
     mass[0] = _add(mass[0], _mul(x, ref, linear), linear)
     mass[1] = _add(mass[1], _mul(x, alt, linear), linear)
     mass[2] = _add(mass[2], _mul(y, ref, linear), linear)
@@ -113,7 +112,7 @@ def _partner_weights(mass, row, shared, x, y, linear):
 
 
 @njit
-def _trials(mass, outside, diagonal, x, y, cell, keep, pooled, scores, linear):
+def _trials(mass, outside, diagonal, x, y, cell, law, pooled, scores, linear):
     """Two forced bits and a shared loss, after pooling distinct named partners.
 
     x and y are the cavity masses of the final, unexplained partner.
@@ -129,7 +128,7 @@ def _trials(mass, outside, diagonal, x, y, cell, keep, pooled, scores, linear):
     loss = _add(outside, _mul(_add(x, y, linear), unknown[4], linear), linear)
 
     marginal, shared = mass[0], mass[1]
-    signs = 1 + int(keep < 1.)
+    signs = 1 + int(np.isfinite(law[LOG+4]))
     support, peak = 0., -np.inf
     for s in range(signs):
         # Reverse only the partners in the focal orientation group.
@@ -147,7 +146,7 @@ def _trials(mass, outside, diagonal, x, y, cell, keep, pooled, scores, linear):
         scores[s, 1] = _log(r, linear)
         scores[s, 2] = _log(lost, linear)
         peak = max(peak, scores[s, 0], scores[s, 1], scores[s, 2])
-        support += (keep if not s else 1.-keep)*abs(scores[s, 0]-scores[s, 1])
+        support += law[4 if s else 1]*abs(scores[s, 0]-scores[s, 1])
     for s in range(signs):
         for bit in range(3):
             pooled[3*s+bit] += scores[s, bit] - peak
@@ -302,7 +301,7 @@ def _sample(packet, linear):
                     elif j < k:
                         # Distinct chromosome slots are challenged as free
                         # even when they shared one local allele in the fit.
-                        shared = groups[t, a] == groups[t, c] and alleles[t, a, 1] < 1.
+                        shared = groups[t, a] == groups[t, c] and np.isfinite(alleles[t, a, LOG+4])
                         _partner_weights(mass[i, t, int(shared)], alleles[t, c], shared, w, z, linear)
                         if j < targets:
                             _partner_weights(mass[j, t, int(shared)], alleles[t, a], shared, z, w, linear)
@@ -310,7 +309,7 @@ def _sample(packet, linear):
                         # All partners of i have now contributed, including
                         # earlier rows where i occupied the second slot.
                         support[i] += _trials(mass[i, t], unaffected, diagonal[t], w, z, cells[idx][1],
-                                              alleles[t, a, 1], pooled[t, i], scores, linear)
+                                              alleles[t, a], pooled[t, i], scores, linear)
                 x, y = path_data.transfer_step(_mul(u, f, linear), _mul(v, r, linear),
                                                 stay, flip, unit, unit, linear)
                 u, v = _scale(x, y, idx, linear)
@@ -371,12 +370,8 @@ _POSITIVE = log(_WEIGHTS @ -np.expm1(-_RATES))
 @njit(inline="always")
 def _emission(x, donor, shared):
     """A correlated sign uses the conditional bit. Otherwise marginalize the sign."""
-    if shared:
-        alt = donor[2]
-        ref, source = 1.-alt, 3
-    else:
-        ref, alt, source = donor[0], donor[1], 0
-    return np.logaddexp(log(ref) + x[source], log(alt) + x[source+1])
+    start, source = (2, 3) if shared else (0, 0)
+    return np.logaddexp(donor[start] + x[source], donor[start+1] + x[source+1])
 
 
 @njit(cache=True, nogil=True)
@@ -414,8 +409,7 @@ def _ancestral(pooled, alleles, groups, fractions, focal, linear):
     start = 0
     for t in range(len(pooled)):
         x = pooled[t, focal]
-        a = alleles[t, focal, 2]
-        sequence += np.logaddexp(np.log1p(-a)+x[3], log(a)+x[4])
+        sequence += _emission(x, alleles[t, focal], True)
         peak = -np.inf
         for j in range(k):
             if j == focal:
@@ -473,7 +467,7 @@ def _fractions(gaps):
 
 def _descriptor_arrays(blocks, paths):
     shape = sum(len(block.indices) for block in blocks), paths.shape[1]
-    return np.empty((*shape, 3)), np.empty(shape, np.int64)
+    return np.empty((*shape, 4)), np.empty(shape, np.int64)
 
 
 def _donor_bins(blocks, grid, paths, donors, groups):
@@ -487,16 +481,16 @@ def _donor_bins(blocks, grid, paths, donors, groups):
             axis = slice(grid.starts[b], stop)
             local = slice(grid.starts[b]-origin, stop-origin)
             rows = paths[b]
-            # Marginal REF, marginal ALT and conditional ALT, in emitted order.
-            for column, source in enumerate((2, 3, 0)):
-                donors[axis, :, column] = alleles[local, rows, source]
+            # Keep both marginal and conditional log masses in allele order.
+            for column, source in enumerate((2, 3, 5, 0)):
+                donors[axis, :, column] = alleles[local, rows, LOG+source]
             groups[axis] = group[local, rows]
             part = indices[local], b, alleles[local], group[local], failure[local]
-            yield axis, block.selected.row_orientation, rows, local, part
+            yield axis, block.selected.orientation_log_odds, rows, local, part
 
 
 def descriptors(blocks, grid, paths):
-    """Return donor probabilities [L,K,3] and orientation groups [L,K] without sample messages."""
+    """Return marginal and conditional donor log masses [L,K,4] and orientation groups [L,K] without sample messages."""
     blocks = tuple(blocks)
     donors, groups = _descriptor_arrays(blocks, paths)
     for _ in _donor_bins(blocks, grid, paths, donors, groups):
@@ -558,11 +552,10 @@ def conditional(data, blocks, grid, panel, *, messages=None, targets=None):
         # A donor in the same group reverses with the focal row, while
         # a donor in another group supplies an absolute bit.
         axis, orientation, rows, local = job
-        keep = orientation[rows, local].T
+        sign = orientation[rows, local].T[:, :, None]
         values = pooled[axis]
-        with np.errstate(divide="ignore"):
-            same = values[:, :, :3] + np.log(keep)[:, :, None]
-            flip = values[:, :, 3:] + np.log1p(-keep)[:, :, None]
+        same = values[:, :, :3] - np.logaddexp(0., -sign)
+        flip = values[:, :, 3:] - np.logaddexp(0., sign)
         np.logaddexp(same, flip, out=values[:, :, :3])
         np.logaddexp(same[:, :, :2], flip[:, :, 1::-1], out=values[:, :, 3:5])
 

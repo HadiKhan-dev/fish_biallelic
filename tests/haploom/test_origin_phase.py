@@ -1,4 +1,5 @@
 """Biological linkage can differ from linkage in a shared transmission."""
+from scipy.special import logit
 from dataclasses import replace
 
 import numpy as np
@@ -28,7 +29,7 @@ def _cross(tied, relabel, *, counts=None):
     for j, flip in enumerate(code):
         first = 8*j
         h = np.repeat(np.array([[0], [1]], np.int8) ^ flip, 8, axis=1)
-        row = chromosome._Selected(h, h.astype(float), np.ones_like(h, float),
+        row = chromosome._Selected(h, logit(h.astype(float)), logit(np.ones_like(h, float)),
                                    np.broadcast_to(np.arange(2)[:, None], h.shape), np.zeros(8))
         blocks.append(LocalResult(first, first+8, first+np.arange(8), None, row))
     grid = search.prepare(data, blocks, m, .005, map)
@@ -144,7 +145,7 @@ def test_inherited_copy_retains_its_emission_from_either_founder_start(same_part
     data = path_data.prepare_data(gl, np.broadcast_to([.25,.5,.25],gl.shape), dosage >= 0,
                                   1+np.arange(len(m)), depth=np.full_like(dosage,12), outlier=.001)
     bits = np.repeat(np.arange(2, dtype=np.int8)[:,None], 8, axis=1)
-    local = chromosome._Selected(bits, bits.astype(float), np.ones_like(bits,float),
+    local = chromosome._Selected(bits, logit(bits.astype(float)), logit(np.ones_like(bits,float)),
                                  bits.astype(np.int64), np.zeros(8))
     blocks = [LocalResult(i,i+8,i+np.arange(8),None,local) for i in range(0,len(m),8)]
     grid = search.prepare(data, blocks, m, .005, map)
@@ -268,7 +269,7 @@ def test_owner_omission_on_the_same_physical_reads(internal, counts):
                                   1+np.arange(16), depth=12*seen, outlier=.001, gaps=gaps)
     width = 16 if internal else 8
     bits = np.repeat(np.arange(2, dtype=np.int8)[:, None], width, axis=1)
-    panel = chromosome._Selected(bits, bits.astype(float), np.ones_like(bits, float),
+    panel = chromosome._Selected(bits, logit(bits.astype(float)), logit(np.ones_like(bits, float)),
                                  bits.astype(np.int64), np.zeros(width))
     blocks = [LocalResult(i, i+width, i+np.arange(width), None, panel) for i in range(0, 16, width)]
     grid = search.prepare(data, blocks, axis, .005, map)

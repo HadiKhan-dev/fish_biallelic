@@ -1,5 +1,6 @@
 """Independent diploid histories, cut rescoring and limiting cases."""
 
+from tests.haploom.bit_fixtures import ProbabilityRows
 from itertools import product
 
 import numpy as np
@@ -531,7 +532,8 @@ def test_consecutive_plateau_edges_with_impossible_exchange():
         _check(full.posterior[n], post)
 
 
-def test_read_role_crosses_missing_bin_on_a_plateau():
+@pytest.mark.parametrize("share, rho", [(.8, 20/21), (.5, 2/3), (0., 0.)])
+def test_read_role_crosses_missing_bin_on_a_plateau(share, rho):
     from types import SimpleNamespace
     from haploom.path_data import block_scores, prepare_data
 
@@ -541,15 +543,18 @@ def test_read_role_crosses_missing_bin_on_a_plateau():
     q = np.broadcast_to([.25, .5, .25], (1, 3, 3))
     gl = np.broadcast_to([.95, .50, .05], q.shape)
     seen = np.array([[True, False, True]])
-    sharing = SimpleNamespace(upper_bp=np.array([10]), weights=np.array([[.8]]),
+    # Conditional on depth one at each end, shared and distinct molecules
+    # have relative Poisson weights share and (1-share)². No tag in the
+    # middle supplies a new observation or breaks that physical edge.
+    sharing = SimpleNamespace(upper_bp=np.array([10]), weights=np.array([[share]]),
                               reach_bp=np.array([10]))
     data = prepare_data(np.log(gl), q, seen, [1, 5, 10], depth=seen.astype(np.int64),
                         sharing=sharing, heterozygote_skew=np.full(seen.shape, .9), outlier=0.)
     alleles = np.tile([[0.], [1.]], (1, 3))
-    release = SimpleNamespace(alt_probability=alleles, row_orientation=np.ones_like(alleles),
+    release = ProbabilityRows(alt_probability=alleles, row_orientation=np.ones_like(alleles),
                               orientation_groups=alleles.astype(np.int64), failure_probability=np.zeros(3))
     p = np.array([.5, .5, 0.])
-    expected = (.25*(.95**2 + .05**2) + .5*.5**2*(1 + .8*.9**2)) / .5**2
+    expected = (.25*(.95**2 + .05**2) + .5*.5**2*(1 + rho*.9**2)) / .5**2
     for cuts in ([0, 3], [0, 1, 2, 3]):
         bins = len(cuts)-1
         pair = block_scores(data, release, np.arange(3), cuts).reshape(1, -1, 2)

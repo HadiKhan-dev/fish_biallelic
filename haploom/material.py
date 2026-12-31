@@ -49,7 +49,7 @@ def _ancestral_intervals(axis, paths, sources, against_reference, capacity=None)
     return axis.morgans(boundaries), boundaries, present
 
 
-def _generated(axis, plan, contig, options, rng, capacity):
+def _generated(axis, plan, contig, options, rng, capacity, progress):
     source = plan.source
     populations = plan.populations
     trees = Genealogy(source["populations"], populations, source.get("reference_population"), axis.length)
@@ -67,7 +67,8 @@ def _generated(axis, plan, contig, options, rng, capacity):
         return (derived[:-1] ^ derived[-1]).astype(bool)
 
     structure = make_structure(axis, count, options, rng("layout"), carriers=carriers)
-    paths = stock_paths(plan.stocks, axis, rng("descent"), transmit=None if structure is None else structure.gamete)
+    paths = stock_paths(plan.stocks, axis, rng("descent"), progress=progress,
+                        transmit=None if structure is None else structure.gamete)
     sites = plan.sites
     against = sites.get("variant_against", "cohort") == "reference"
     segments = _ancestral_intervals(axis, paths, count, against, capacity)
@@ -90,7 +91,7 @@ def _generated(axis, plan, contig, options, rng, capacity):
     return Material(axis, bp, alleles, reference, paths, dropped, spurious, structure, None, None, None)
 
 
-def _from_template(plan, contig, options, rng):
+def _from_template(plan, contig, options, rng, progress):
     source = plan.source
     template = load_template(source["file"], contig, rng("template"), unknown=source.get("unknown", "error"))
     bp = template.positions_bp
@@ -103,23 +104,23 @@ def _from_template(plan, contig, options, rng):
         start = np.array([float(axis.first)])
         paths = tuple((start, np.array([i], np.int32)) for i in range(count))
     else:
-        paths = stock_paths(plan.stocks, axis, rng("descent"),
+        paths = stock_paths(plan.stocks, axis, rng("descent"), progress=progress,
                             transmit=None if structure is None else structure.gamete)
     return Material(axis, bp, template.alleles, np.zeros(len(bp), bool), paths, np.empty(0, np.int64),
                     np.zeros(len(bp), bool), structure, None, None, None)
 
 
-def materialize(plan, contig, *, capacity=None):
+def materialize(plan, contig, *, capacity=None, progress=None):
     """Use independent streams for the map, tree, site and structural processes."""
     def rng(event, *args):
         return plan.rng("material", contig, event, *args)
 
     options = plan.structures[contig]
     if plan.source["kind"] == "file":
-        result = _from_template(plan, contig, options, rng)
+        result = _from_template(plan, contig, options, rng, progress)
     else:
         axis = Chromosome(plan.genetic_map, contig, 1, plan.lengths[contig])
-        result = _generated(axis, plan, contig, options, rng, capacity)
+        result = _generated(axis, plan, contig, options, rng, capacity, progress)
     structure = result.structure
     if structure is not None:
         result.paralogs = structure.paralog_sites(result.positions, rng("paralogs"))

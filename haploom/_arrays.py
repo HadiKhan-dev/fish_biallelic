@@ -4,6 +4,36 @@ from numbers import Real
 
 import numpy as np
 
+# Complete AD pairs above this depth use sparse histogram storage.
+# Checkpoint admission and the histogram must share the same boundary.
+DENSE_DEPTH = 32
+
+
+def readonly(data, dtype):
+    """One contiguous read-only kernel signature without changing the caller's flags."""
+    result = np.ascontiguousarray(data, dtype=dtype).view()
+    result.flags.writeable = False
+    return result
+
+
+def integer_order(*keys):
+    """Stable lexicographic order, highest priority key first.
+
+    NumPy uses radix sorting for stable fixed-width integer keys.
+    Each pass preserves the order within ties from preceding passes.
+    """
+    order = keys[-1].argsort(kind="stable")
+    for key in reversed(keys[:-1]):
+        order = order[key[order].argsort(kind="stable")]
+    return order
+
+
+def largest_first(items, *sizes):
+    """Descending integer priorities, preserving input order for exact ties."""
+    items = tuple(items)
+    keys = [np.fromiter((size(x) for x in items), np.int64, len(items)) for size in sizes]
+    return tuple(items[i] for i in integer_order(*(~key for key in keys)))
+
 
 def check_entries(values, *, allow_flags=False):
     """Catch masks and mixed-in flags before NumPy strips or coerces them."""

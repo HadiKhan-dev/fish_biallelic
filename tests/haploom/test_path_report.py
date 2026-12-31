@@ -1,5 +1,6 @@
 """Public projections preserve the fitted decisions and the released axes."""
 
+from scipy.special import logit
 import csv
 import json
 import weakref
@@ -209,7 +210,7 @@ def _bridge(observed):
     data = path_data.prepare_data(gl, np.broadcast_to([.25, .5, .25], gl.shape), observed,
                                   1+100*np.arange(len(axis)), depth=12*observed, outlier=.001,
                                   gaps=np.diff(axis))
-    row = chromosome._Selected(patterns, patterns.astype(float), np.ones_like(patterns, float),
+    row = chromosome._Selected(patterns, logit(patterns.astype(float)), logit(np.ones_like(patterns, float)),
                                np.broadcast_to(np.arange(5)[:, None], patterns.shape), np.zeros(width))
     blocks = [LocalResult(a, a+width, a+np.arange(width), None, row) for a in range(0, len(axis), width)]
     return data, blocks, axis

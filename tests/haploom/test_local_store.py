@@ -48,7 +48,7 @@ def _fixture():
     selected = calibrate(initial, terms, calibration)
     empty = PanelSearch((), np.full(2, -np.inf), 0, (), 0, "unresolved")
     unresolved = release(block, empty, .01)
-    blocks = (LocalResult(0, 6, np.array([0, 2, 3, 5]), initial, selected),
+    blocks = (LocalResult(0, 6, np.array([0, 2, 3, 5]), initial, selected, span_cm=0.),
               LocalResult(6, 9, np.empty(0, np.int64), None, None),
               LocalResult(9, 13, np.arange(9, 13), unresolved, unresolved))
     result = ContigPanels(blocks, initial.unknown_copies, initial.copies, initial.exposure.mass, calibration)
@@ -148,6 +148,7 @@ def test_report_join_keys_withholding_and_ordered_ties(tmp_path):
     assert [row["status"] for row in blocks] == ["fitted"]*2 + ["uncovered"]*2 + ["unresolved"]*2
     assert [row["stage"] for row in blocks] == ["initial", "selected"]*3
     assert blocks[0]["tied"] == "2" and blocks[0]["active_samples"] == "8"
+    assert [r["span_cm"] for r in blocks[:4]] == ["0.0", "0.0", "", ""]  # stored plateau and empty block
     assert 0. < float(blocks[0]["objective_tie_band_nats"]) < 1e-6
     assert blocks[2]["founders"] == "" and blocks[-1]["founders"] == "0"
     assert blocks[2]["objective_tie_band_nats"] == blocks[-1]["objective_tie_band_nats"] == ""
@@ -373,7 +374,10 @@ def test_checkpoint_recovers_out_of_order_commits_and_validates_active_copy(tmp_
             assert (stable.initial, stable.selected) == (3, 1)
             with monkeypatch.context() as fault:
                 fault.setattr(os, "fdatasync", lost_write)
-                stream.append_selected((1, second[1]))
+                with stream.batch():
+                    for i in (2, 1):
+                        stream.append_selected((i, second[i]))
+                    assert progress_info(path) == stable
     assert path.stat().st_size > stable.bytes
     assert progress_info(path) == verify_progress(path, key) == stable
     with pytest.raises(ValueError, match="incomplete"):
@@ -387,8 +391,11 @@ def test_checkpoint_recovers_out_of_order_commits_and_validates_active_copy(tmp_
         _equal(stream.initial[0][2], terms)
         with pytest.raises(ValueError, match="calibration"):
             stream.finish(data)
-        for i in (2, 1):
-            stream.append_selected((i, second[i]))
+        with stream.batch():
+            for i in (2, 1):
+                stream.append_selected((i, second[i]))
+            assert progress_info(path) == stable
+        assert progress_info(path).selected == 3
     assert not progress_info(path).complete
     with panel_progress(path, key, spans) as stream:
         for i, expected in enumerate(second):
@@ -407,7 +414,7 @@ def test_pilot_archive_reuses_the_same_fold_only_on_unchanged_projection(tmp_pat
 
     block = _evidence([[0, 0, 1, 1], [1, 1, 1, 1], [2, 2, 1, 1]]*9)
     depth = np.arange(1, block.observed.size+1).reshape(block.observed.shape)
-    data = local.Projected(block, depth, np.arange(1, 5), None)
+    data = local.Projected(replace(block, depth=depth), np.arange(1, 5), None)
     at = np.array([7, 8, 10, 12])
     press = SimpleNamespace(rows=32, gaps=block.gaps)
     path, key = tmp_path/"pilot", ("axes", None, "included")
@@ -428,7 +435,10 @@ def test_pilot_archive_reuses_the_same_fold_only_on_unchanged_projection(tmp_pat
         _equal(stream.scores[jobs[1]], score)
         stream.append((jobs[0], (None, None)))
     assert verify_progress(path, key).initial == len(jobs)
-    with local_store.pilot_folds(path, key) as read:
+    with local_store.pilot_folds(path, key, unchanged={"chr2"}) as other:
+        assert other.required is None
+    with local_store.pilot_folds(path, key, unchanged={"chr1"}) as read:
+        assert read.required.rows == max(map(len, nominations[0]))
         assert read("chr2", at, press) is None
         assert read("chr1", at[:-1], press) is None
         assert read("chr1", at, SimpleNamespace(rows=32, gaps=np.array([0., .001, 0.]))) is None

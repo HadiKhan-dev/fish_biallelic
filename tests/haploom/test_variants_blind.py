@@ -94,7 +94,11 @@ def test_hidden_founders_parent_phase_and_generating_map_do_not_pass_through(tmp
         (block,) = read_variants(path, genetic_map=working_map)
         assert block.contig == "chr1" and block.samples == ("F2", "G0", "F1")
         np.testing.assert_array_equal(block.positions_bp, [10, 20])
-        assert "".join(block.ref) == "AA" and "".join(block.alt) == "CC"
+        assert all(x in "ACGT" and y in "ACGT" and x != y for x, y in zip(block.ref, block.alt))
+        if not flip:
+            labels = block.ref, block.alt
+        else:
+            assert (block.ref, block.alt) == labels
         np.testing.assert_array_equal(block.ad, realised[0])
         np.testing.assert_array_equal(block.fallback_bp, [0])
         expected_gap = [log(1.25) / 2]

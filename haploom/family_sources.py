@@ -30,7 +30,8 @@ import numpy as np
 from numba import njit
 from scipy.special import logsumexp, softmax
 
-from .family_model import FamilyLaws, one_source
+from ._arrays import readonly
+from .family_model import FamilyLaws, FamilySteps, one_source
 
 
 def _pairs(values):
@@ -557,7 +558,7 @@ def _laws(raw, pooled, f, intervals, unit, map_jobs):
     return laws, (np.exp(support), occupied)
 
 
-def fit_sources(loglik, frequencies, intervals, unit, *, populations=1, map_jobs=None) -> SourceFit:
+def fit_sources(loglik, frequencies, intervals, unit, *, populations=1, map_jobs=None, progress=None) -> SourceFit:
     """Condition a family fit on one or two specified source populations.
 
     loglik[sample,site,ALT dosage] is finite with maximum zero, flat if
@@ -574,7 +575,7 @@ def fit_sources(loglik, frequencies, intervals, unit, *, populations=1, map_jobs
         shares = np.ones((len(laws.child), 1))
         return SourceFit(laws, pooled[:, None], np.zeros((1, 2)), shares, shares, (),
                          0, 0, None, 0., 0., 0., ())
-    raw = np.ascontiguousarray(loglik, dtype=float)
+    raw = readonly(loglik, float)
     if raw.ndim != 3 or raw.shape[2] != 3 or not raw.shape[0]:
         raise ValueError("expected log likelihoods [sample, site, 3] for at least one sample")
     m = raw.shape[1]
@@ -590,10 +591,11 @@ def fit_sources(loglik, frequencies, intervals, unit, *, populations=1, map_jobs
             or np.any(spans[:, 0] > spans[:, 1]) or np.any(spans[:, 1] > m)
             or np.any(spans < 0) or np.any(spans[1:, 0] < spans[:-1, 1])):
         raise ValueError("expected ordered disjoint support ranges [lo, hi)")
-    f, likelihoods, steps, depth = _estimate(raw, map_jobs)
-    f, refinements, unfinished = _condition(raw, f, intervals, map_jobs)
+    progress = progress or FamilySteps()
+    f, likelihoods, steps, depth = progress.finish("frequencies", _estimate, raw, map_jobs)
+    f, refinements, unfinished = progress.finish("conditional", _condition, raw, f, intervals, map_jobs)
     laws, (support, occupied) = _laws(raw, pooled, f, intervals,
-                                     np.ascontiguousarray(spans, np.int64), map_jobs)
+                                     np.require(spans, np.int64, ('C', 'W')), map_jobs)
     stationary = support @ _STATE
     shares = occupied / m if m else stationary
     warnings = []
@@ -620,6 +622,78 @@ def fit_sources(loglik, frequencies, intervals, unit, *, populations=1, map_jobs
     difference = float(np.mean(np.abs(f[:, 0] - f[:, 1]))) if m else 0.
     return SourceFit(laws, f, _CLASSES, shares, stationary, likelihoods, steps, refinements,
                      depth, difference, excess, within, tuple(warnings))
+
+
+def agreement_storage(n):
+    """One contraction tile or all comparisons, whichever is smaller."""
+    from .family_model import _TILE_BYTES
+    return min(_TILE_BYTES, 8*(n*(n-1)//2))
+
+
+def _middle(batches, room):
+    """Exact median and mean with a bounded buffer and replayable tiles.
+
+    Narrow an overflowing selection by one 16-bit digit per pass. If
+    the two central ranks land in distinct buckets they are the nearest
+    points on either side of the dividing value. Never round a cosine.
+    """
+    scratch = np.empty(room//8)
+    lower, upper = -np.inf, np.inf
+    sign = np.uint64(1 << 63)
+    total = 0.
+    ranks = None
+    prefix = 0
+    for shift in (48, 32, 16, 0):
+        counts = np.zeros(65536, np.int64)
+        used = 0
+        for x in batches():
+            if ranks is None:
+                total += float(x.sum())
+            else:
+                x = x[(x >= lower) & (x < upper)]
+            if used + len(x) <= len(scratch):
+                scratch[used:used+len(x)] = x
+            else:
+                # IEEE binary64 orders positives by bits and negatives
+                # in reverse. Put the entire negative half first.
+                for values in ((scratch[:used], x) if used <= len(scratch) else (x,)):
+                    for j in range(0, len(values), len(counts)):
+                        # Canonicalize signed zero before selecting a digit.
+                        z = (values[j:j+len(counts)] + 0.).view(np.uint64)
+                        ordered = np.where(z < sign, z ^ sign, ~z)
+                        np.add.at(counts, (ordered >> np.uint64(shift)).astype(np.uint16), 1)
+            used += len(x)
+        if ranks is None:
+            if not used:
+                return 0., 0.
+            mean = total/used
+            ranks = np.array([(used-1)//2, used//2])
+        if used <= len(scratch):
+            chosen = scratch[:used]
+            chosen.partition(ranks)
+            return float(chosen[ranks].mean()), mean
+
+        def edge(value):
+            code = np.uint64(value)
+            return (code ^ sign if code >= sign else ~code).view(np.float64)
+
+        cumulative = counts.cumsum()
+        a, b = map(int, np.searchsorted(cumulative, ranks, side="right"))
+        # The digits above this one are common to the active range.
+        base = prefix
+        prefix = base | (a << shift)
+        lower = edge(prefix)
+        if a != b:
+            split = edge(base | (b << shift))
+            left, right = -np.inf, np.inf
+            for x in batches():
+                left = max(left, x[x < split].max(initial=-np.inf))
+                right = min(right, x[x >= split].min(initial=np.inf))
+            return .5*(left+right), mean
+        if not shift:
+            return float(lower), mean
+        upper = edge(prefix + (1 << shift))
+        ranks -= cumulative[a] - counts[a]
 
 
 def frequency_weight(raw, *, map_jobs=None):
@@ -654,13 +728,8 @@ def frequency_weight(raw, *, map_jobs=None):
         valid = (norm > 0.) & (np.arange(hi) < np.arange(lo, hi)[:, None])
         return dot[valid] / np.sqrt(norm[valid])
 
-    pairs = np.empty(n*(n-1)//2)
-    used = 0
-    for batch in _map(map_jobs, agreements, range(1, n, _TILE), scratch):
-        pairs[used:used + len(batch)] = batch
-        used += len(batch)
-    if not used:
-        return 1.
-    typical = float(np.median(pairs[:used], overwrite_input=True))
-    mean = float(pairs[:used].mean())
+    def batches():
+        return _map(map_jobs, agreements, range(1, n, _TILE), scratch)
+
+    typical, mean = _middle(batches, agreement_storage(n))
     return typical / mean if _RESOLUTION < typical < mean else 1.

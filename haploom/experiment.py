@@ -21,7 +21,7 @@ from .pedigree import read_pedigree
 from .readout import ReadDesign, ReadTruth, Sequencing
 from .resources import LargerDraw
 from .simulation import Observations, _streams
-from .sites import site_design
+from .sites import listed_positions, site_design
 from .stocks import _dimensions, plan_stocks, template_extent
 from .structure import explicit_layout, split_structure
 
@@ -176,7 +176,7 @@ class Experiment:
         self.source = options.get("source", {})
         self.sites = dict(options.get("sites", {}))
         if isinstance(self.sites.get("positions"), (str, Path)):
-            self.sites["positions"] = [int(x) for x in Path(self.sites["positions"]).read_text().split()]
+            self.sites["positions"] = listed_positions(self.sites["positions"])
         specs = {}
         for key, spec in options.get("stocks", {}).items():
             population, founders, size, generations = _dimensions(key, spec)
@@ -252,19 +252,21 @@ class Experiment:
         panel = materialize(self, contig)
         return panel, descend(self, panel)
 
-    def _prepare(self, contig, reservation, *, lanes=1):
+    def _prepare(self, contig, reservation, *, lanes=1, progress=None):
         from .drawing import _genealogy_limit, _mutation_limit, _reservation, _space
 
         spare = max(0, reservation - _reservation(self, contig)[0])
         capacity = _genealogy_limit(self, contig) + spare // (192 + len(self.populations))
-        panel = materialize(self, contig, capacity=capacity)
+        panel = materialize(self, contig, capacity=capacity, progress=progress)
+        if progress is not None:
+            progress()
         collapsed = len(panel.collapsed.start) if panel.collapsed is not None else 0
         size = _space(self, contig, len(panel.positions), collapsed=collapsed)[0]
         if size > reservation:
             raise LargerDraw(f"{contig} needs {size} bytes after marker sampling")
 
         limit = _mutation_limit(self, len(panel.positions)) + spare // 16
-        lineage = descend(self, panel, mutation_limit=limit)
+        lineage = descend(self, panel, mutation_limit=limit, progress=progress)
         data = materialize_rows(panel, lineage, self.reads.rows, lanes=lanes)
         reads = Sequencing(self, panel, data)
         n = len(self.samples)

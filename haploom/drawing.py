@@ -2,20 +2,22 @@
 
 import multiprocessing as mp
 import os
-import shutil
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from dataclasses import dataclass
-from pathlib import Path
 from tempfile import TemporaryDirectory
+from pathlib import Path
 from time import monotonic
 
 import numpy as np
 
 from . import draw_workers
+from ._arrays import largest_first
 from .resources import LargerDraw, _headroom, _limits, _positive, _workers, _workload
 from .sites import _SCALES_BP, _SIGMAS
 from .structure import _settings
+from .truth import _CODEC_BYTES, compression_lanes
 
 
 def _tail(mean):
@@ -131,7 +133,7 @@ def _reservation(plan, name):
 
 def _contig_order(plan, names):
     """Order pending contigs descending by marker count, preserving configured order on ties."""
-    return tuple(sorted(names, key=lambda name: -plan.markers[name]))
+    return largest_first(names, plan.markers.__getitem__)
 
 
 def _draw_rows(state, first, end):
@@ -155,18 +157,44 @@ class _Active:
     pieces: int = 0
 
 
-def _schedule(client, plan, todo, pool, emit, directory=None, parts=None):
+@dataclass
+class _Progress:
+    """One writer per chromosome. Only completed biological units renew its wait."""
+
+    counts: object
+    index: int
+    seen: int = 0
+
+    def __call__(self):
+        self.counts[self.index] += 1
+
+    def advanced(self):
+        current = self.counts[self.index]
+        changed = current != self.seen
+        self.seen = current
+        return changed
+
+
+def _schedule(client, plan, todo, pool, emit, directory=None, parts=None, counters=None):
     """Share spare slots across every ready sample range and chromosome."""
     ready, pending = deque(), {}
     in_use = {}
     n = len(plan.samples)
     submitted = preparing = 0
+    if counters is None:
+        counts = [0]*len(plan.contigs)
+        counters = [_Progress(counts, i) for i in range(len(counts))]
+    progress = dict(zip(plan.contigs, counters, strict=True))
     retries, extra_slots = {}, {}
     waiting_since = monotonic()
     while todo or pending or ready:
         now = monotonic()
-        if any(now >= info[-1] and not work.done() for work, info in pending.items()):
-            raise TimeoutError("simulator exceeded the current task deadline")
+        for work, (name, size, reuse, phase, due) in pending.items():
+            if phase == "prepare" and progress[name].advanced():
+                pending[work] = name, size, reuse, phase, now + client.timeout
+                client.progress()
+            elif now >= due and not work.done():
+                raise TimeoutError(f"simulator exceeded the current task deadline during {phase} of {name}")
         # Count preparing and ready chromosomes together. Leave one reader's
         # reserved workspace, so it can drain without another allocation.
         while client.cpus < client.maximum:
@@ -182,7 +210,7 @@ def _schedule(client, plan, todo, pool, emit, directory=None, parts=None):
                 if client.take(held):
                     todo.popleft()
                     if directory is None:
-                        job = pool.submit(plan._prepare, name, held)
+                        job = pool.submit(plan._prepare, name, held, progress=progress[name])
                     else:
                         path = directory / str(submitted)
                         # One additional lane per ~16M cells up to the
@@ -192,10 +220,10 @@ def _schedule(client, plan, todo, pool, emit, directory=None, parts=None):
                         lanes = 1
                         cells = n * plan.markers[name]
                         available = client.maximum - client.cpus - len(todo)
-                        while lanes <= min(3, cells >> 24, available) and client.take():
+                        while lanes <= min(3, cells >> 24, available) and client.borrow_idle(0):
                             lanes += 1
                         job = pool.submit(draw_workers.prepare, path, name, held // 2, lanes)
-                        extra_slots[job] = lanes - 1
+                        extra_slots[job] = lanes - 1, 0
                     submitted += 1
                     preparing += 1
                     item = (job, name, held, False, "prepare")
@@ -239,20 +267,23 @@ def _schedule(client, plan, todo, pool, emit, directory=None, parts=None):
             continue
         deadline = min(task[-1] for task in pending.values())
         delay = max(0., deadline - monotonic())
+        if preparing:
+            delay = min(delay, .5, client.timeout/4)
         # A peer can return slots or finish its turn before any of our
         # futures finish. Recheck only when a waiting job could use one.
         if client.cpus < client.maximum and (ready or todo and len(in_use) + preparing < client.maximum):
             delay = min(.01, delay)
         done, _ = wait(pending, timeout=delay, return_when=FIRST_COMPLETED)
         if not done:
-            continue  # The loop checks the original deadline of every job.
+            continue  # Each preparation renews only its own deadline.
         for future in done:
             name, size, reuse, phase, _ = pending.pop(future)
             result = None
             if phase == "prepare":
                 preparing -= 1
-                for _ in range(extra_slots.pop(future, 0)):
-                    client.release(0)
+            helpers, space = extra_slots.pop(future, (0, 0))
+            if helpers:
+                client.release(helpers*space, slots=helpers)
             try:
                 result = future.result()
             except LargerDraw:
@@ -299,7 +330,13 @@ def _schedule(client, plan, todo, pool, emit, directory=None, parts=None):
                             block.inflight = 1  # the independent truth writer
                             block.scratch = 4 << 20  # 1 MiB tile, copy and compression buffers
                             ready.append(name)
-                        save = pool.submit(draw_workers.save, block.state, parts[name], block.pieces)
+                        helpers = 0
+                        if block.pieces:
+                            available = compression_lanes(cells)
+                            while helpers < available and client.borrow_idle(_CODEC_BYTES):
+                                helpers += 1
+                        save = pool.submit(draw_workers.save, block.state, parts[name], block.pieces, helpers)
+                        extra_slots[save] = helpers, _CODEC_BYTES
                         step = "encode" if block.pieces else "save"
                         pending[save] = (name, size, reuse, step, monotonic() + client.timeout)
                         continue
@@ -331,43 +368,51 @@ def _distributed(plan, names, client, emit, parts, cache_directory):
     site operations, to include stream and crossover preparation.
     """
     work = len(plan.samples) * sum(plan.markers[c] + 1024 for c in names)
-    scratch = client.node.scratch
-    if work < 1_000_000 or not os.access(scratch, os.W_OK | os.X_OK):
+    if work < 1_000_000:
         return False
     largest = 2 * max(_reservation(plan, name)[0] for name in names)
     # The pilot worker reached 170 MiB including libraries. Keep loaded
     # interpreters charged until termination, including while parked.
     maps = plan.genetic_map.storage_bytes
-    listed = len(plan.sites.get("positions", ()))
-    # A process also owns its deserialized map, Python position list
-    # and family metadata. Dense chromosome buffers are mapped once.
-    interpreter = (192 << 20) + 2 * maps + 48 * listed + 2048 * len(plan.individuals)
+    positions = plan.sites.get("positions", ())
+    listed = positions.nbytes if isinstance(positions, np.ndarray) else 48*len(positions or ())
+    stock = sum(s.parents.nbytes for s in plan.stocks.stocks) if plan.stocks else 0
+    # The warm interpreter, family and axis metadata stay resident.
+    # Charge both the serialized and numerical forms of the map,
+    # marker list and private pedigree at worker startup.
+    interpreter = ((192 << 20) + 2*(maps + stock + listed) + 512*len(plan.populations)
+                   + 2048*(len(plan.individuals) + len(plan.contigs)))
     width = min(client.maximum, (client.limit - largest) // interpreter)
     if width < 2:
         return False
-    shared = shutil.disk_usage(scratch).free
-    if shared < largest:
-        return False
-    if not client.reserve_pool(width, interpreter, largest):
-        return False
     held = width * interpreter
-    try:
-        # The node budget remains authoritative for every task. Only
-        # these workers need process slots or node-local transfer space.
-        client.maximum = width
-        client.limit = min(client.limit, held + shared)
-        with (
-            TemporaryDirectory(dir=scratch) as tmp,
-            client.node.mapped_files(tmp),
-            _workers(client, ProcessPoolExecutor(
-                width, mp_context=mp.get_context("forkserver"), initializer=draw_workers.start,
-                initargs=(plan, os.sched_getaffinity(0), cache_directory),
-            )) as pool,
-        ):
-            _schedule(client, plan, deque(_contig_order(plan, names)), pool, emit, Path(tmp), parts)
-    finally:
-        client.starting = 0
-        client.retired(held)
+    with client.node.mapped_files(reserve=largest, maximum=client.limit-held) as grant:
+        if grant is None:
+            import warnings
+            warnings.warn(f"cannot reserve {largest} scratch bytes for simulation, using threads", stacklevel=2)
+            return False
+        tmp, shared = grant
+        if not client.reserve_pool(width, interpreter, largest):
+            client.clear_request()
+            return False
+        try:
+            # Mapped state stays under the shared scratch grant. Write the
+            # truth and BCF parts on the destination filesystem, preserving
+            # one publication owner and avoiding an extra truth copy.
+            client.maximum = width
+            client.limit = held + shared
+            context = mp.get_context("forkserver")
+            counts = context.RawArray("q", len(plan.contigs))
+            counters = [_Progress(counts, i) for i in range(len(counts))]
+            stage = TemporaryDirectory(dir=parts[names[0]].parent) if parts else nullcontext()
+            with stage as output:
+                args = plan, os.sched_getaffinity(0), cache_directory, counters, Path(output) if output else None
+                with _workers(client, ProcessPoolExecutor(
+                        width, mp_context=context, initializer=draw_workers.start, initargs=args)) as pool:
+                    _schedule(client, plan, deque(names), pool, emit, tmp, parts, counters)
+        finally:
+            client.starting = 0
+            client.retired(held)
     return True
 
 
@@ -393,28 +438,7 @@ def draw_contigs(plan, *, emit, cpus=1, memory_bytes=None, budget=None, contigs=
 
         report = prepare(simulation_tasks(plan, names), client.node, cpus=client.maximum,
                          memory_bytes=client.limit, timeout_s=client.timeout)
-        if client.maximum == 1:
-            for name in ordered:
-                size = _reservation(plan, name)[0]
-                if size > client.limit:
-                    raise MemoryError(f"{name} requires an estimated {size} bytes before generation")
-                deadline = monotonic() + client.timeout
-                while True:
-                    while not client.take(size):
-                        client.wait(deadline)
-                    try:
-                        state = plan._prepare(name, size)
-                        break
-                    except LargerDraw:
-                        if size >= client.limit:
-                            raise
-                        client.release(size)
-                        size = min(client.limit, 2 * size)
-                _draw_rows(state, 0, len(plan.samples))
-                emit(name, *state.finish())
-                del state
-                client.release(size)
-        elif not _distributed(plan, ordered, client, emit, _parts, report["directory"]):
+        if not _distributed(plan, ordered, client, emit, _parts, report["directory"]):
             with _workers(client, ThreadPoolExecutor(client.maximum, thread_name_prefix="simulation")) as pool:
                 _schedule(client, plan, deque(ordered), pool, emit)
     return len(names)

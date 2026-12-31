@@ -19,6 +19,14 @@ SOURCE = ROOT / "docs/examples/observed.toml"
 BIN = ROOT / "bin/haploom"
 
 
+def test_correlated_loss_reserves_a_prefix_per_concurrent_helper():
+    # At large N and modest marker width, a per-library prefix can
+    # exceed both the copying sweep and the phase pair reservations.
+    n, width = 10000, 96
+    _, scratch = local_stage._space(n, width, 4)
+    assert scratch >= 4*n*(width+1) + 3*8*n
+
+
 def test_optional_workers_leave_a_turn_and_room_for_the_next_block():
     from contextlib import ExitStack
     from dataclasses import replace
@@ -71,10 +79,10 @@ def test_optional_workers_leave_a_turn_and_room_for_the_next_block():
             with ExitStack() as stack:
                 plan, execute = enter(stack, rows)
                 with local_stage._jobs(client, plan, n, width, rows):
-                    if rows == 32:
+                    if rows.rows == 32:
                         assert execute is not call
                         raise local_stage.local.LargerPanel(33)
-                    assert rows == 64 and execute is call
+                    assert rows.rows == 64 and execute is call
 
         local_stage._sized(attempt)
     assert node.snapshot().cpus == 0 and node.snapshot().reserved_bytes == 0
@@ -109,6 +117,56 @@ def test_process_budget_counts_wide_blocks_and_lends_idle_sample_lanes():
         assert node.snapshot().reserved_bytes == 0
 
 
+def test_pilot_growth_drains_the_process_pool_without_failure_shutdown(monkeypatch):
+    from haploom.local import LargerPanel
+
+    # Raise from the same two nested contexts as a completed pilot block
+    # asking for more rows. The next fit must inherit a healthy grant.
+    node = NodeBudget(2, 2 << 30, resident_bytes=0)
+    width = 64
+    classes = local_stage.ProcessPoolExecutor
+    killed = []
+    original = classes.kill_workers
+
+    def fail(self):
+        killed.append(True)
+        original(self)
+
+    monkeypatch.setattr(classes, "kill_workers", fail)
+    with _workload(node, 2, node.capacity, 10) as client:
+        with pytest.raises(LargerPanel):
+            with local_stage._operators(node, 10, None, 320, [width]*32, 128 << 20) as run:
+                assert len(run.args[1].slots) == 2
+                with local_stage._jobs(client, 1 << 20, 320, width):
+                    raise LargerPanel(33)
+        assert client.take(32 << 20)
+        client.release(32 << 20)
+    assert not killed
+    assert node.snapshot().reserved_bytes == 0
+
+
+def test_retaining_more_candidates_does_not_expand_diploid_scratch():
+    local = local_stage.local
+    first, second = [], []
+
+    def attempt(*, rows):
+        first.append(local_stage._space(320, 64, rows))
+        second.append(local_stage._retained(0, 320, 640, rows))
+        if len(first) == 1:
+            # A pilot archive of many small hypotheses exceeds 32
+            # storage units, yet no candidate needs that many rows.
+            raise local.LargerPanel(0, archive=43)
+        assert rows.archive >= 43 and rows.rows == 32
+        return rows
+
+    room = local_stage._sized(attempt)
+    assert len(first) == 2 and first[1][1] == first[0][1]
+    assert second[1] > second[0]
+    assert first[1][0] < local_stage._space(320, 64, 64)[0]
+    combined = local.PanelRoom(35, 0).merged(local.PanelRoom(0, room.archive))
+    assert combined.rows == 35 and combined.archive == room.archive
+
+
 def test_short_queues_need_both_startup_work_and_contention():
     # Planning needs no actual pool. Probe the two original short
     # feedback jobs and the heavy queues which used just five CPUs.
@@ -134,14 +192,16 @@ def test_progress_counters_follow_the_admitted_pool_size(sites, workspace):
     assert node.snapshot().reserved_bytes == 0
 
 
+@pytest.mark.parametrize("batches", [1, 2])
 @pytest.mark.parametrize("peer_busy", [False, True])
-def test_running_child_borrows_from_a_finished_peer_and_returns_its_scratch(monkeypatch, peer_busy):
+def test_running_child_borrows_from_a_finished_peer_and_returns_its_scratch(monkeypatch, peer_busy, batches):
     # Exercise the actual dispatch, wait loop and sample slices with both
     # sides in the test process so the handover can be synchronized.
     from contextlib import nullcontext
     from haploom.local import LocalBlock
 
-    n, sites = 2 * local_stage._BATCH, 128
+    # Even a single sample vector can have several independent pairs.
+    n, sites = batches * local_stage._BATCH, 128
     work, scratch = local_stage._space(n, sites)
     node = NodeBudget(2, 2 << 30, resident_bytes=0)
     ready, resume = Event(), Event()
@@ -154,10 +214,18 @@ def test_running_child_borrows_from_a_finished_peer_and_returns_its_scratch(monk
         until = monotonic() + 3
         while monotonic() < until:
             owners = {}
-            block.map_work(lambda i: owners.update({i: get_ident()}), range(2))
-            assert sorted(owners) == [0, 1]
-            if owners[0] != owners[1]:
-                return node.snapshot()
+            active = []
+
+            def compute(i):
+                owners[i] = get_ident()
+                active.append(node.snapshot())
+                Event().wait(.002)
+
+            # A job wider than one vector can grow while in flight.
+            block.map_work(compute, range(16))
+            assert sorted(owners) == list(range(16))
+            if len(set(owners.values())) > 1:
+                return max(active, key=lambda state: state.cpus)
             Event().wait(.002)
         raise AssertionError("no sample helper after the other block returned")
 
@@ -169,10 +237,12 @@ def test_running_child_borrows_from_a_finished_peer_and_returns_its_scratch(monk
         team.slots, team.progress, team.helpers = [0], [0], [0]
         monkeypatch.setattr(local_stage, "_progress", team.progress, raising=False)
         monkeypatch.setattr(local_stage, "_helpers", team.helpers, raising=False)
+        team.widths = [0]
+        monkeypatch.setattr(local_stage, "_demand", team.widths, raising=False)
         with owner.setup(workspace=work):
             base = node.snapshot().reserved_bytes
             with peer.setup() if peer_busy else nullcontext():
-                future = main.submit(local_stage._dispatch, worker, team, fit, data)
+                future = main.submit(local_stage._submit, worker, team, fit, data, block=True)
                 assert ready.wait(3)
                 # An idle lane at dispatch used to strand the calculation
                 # in the caller while the admitted child sat unused.
@@ -183,6 +253,127 @@ def test_running_child_borrows_from_a_finished_peer_and_returns_its_scratch(monk
             used = future.result(timeout=5)
             assert (used.cpus, used.reserved_bytes) == (2, base+scratch)
             assert (node.snapshot().cpus, node.snapshot().reserved_bytes) == (1, base)
+        team.retired(local_stage._INTERPRETER)
+    assert node.snapshot().cpus == node.snapshot().reserved_bytes == 0
+
+
+def test_simultaneous_blocks_share_lanes_then_join_before_giving_them_back():
+    from haploom.local import LocalBlock
+
+    # Two block owners plus two helpers. Each block has two sample
+    # vectors even though the reservation permits many founder pairs.
+    n, width = 2*local_stage._BATCH, 40
+    data = np.zeros((n, width, 3))
+    block = LocalBlock(data, data, np.ones((n, width), bool), np.zeros(width-1))
+    work, scratch = local_stage._space(n, width)
+    node = NodeBudget(4, 2 << 30, resident_bytes=0)
+    ready = [Event(), Event()]
+    proceed = Event()
+
+    def fit(data, index):
+        ready[index].set()
+        assert proceed.wait(3)
+        return index
+
+    with (_workload(node, 4, node.capacity, 5) as team, _workload(node, 4, node.capacity, 5) as owner,
+          ThreadPoolExecutor(2) as main, ThreadPoolExecutor(2) as worker):
+        team.rows = 32
+        team.slots, team.progress, team.helpers, team.widths = [0, 1], [0, 0], [0, 0], [0, 0]
+        assert team.reserve_pool(2, local_stage._INTERPRETER, 2*work)
+        with owner.setup(workspace=work):
+            assert owner.take(work)
+            base = node.snapshot().reserved_bytes
+            replies = []
+            try:
+                for i in range(2):
+                    replies.append(main.submit(local_stage._submit, worker, team, fit, block, i, block=True))
+                    assert ready[i].wait(3)
+                assert team.helpers == [1, 1]
+                assert node.snapshot().reserved_bytes == base + 2*scratch
+            finally:
+                proceed.set()
+            assert [reply.result(timeout=3) for reply in replies] == [0, 1]
+            assert node.snapshot().reserved_bytes == base
+            owner.release(work)
+        team.retired(2*local_stage._INTERPRETER)
+    assert not node.snapshot().reserved_bytes
+
+
+def test_pair_loan_ends_before_the_next_sample_sweep(monkeypatch):
+    # A completed phase wave has no reason to retain a larger grant.
+    helpers = [3]
+    demand = [0]
+    monkeypatch.setattr(local_stage, "_helpers", helpers, raising=False)
+    monkeypatch.setattr(local_stage, "_progress", [0], raising=False)
+    monkeypatch.setattr(local_stage, "_demand", demand, raising=False)
+    visits = []
+    with ThreadPoolExecutor(3) as pool:
+        local_stage._samples(None, pool, 0, visits.append, range(12), slot=0, batches=2)
+    assert sorted(visits) == list(range(12))
+    assert demand == [1] and helpers == [0]
+
+
+def test_remote_helpers_return_only_after_the_current_batch(monkeypatch):
+    """Four real workers. The other caller needs a slot mid-fit."""
+    from threading import Barrier
+    from haploom.local import LocalBlock
+
+    n, sites = 4 * local_stage._BATCH, 50
+    data = np.zeros((n, sites, 3))
+    b = LocalBlock(data, data, np.ones((n, sites), bool), np.zeros(sites-1))
+    work, scratch = local_stage._space(n, sites)
+    node = NodeBudget(4, 2 << 30, resident_bytes=0)
+    occupied, end, acquired = Event(), Event(), Event()
+    all_busy = Barrier(4, action=occupied.set)
+
+    def tiny(_):
+        pass
+
+    def hold(_):
+        all_busy.wait(timeout=2.)
+        assert end.wait(2.)
+
+    def fit(block):
+        until = monotonic() + 4.
+        while team.helpers[0] < 3 and monotonic() < until:
+            block.map_work(tiny, range(4))
+            end.wait(.002)
+        assert team.helpers[0] == 3
+        block.map_work(hold, range(4))
+        while not acquired.wait(.002) and monotonic() < until:
+            block.map_work(tiny, range(4))
+        assert acquired.is_set()
+
+    with (_workload(node, 4, node.capacity, 5) as team, _workload(node, 4, node.capacity, 5) as owner,
+          _workload(node, 1, node.capacity, 5) as peer, ThreadPoolExecutor(1) as main,
+          ThreadPoolExecutor(1) as worker):
+        team.rows = 32
+        team.slots, team.progress, team.helpers = [0], [0], [0]
+        monkeypatch.setattr(local_stage, "_progress", team.progress, raising=False)
+        monkeypatch.setattr(local_stage, "_helpers", team.helpers, raising=False)
+        team.widths = [0]
+        monkeypatch.setattr(local_stage, "_demand", team.widths, raising=False)
+        assert team.reserve_pool(1, local_stage._INTERPRETER, work)
+        with owner.setup(workspace=work):
+            base = node.snapshot().reserved_bytes
+            future = main.submit(local_stage._submit, worker, team, fit, b, block=True)
+            try:
+                assert occupied.wait(3.)
+                assert not peer.take()
+                limit = monotonic() + 1.
+                while team.helpers[0] > 0 and monotonic() < limit:
+                    end.wait(.002)
+                assert team.helpers[0] < 0
+                assert not peer.take()
+                assert node.snapshot().reserved_bytes == base + 3*scratch
+            finally:
+                end.set()
+            with peer.setup():
+                assert not future.done()
+                acquired.set()
+                future.result(timeout=3.)
+                assert node.snapshot().reserved_bytes == base
+                assert node.snapshot().cpus == 2
         team.retired(local_stage._INTERPRETER)
     assert node.snapshot().cpus == node.snapshot().reserved_bytes == 0
 
@@ -210,6 +401,7 @@ def test_growth_reply_releases_the_startup_charge():
     # replay also checks a 33-row fit and the competing chromosome.
     with _workload(node, 2, node.capacity, 2) as team, ThreadPoolExecutor(1) as worker:
         assert team.reserve_pool(1, local_stage._INTERPRETER, 0)
+        team.slots = [0]
         with pytest.raises(local_stage.local.LargerPanel, match="33"):
             local_stage._submit(worker, team, fit, 33)
         assert team.starting == 0
@@ -271,6 +463,21 @@ def test_uneven_blocks_borrow_exact_width_and_return_each_grant(rows):
     assert node.snapshot().cpus == 0 and node.snapshot().reserved_bytes == 0
 
 
+def test_single_slot_pilot_reports_progress_on_owner_waves_and_each_commit():
+    node = NodeBudget(1, 1 << 30, resident_bytes=0)
+    with _workload(node, 1, node.capacity, 10) as client:
+        done, signals = [], []
+        with local_stage._jobs(client, 0, 8, 10) as (blocks, _):
+            client.pulse = lambda: signals.append(len(done))
+            def fit(i):
+                local_stage._advance()
+                return 2*i
+            list(blocks(fit, range(3), commit=done.append))
+            client.pulse = None
+        assert done == [(0, 0), (1, 2), (2, 4)]
+        assert signals == [0, 1, 1, 2, 2, 3]
+
+
 def test_panel_growth_keeps_the_deadline_of_a_progressing_sibling():
     from haploom.local import LargerPanel
 
@@ -286,7 +493,7 @@ def test_panel_growth_keeps_the_deadline_of_a_progressing_sibling():
             # Longer than one timeout, but each wave renews this block.
             for step in range(6):
                 Event().wait(.1)
-                local_stage._advance(client)
+                local_stage._advance()
             return index
 
         with pytest.raises(LargerPanel, match="37"):
@@ -490,7 +697,13 @@ def test_frozen_block_target_reaches_pilot_panels_and_chromosome(tmp_path, targe
     with family_stage.families(root, budget=node) as family:
         assert len(family.pilot["blocks"]["a"]) == count
     assert first["discovery"]["a"]["blocks"] == count
-    assert runs.run(root, stop_after="discovery", budget=node)["discovery"]["a"]["reused"]
+    again = runs.run(root, stop_after="discovery", budget=node)["discovery"]["a"]
+    assert again["reused"]
+    for row in (first["discovery"]["a"], again):
+        # A uniform 200 bp grid at 5 cM/Mb has 0.001 cM per gap.
+        # The reported length excludes both exterior half-gaps.
+        np.testing.assert_allclose([row["mean_span_cm"], row["max_span_cm"]],
+                                   (1000/count-1)*.001, rtol=1e-8, atol=1e-10)
     cfg.write_text(text + f"[discovery]\ntarget_cm={.25 if target == .1 else .1}\n")
     with pytest.raises(ValueError, match="discovery.target_cm changed"):
         runs.run(cfg, output=root, stop_after="discovery", budget=node)
@@ -740,6 +953,30 @@ def test_pilot_interruption_reuses_committed_units_without_changing_axes(tmp_pat
             assert a.pilot["blocks"] == b.pilot["blocks"]
 
 
+@pytest.mark.parametrize("contig", ["mapped", "free"])
+def test_rate_change_only_reprojects_uncovered_intervals(tmp_path, monkeypatch, contig):
+    from types import SimpleNamespace
+    from haploom.genetic_map import load_map
+
+    knots = tmp_path/"map.tsv"
+    knots.write_text("chromosome position_bp map_cm\nmapped 1 0\nmapped 1000001 2\n")
+    working = load_map(knots, fallback_cm_per_mb=3.)
+    # First gap lies inside the supplied map on one contig. The second
+    # always uses the fallback, which changed from one to three cM/Mb.
+    bp = np.array([1, 1000001, 2000001])
+    prior = load_map(knots, fallback_cm_per_mb=1.).project(contig, bp)
+    for n in range(4):
+        extent = max(n-1, 0)
+        qc = SimpleNamespace(contig=contig, positions_bp=bp, kept=np.arange(n),
+                             intervals_morgans=prior.intervals_morgans[:extent],
+                             fallback_bp=prior.fallback_bp[:extent])
+        monkeypatch.setattr(local_stage, "read_assessment", lambda *args: qc)
+        _, gaps = local_stage._evidence((None, None, "id", tmp_path), working)
+        expected = [.02 if contig == "mapped" else .03, .03][:extent]
+        # Much smaller than a physical map interval, above reduction drift.
+        np.testing.assert_allclose(gaps, expected, rtol=1.e-9, atol=1.e-10)
+
+
 def test_managed_fold_reuse_follows_actual_map_and_training_revision(tmp_path, monkeypatch):
     """Changing one pilot worker's reservation never restricts discovery on its peer."""
     from dataclasses import replace
@@ -823,7 +1060,7 @@ def test_managed_fold_reuse_follows_actual_map_and_training_revision(tmp_path, m
     spans = []
 
     def adopt(owner, rate, settings):
-        return working(owner, replace(rate, decision="adopted", working_rate_cm_per_mb=3.), settings)
+        return working(owner, 3., settings)
 
     def capture(row, current):
         assessment, gaps = evidence(row, current)
@@ -841,3 +1078,56 @@ def test_managed_fold_reuse_follows_actual_map_and_training_revision(tmp_path, m
         for _, gaps in phase:
             # Independent cM/Mb to Morgan conversion for these 1 kb gaps.
             np.testing.assert_allclose(gaps, np.full(31, 3e-5), rtol=1e-9, atol=1e-10)
+
+def test_report_work_uses_the_callers_grant_when_all_interpreters_are_busy():
+    # Holding a still-valid fit must not put a short formatting operation
+    # behind that fit. The waiting thread already owns its own CPU slot.
+    node = NodeBudget(2, 2 << 30, resident_bytes=0)
+    caller = get_ident()
+    parked = Event()
+    with (_workload(node, 2, node.capacity, .4) as team,
+          ThreadPoolExecutor(1) as worker):
+        assert team.reserve_pool(1, local_stage._INTERPRETER, 0)
+        team.slots = []
+        waiting = worker.submit(parked.wait, 2.)
+        try:
+            assert local_stage._submit(worker, team, get_ident) == caller
+        finally:
+            parked.set()
+        assert waiting.result(timeout=2)
+        team.slots.append(0)
+        assert local_stage._submit(worker, team, get_ident) != caller
+        assert len(team.slots) == 1
+        team.retired(local_stage._INTERPRETER)
+
+
+def test_touched_tie_inputs_remain_valid_without_refitting(tmp_path):
+    root = tmp_path/"job"
+    node = NodeBudget.application(2, "2GiB")
+    first = runs.run(SOURCE, output=root, stop_after="discovery", budget=node)
+    family, = root.glob("results/*/relatedness/summary.json")
+    block = Path(first["discovery"]["chr1"]["output"])/"blocks.tsv"
+    expected = (root/"ties/summary.json").read_bytes()
+    for path in (family, block):
+        path.touch()
+        runs.run(root, stop_after="quality", budget=node)
+        assert (root/"ties/summary.json").read_bytes() == expected
+    # Even a same-size content change must remain detectable.
+    raw = family.read_bytes()
+    family.write_bytes(b"!" + raw[1:])
+    with pytest.raises(ValueError, match="stale relatedness tables"):
+        runs.run(root, stop_after="quality", budget=node)
+    runs.run(root, stop_after="relatedness", budget=node)
+    assert family.read_bytes() == raw
+
+
+def test_a_known_archive_width_supplies_the_first_admission():
+    from haploom.local import PanelRoom
+    first = []
+
+    def inspect(*, rows):
+        first.append(rows)
+        return rows
+
+    result = local_stage._sized(inspect, required=PanelRoom(20, 50))
+    assert first == [PanelRoom(32, 50)] and result == first[0]

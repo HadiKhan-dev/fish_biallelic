@@ -4,6 +4,7 @@ from itertools import product
 
 import numpy as np
 import pytest
+from scipy.special import logit
 
 from haploom.ancestry import paint
 from haploom import local
@@ -175,7 +176,7 @@ def test_joint_path_mass_is_normalized_once_on_wide_plateaus():
     block = LocalBlock(gl, bg, seen, np.zeros(99))
     panel = np.zeros((2, 100), np.int8)
     panel[1, -1] = 1
-    fit = copying(block, panel, [.62, .38], .5/16, details=True, probability=panel)
+    fit = copying(block, panel, [.62, .38], .5/16, details=True, bit_log_odds=logit(panel))
     # Only the two held cells enter the pilot. The three named pairs
     # all predict REF at the penultimate position.
     part = pilot_scores(gl, bg, ~seen, fit.soft_known, fit.soft_unexplained)
@@ -241,7 +242,6 @@ def test_regularized_rate_responds_continuously_from_no_information():
 
 
 def _check_prior_mode(fit, score):
-    from scipy.special import logit
 
     # The continuous optimum must beat the discrete posterior grid.
     x = logit(fit.grid)
@@ -287,7 +287,7 @@ def test_discordant_stretches_and_exact_upper_boundary_stay_censored():
     # Beyond ~32 discordant sites per stretch, retaining background offset
     # would absorb log1p(exp(panel - background)) in float64; beyond ~619 sites
     # exp() underflows completely. Both remain strictly increasing to grid[-1].
-    for length in (32, 700):
+    for length in (32, 50, 700):
         out = estimate_outliers([_bernoulli([length], length)])
         assert out.estimated and out.censored and not out.at_lower_bound
         _check(out.rate, estimate_outliers([]).rate)
@@ -315,7 +315,19 @@ def test_discordant_stretches_and_exact_upper_boundary_stay_censored():
 
 def test_scored_two_rate_diagnostic_keeps_primary_estimate():
     counts = np.array([0, 0, 0, 0, 0, 60, 60])
-    out = estimate_outliers([_bernoulli(counts[:4], 300), _bernoulli(counts[4:], 300)])
+    parts = [_bernoulli(counts[:4], 300), _bernoulli(counts[4:], 300)]
+    out = estimate_outliers(parts)
+    scheduled = []
+
+    def reverse(price, jobs):
+        scheduled.extend(jobs)
+        return map(price, reversed(jobs))
+
+    repeated = estimate_outliers(parts, map_work=reverse)
+    assert len(scheduled) == len(out.grid)*(len(out.grid)-1)//2
+    _check(repeated.rate, out.rate)
+    _check(repeated.diagnostic.gain_nats, out.diagnostic.gain_nats)
+    _check(repeated.diagnostic.high_share, out.diagnostic.high_share)
     # Check the grid exactly against its likelihood below. Allow
     # interpolation error of less than a quarter redraw in 2,100 cells.
     np.testing.assert_allclose(out.raw_rate, counts.mean()/300, atol=.25/2100, rtol=1.e-9)

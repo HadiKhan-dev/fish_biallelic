@@ -1,5 +1,6 @@
 """Whole-bin comparisons for graded and read-linked founder revisions."""
 
+from scipy.special import logit
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,7 +15,7 @@ def _close(observed, expected):
     np.testing.assert_allclose(observed, expected, rtol=1e-9, atol=1e-10)
 
 
-def _data(s, rho, *, missing=None):
+def _data(s, share, *, missing=None):
     """One read per observation with error (1−|s|)/2 and observed sign."""
     seen = np.ones(s.shape, bool)
     if missing is not None:
@@ -22,7 +23,7 @@ def _data(s, rho, *, missing=None):
     gl = np.log(.5*np.stack((1.+s, np.ones_like(s), 1.-s), axis=-1))
     bp = np.arange(s.shape[1])
     q = np.broadcast_to([.25, .5, .25], gl.shape)
-    sharing = SimpleNamespace(upper_bp=np.array([len(bp)]), weights=np.full((len(s), 1), rho),
+    sharing = SimpleNamespace(upper_bp=np.array([len(bp)]), weights=np.full((len(s), 1), share),
                               reach_bp=np.full(len(s), len(bp)))
     return path_data.prepare_data(gl, q, seen, bp, depth=seen*1, sharing=sharing,
                                   outlier=0., heterozygote_skew=s)
@@ -30,7 +31,7 @@ def _data(s, rho, *, missing=None):
 
 def _block(sites, p, keep=1., failure=0.):
     # If the shared sign reverses, every conditional probability reverses.
-    release = chromosome._Selected((p > .5).astype(np.int8), p, np.full(p.shape, keep),
+    release = chromosome._Selected((p > .5).astype(np.int8), logit(p), logit(np.full(p.shape, keep)),
                                    np.zeros(p.shape, np.int64), np.full(len(sites), failure))
     return local.LocalResult(sites[0], sites[-1]+1, sites, None, release)
 
@@ -102,8 +103,10 @@ def test_alias_claim_follows_the_scored_direction_and_its_own_carriers(case):
 def test_revision_prices_a_change_in_order_with_unchanged_dosage(split_bins, intact):
     # The second sample is the allele complement of the first. Uniform
     # frequencies are thus a fixed point. No ancestry switch on the plateau.
-    rho = .8
-    data = _data(np.array([[.8, .9], [-.8, -.9]]), rho)
+    # For one tag at either end the two possibilities have weights
+    # 4/5 (one common molecule) and (1/5)² (two private molecules).
+    rho = 20/21
+    data = _data(np.array([[.8, .9], [-.8, -.9]]), .8)
     bit = int(intact)
     source = np.array([[0., 1.-bit], [1., bit]])
     sites = [np.array([0]), np.array([1])] if split_bins else [np.arange(2)]
@@ -366,8 +369,8 @@ def test_signed_conditional_estimates_match_fully_forced_physical_names(workers)
     def build(row=None, t=None, bit=None):
         block = _block(np.arange(10), p.copy(), keep=.81, failure=.1)
         if row is not None:
-            block.selected.alt_probability[row, t] = bit
-            block.selected.row_orientation[row, t] = 1.
+            block.selected.bit_log_odds[row, t] = logit(bit)
+            block.selected.orientation_log_odds[row, t] = np.inf
             block.selected.orientation_groups[row, t] = 1
         blocks = [block]
         grid = path_search.prepare(data, blocks, positions, .025, ordered, (np.array([0, 5, 10]),))

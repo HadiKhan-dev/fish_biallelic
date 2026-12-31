@@ -17,13 +17,15 @@ from zipfile import ZipFile
 import numpy as np
 
 from . import family_stage, local_stage, local_store, path_store, records, runs
+from .kernels import prepare
 from .local import LargerPanel
 from .local_blocks import MAX_SITES
 from .local_score import COUNTS, MATCH_FIELDS, SWITCH_COST, score_block, stratum_totals
 from .observations import read_inference
 from .quality_store import read_assessment
-from .resources import NodeBudget, _ordered, _workers, _workload
-from .simulator import VerifiedSimulation
+from ._arrays import largest_first
+from .resources import NodeBudget, _ordered, _Replies, _workers, _workload
+from .simulator import VerifiedSimulation, manifest_bytes
 from .truth import founder_alleles, founder_copies
 
 _LOCAL_STAGES = ("initial", "selected")
@@ -283,6 +285,17 @@ def _score_unit_windows(calls, at, truth, wtruth, *, flags=None, map_work=map):
     return total, sizes, covered, clean, sets
 
 
+def _local_unit(block, stage, retained):
+    width = len(block.indices)
+    if not width:
+        return None
+    # A searched interval still has a truth denominator when no
+    # founder can be released. Score its zero-row assignment normally.
+    fit = getattr(block, stage)
+    calls = np.empty((0, width), np.int8) if fit is None else fit.calls
+    return retained[block.indices], calls, None
+
+
 def _path_units(assembled, stage, retained):
     """Associate each segment with its own component's original row flags."""
     flags = []
@@ -302,7 +315,7 @@ def _evaluate_stage(client, team, scratch, name, stage, units, extract, data, tr
     positions = data["positions_bp"]
     covered = np.zeros(len(positions), bool)
     total = dict.fromkeys(COUNTS, 0)
-    counts, split_cost = [], 0
+    counts, split_cost, reconstructed = [], 0, 0
 
     def score(unit):
         extracted = extract(unit)
@@ -324,7 +337,9 @@ def _evaluate_stage(client, team, scratch, name, stage, units, extract, data, tr
         covered[at] = True
         for key in COUNTS:
             total[key] += values[key]
-        charge = SWITCH_COST*values["founder_rows"] if counts else 0
+        charge = SWITCH_COST*values["founder_rows"] if reconstructed else 0
+        if values["founder_rows"]:
+            reconstructed += len(at)
         split_cost += charge
         counts.append(values["founder_rows"])
         unit = dict(contig=name, stage=stage, component=index)
@@ -339,7 +354,7 @@ def _evaluate_stage(client, team, scratch, name, stage, units, extract, data, tr
         total[key] += value
     total.update(markers=len(positions), truth_founders=len(truth), components=len(counts),
                  min_founder_rows=min(counts, default=0), max_founder_rows=max(counts, default=0),
-                 reconstructed_markers=int(covered.sum()), uncovered_markers=int((~covered).sum()),
+                 reconstructed_markers=reconstructed, uncovered_markers=len(positions)-reconstructed,
                  split_charged_segment_cost=total["segment_cost"]+split_cost)
     if window_truth is not None:
         # Whole-component matching and row labels share a pool, never
@@ -418,8 +433,11 @@ def _score_chromosome(client, team, name, stages, path, key, asm_spec, package, 
     # counts, difference arrays and matching scratch before any scoring.
     resident = local_space + asm_space + 2*arrays + private + (8 << 20)
 
-    local_scratch = (1 << 20) + 128*MAX_SITES*(rows+founders) + 384*max(rows, founders)**2
-    asm_bound = (1 << 20) + 32*(rows+founders)*max(MAX_SITES, markers) + 384*max(rows, founders)**2
+    # Decoded archives are charged above. Matching depends only on
+    # the widest fitted panel, independently of its candidate history.
+    width = rows.rows
+    local_scratch = (1 << 20) + 128*MAX_SITES*(width+founders) + 384*max(width, founders)**2
+    asm_bound = (1 << 20) + 32*(width+founders)*max(MAX_SITES, markers) + 384*max(width, founders)**2
     init_scratch = max(local_scratch, asm_bound) if need_asm else local_scratch
     with client.setup(workspace=resident+init_scratch), ExitStack() as stack:
         with client.expand(client.maximum, 2 << 20) as threads:
@@ -435,7 +453,7 @@ def _score_chromosome(client, team, name, stages, path, key, asm_spec, package, 
             for comp in assembled.components:
                 widest = max(widest, len(comp.calls))
                 comp_sites = max(comp_sites, len(comp.indices))
-        if widest > rows:
+        if widest > width:
             raise LargerPanel(widest)
 
         data = package.truth(name, fields=_FIELDS)
@@ -450,7 +468,7 @@ def _score_chromosome(client, team, name, stages, path, key, asm_spec, package, 
             window_truth["sources"] = _source_diversity(data)
         asm_scratch = min(
             init_scratch,
-            (1 << 20) + 32*(rows+founders)*comp_sites + 384*max(rows, founders)**2,
+            (1 << 20) + 32*(width+founders)*comp_sites + 384*max(width, founders)**2,
         )
         common = ("contig", "stage", "component")
         components = _table(stack, temporary/"founder_components.csv",
@@ -462,10 +480,7 @@ def _score_chromosome(client, team, name, stages, path, key, asm_spec, package, 
                 units = panels.blocks
 
                 def _extract(block, st=stage):
-                    val = getattr(block, st)
-                    if val is None or not len(val.calls) or not len(block.indices):
-                        return None
-                    return retained[block.indices], val.calls, None
+                    return _local_unit(block, st, retained)
 
                 stage_scratch, wt = local_scratch, None
             else:
@@ -542,6 +557,7 @@ def evaluate(directory, output, *, truth=None, stages=None, contigs=None, budget
     if target.exists() or target.is_relative_to(home):
         raise FileExistsError("choose a new evaluation directory outside the checkpoints")
     node = budget or NodeBudget.application()
+    prepare(("local-comparison",), node, timeout_s=timeout_s)
     with _workload(node, node.cpus, node.capacity, timeout_s, cancelled=Future()) as owner, ExitStack() as stack:
         with owner.setup(workspace=8 << 20):
             state = runs._state(home)
@@ -556,7 +572,13 @@ def evaluate(directory, output, *, truth=None, stages=None, contigs=None, budget
             if state["frozen"] and truth is None:
                 raise ValueError("provide --truth with the original simulation package")
             runs._check_public(data, state["files"], state["stamps"])
-            package = stack.enter_context(VerifiedSimulation(truth if truth is not None else data))
+            archive = truth if truth is not None else data
+        retained = manifest_bytes(archive)
+        with owner.setup(workspace=(8 << 20) + retained, retain=retained):
+            from .records import _team
+
+            with owner.expand(len(state["contigs"]), 1 << 20) as slots, _team(slots) as distribute:
+                package = stack.enter_context(VerifiedSimulation(archive, distribute=distribute))
             manifest = package.manifest
             if (state["files"].get("observations.bcf") != manifest["files"]["observations.bcf"]
                     or state["samples"] != manifest["samples"]
@@ -634,7 +656,7 @@ def evaluate(directory, output, *, truth=None, stages=None, contigs=None, budget
                 part.mkdir()
             job_markers = [_private_size(package, c)[1] for c, *_ in jobs]
             # Schedule longest chromosomes first (ENG07), preserving configured output order.
-            order = sorted(range(len(jobs)), key=lambda i: (-job_markers[i], i))
+            order = largest_first(range(len(jobs)), job_markers.__getitem__)
 
         # Share ONE inner thread pool across all chromosomes (O(C+P) instead of O(C*P) threads).
         with (
@@ -649,8 +671,9 @@ def evaluate(directory, output, *, truth=None, stages=None, contigs=None, budget
                         asm_spec, package, qc, parts[idx],
                     )
 
-            futures = {idx: pool.submit(score, idx) for idx in order}
-            rows = [futures[i].result() for i in range(len(jobs))]
+            replies = _Replies(owner)
+            futures = {idx: replies.submit(pool, score, idx) for idx in order}
+            rows = [replies.result(futures[i]) for i in range(len(jobs))]
         with owner.setup(workspace=(1 << 20) + len(rows)*16384):
             _publish(result, rows, parts, report)
             result.rename(target)

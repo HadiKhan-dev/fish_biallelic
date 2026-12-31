@@ -1,5 +1,6 @@
 """Small independent path and parameter checks for local copying."""
 
+from scipy.special import logit
 from itertools import product
 from math import log
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ import numpy as np
 import pytest
 
 from haploom.local import LocalBlock
-from haploom.local_copy import _LANES, PSEUDOCOUNT, _component_gains, copying, fit_frequency
+from haploom.local_copy import _LANES, PSEUDOCOUNT, _component_gains, _run_slice, copying, fit_frequency
 
 
 def _check(actual, expected):
@@ -303,7 +304,7 @@ def test_calibration_matches_explicit_shared_bit_completions():
     block, panel = _data()
     p = np.array([[.1, .38, .93], [.8, .2, .12]])
     f, mass = [.375, .625], .2
-    scored = copying(block, panel, f, mass, details=True, probability=p, calibration=True)
+    scored = copying(block, panel, f, mass, details=True, bit_log_odds=logit(p), calibration=True)
     baseline = copying(block, panel, f, mass, details=True)
     _check(scored.known, baseline.known)
     _check(scored.unexplained, baseline.unexplained)
@@ -318,7 +319,7 @@ def test_calibration_retains_structural_zeros_and_log_scale():
     # One bit must serve both samples, even if a fair redraw restores
     # support to an allele which the training distribution excluded.
     for p in (0., 1.):
-        scored = copying(block, [[1]], [1.], 0., details=True, probability=[[p]], calibration=True)
+        scored = copying(block, [[1]], [1.], 0., details=True, bit_log_odds=logit([[p]]), calibration=True)
         assert np.isneginf(scored.row_log_likelihood[0, 0, :, 0]).all()
         _check(scored.row_log_likelihood[0, 0, :, 1], -1000.)
 
@@ -329,8 +330,8 @@ def test_soft_predictions_integrate_joint_orientation_and_shared_homozygous_bits
     m = np.array([.4, 1., 0.])
     f, mass = [.375, .625], .2
     groups = np.zeros_like(panel)
-    scored = copying(block, panel, f, mass, details=True, probability=p,
-                     orientation=np.broadcast_to(m, panel.shape), groups=groups)
+    scored = copying(block, panel, f, mass, details=True, bit_log_odds=logit(p),
+                     orientation_log_odds=logit(np.broadcast_to(m, panel.shape)), groups=groups)
     tree = np.tile([0, 1], (3, 1, 1))
     alternatives = copying(block, panel, f, mass, details=True, tree=tree)
     hard = copying(block, panel, f, mass, details=True)
@@ -361,7 +362,7 @@ def test_soft_predictions_integrate_joint_orientation_and_shared_homozygous_bits
 def test_a_neutral_structural_zero_in_a_plateau_preserves_the_law():
     block, panel = _data()
     p = np.array([[.7, .8, .4], [.2, .1, .55]])
-    ordinary = copying(block, panel, [.3, .7], .15, details=True, probability=p, calibration=True)
+    ordinary = copying(block, panel, [.3, .7], .15, details=True, bit_log_odds=logit(p), calibration=True)
     # The new column forms a plateau. Only REF can occur under
     # any occupied pair, so it has exactly unit likelihood for all paths.
     log_gl = np.insert(block.log_gl, 0, [0., -np.inf, -np.inf], axis=1)
@@ -369,7 +370,7 @@ def test_a_neutral_structural_zero_in_a_plateau_preserves_the_law():
     seen = np.insert(block.observed, 0, True, axis=1)
     expanded = LocalBlock(log_gl, bg, seen, np.r_[0., block.gaps])
     shifted = copying(expanded, np.insert(panel, 0, 0, axis=1), [.3, .7], .15, details=True,
-                      probability=np.insert(p, 0, 0., axis=1), calibration=True)
+                      bit_log_odds=logit(np.insert(p, 0, 0., axis=1)), calibration=True)
     _check(shifted.sample_log_likelihood, ordinary.sample_log_likelihood)
     _check(shifted.draws, ordinary.draws)
     for field in ("copies", "carrier", "log_odds", "loss", "unknown_probability", "known", "unexplained",
@@ -392,17 +393,17 @@ def test_mixed_numerical_range_and_partial_last_batch_match_independent_slices()
     full = LocalBlock(gl, bg, seen, block.gaps)
     f, mass = [.22, .78], .01
     p = np.array([[.1, .38, .93], [.8, .2, .12]])
-    result = copying(full, panel, f, mass, details=True, probability=p, calibration=True)
+    result = copying(full, panel, f, mass, details=True, bit_log_odds=logit(p), calibration=True)
     reverse = np.arange(len(sample))[::-1]
     reversed_block = LocalBlock(gl[reverse], bg[reverse], seen[reverse], block.gaps)
-    backward = copying(reversed_block, panel, f, mass, details=True, probability=p, calibration=True)
+    backward = copying(reversed_block, panel, f, mass, details=True, bit_log_odds=logit(p), calibration=True)
     _check(result.draws, backward.draws)
     _check(result.log_likelihood, backward.log_likelihood)
     # Each slice starts at a different lane alignment. The recurrence,
     # marginal, and conditional statistics must all retain sample order.
     cuts = (slice(0, 5), slice(5, 24), slice(24, None))
     pieces = [copying(LocalBlock(gl[i], bg[i], seen[i], block.gaps), panel, f, mass,
-                      details=True, probability=p, calibration=True) for i in cuts]
+                      details=True, bit_log_odds=logit(p), calibration=True) for i in cuts]
     _check(result.draws, sum(piece.draws for piece in pieces))
     _check(result.row_log_likelihood, backward.row_log_likelihood)
     _check(result.row_log_likelihood, sum(piece.row_log_likelihood for piece in pieces))
@@ -428,7 +429,7 @@ def test_opposed_deep_plateau_with_supported_flanks_and_missing_cell(strength):
     seen = np.ones((2, 6), bool)
     seen[:, 3] = False
     block = LocalBlock(both, bg, seen, np.array([.1, .1, 0., 0., .05]))
-    result = copying(block, panel, [.7, .3], .1, details=True, probability=.1+.8*panel, calibration=True)
+    result = copying(block, panel, [.7, .3], .1, details=True, bit_log_odds=logit(.1+.8*panel), calibration=True)
     _check(result.sample_log_likelihood[0], result.sample_log_likelihood[1])
     _check(result.copies.sum(axis=2), 2.)
     _check(result.unknown_probability.sum(axis=2), 1.)
@@ -476,7 +477,7 @@ def test_two_row_projection_keeps_structural_zeros_and_the_mixed_pair():
     # the self-pair of that row with mass .5². No ∞ minus ∞.
     result = copying(block, [[0], [0]], [.5, .5], 0., details=True, tree=[[[0, 1]]])
     assert np.isneginf(result.component_gain).all()
-    scored = copying(block, [[0], [0]], [.5, .5], 0., details=True, probability=[[.5], [.5]], calibration=True)
+    scored = copying(block, [[0], [0]], [.5, .5], 0., details=True, bit_log_odds=logit([[.5], [.5]]), calibration=True)
     # A fair partner makes the likelihood a half-sum over its two states.
     _check(np.exp(scored.row_log_likelihood), np.broadcast_to([.625, .125], (1, 2, 2, 2)))
 
@@ -507,8 +508,8 @@ def test_shared_and_independent_signs_use_each_observation_once():
     keep = np.array([[.35, .1, .5], [.35, .8, 1.], [.6, .8, .5]])
     p = np.array([[.02, .2, .9], [.95, .44, .02], [.75, .66, .5]])
     f, mass = [.27, .51, .22], .12
-    result = copying(block, panel, f, mass, details=True, probability=p,
-                     groups=groups, orientation=keep, calibration=True)
+    result = copying(block, panel, f, mass, details=True, bit_log_odds=logit(p),
+                     groups=groups, orientation_log_odds=logit(keep), calibration=True)
     _check(result.row_log_likelihood, _row_oracle(block, panel, f, mass, p, keep, groups))
 
 
@@ -521,8 +522,8 @@ def test_diffuse_carriers_are_projected_without_an_arbitrary_anchor():
     f = np.full(4, .25)
     expected = _row_oracle(block, panel, f, .25, p, keep, groups)
     for order in (np.arange(4), np.array([3, 0, 2, 1])):
-        result = copying(block, panel[order], f, .25, details=True, probability=p[order],
-                         groups=groups[order], orientation=keep[order], calibration=True)
+        result = copying(block, panel[order], f, .25, details=True, bit_log_odds=logit(p[order]),
+                         groups=groups[order], orientation_log_odds=logit(keep[order]), calibration=True)
         _check(result.row_log_likelihood, expected[:, order])
 
 
@@ -596,10 +597,10 @@ def test_plateau_matches_log_coordinates_and_invariances():
     prob = np.where(panel == 1, rng.uniform(0.75, 0.95, panel.shape), rng.uniform(0.05, 0.25, panel.shape))
     grp = np.tile(np.array([0, 0, 2, 3, 3])[:, None], (1, length))
     ori = np.tile(np.array([0.8, 0.8, 1.0, 0.65, 0.65])[:, None], (1, length))
-    fast_d = copying(block, panel, f, mass, details=True, probability=prob, orientation=ori,
+    fast_d = copying(block, panel, f, mass, details=True, bit_log_odds=logit(prob), orientation_log_odds=logit(ori),
                      groups=grp, calibration=True)
-    ref_d = _site_by_site_reference(block, panel, f, mass, details=True, probability=prob,
-                                    orientation=ori, groups=grp, calibration=True)
+    ref_d = _site_by_site_reference(block, panel, f, mass, details=True, bit_log_odds=logit(prob),
+                                    orientation_log_odds=logit(ori), groups=grp, calibration=True)
     _check(fast_d.log_likelihood, ref_d.log_likelihood)
     for field in ("sample_log_likelihood", "draws", "copies", "carrier", "unknown_probability",
                   "log_odds", "known", "unexplained", "loss",
@@ -671,10 +672,11 @@ def test_proposal_counts_are_the_last_pair_but_finalists_fit_all_redraws(flat, m
     brief = fit_frequency(block, rows, mass, separation=True)
     full = fit_frequency(block, rows, mass, details=True)
     _check(brief.row_loss, full.loss.sum(axis=0).T)
+    _check(brief.bit_odds, full.log_odds.sum(axis=0).T)
     _check(brief.draws, full.draws)
     _check(brief.frequency, full.frequency)
     _check(brief.log_likelihood, full.log_likelihood)
-    assert brief.copies is None and brief.loss is None and brief.library_loss is None
+    assert brief.copies is None and brief.loss is None and full.row_loss is None
     _check(score, complete.log_likelihood)
     _check(end, complete.copies[block.observed.any(1), -1, :-1].sum(0))
     if flat:
@@ -710,6 +712,9 @@ def test_squarem_matches_plain_em_on_weak_panel_and_checks_each_accepted_step():
 
     def trace_map(worker, starts):
         out = list(map(worker, starts))
+        # Preparation now uses the same slots as frequency sweeps.
+        if getattr(worker, "func", None) is not _run_slice:
+            return out
         prior, scores, draws = worker.args[2:5]
         f_arg = prior[:-1] / (1. - mass)
         q = scores.sum() + PSEUDOCOUNT*np.log(f_arg).sum()
@@ -884,12 +889,11 @@ def test_frequency_updates_reuse_only_a_fixed_label_product(monkeypatch, mass, f
     assert fit.iterations > 1
     run = local_copy._run_slice
     touched = []
-    draws_on_diagnostic = []
+    passes = []
 
     def forget(*args):
-        if args[5][6].size:  # Final per-site erasure contrasts
-            draws_on_diagnostic.append(bool(args[4].size))
-        cache, code = args[-2]
+        passes.append((bool(args[4].size), any(field.size for field in args[5])))
+        cache, code = args[-3]  # before the mode mapping and sample offset
         if code.size:
             assert flat
             touched.append(code[args[-1]//_LANES] != 0)
@@ -899,10 +903,64 @@ def test_frequency_updates_reuse_only_a_fixed_label_product(monkeypatch, mass, f
     monkeypatch.setattr(local_copy, "_run_slice", forget)
     reference = fit_frequency(block, panel, mass, separation=True)
     assert any(touched) == flat
-    assert draws_on_diagnostic and not any(draws_on_diagnostic)
+    assert passes[-1][1]
+    # No extra draw tally is needed when materializing a converged
+    # fit. On a plateau the endpoint memo keeps the draws separate.
+    assert reference.converged
+    assert sum(draws for draws, _ in passes) == 2*reference.iterations
+    if flat:
+        assert not any(draws and details for draws, details in passes)
     assert fit.converged == reference.converged
-    for name in ("frequency", "draws", "sample_log_likelihood", "row_loss"):
+    for name in ("frequency", "draws", "sample_log_likelihood", "row_loss", "bit_odds"):
         _check(getattr(fit, name), getattr(reference, name))
+
+
+@pytest.mark.parametrize("n,mass", [(4, 0.), (_LANES+3, .015)])
+@pytest.mark.parametrize("limit", [2, 128])
+def test_last_frequency_draws_and_details_describe_the_same_iterate(monkeypatch, n, mass, limit):
+    from haploom import local_copy
+
+    # The words agree at all observed sites. The named draws thus
+    # divide in proportion to the current frequencies. A half count
+    # each shrinks the initial offset by approximately 1/(2N+1) per
+    # step. The second pass collects details before convergence.
+    panel = np.array([[0, 1, 0], [0, 1, 1]], dtype=np.int8)
+    gl = np.log(np.tile([[.9, .5, .1], [.1, .5, .9], [1., 1., 1.]], (n, 1, 1)))
+    depth = np.tile([2, 2, 0], (n, 1))
+    block = LocalBlock(gl, np.full_like(gl, 1/3), depth > 0, np.array([.0002, .0003]), depth=depth)
+    change = 2.e-7 * (2*n+1)
+    frequency = np.array([.5 + change, .5 - change])
+    if mass:
+        # The smallest prior is the unnamed copy. Both sample
+        # vectors have headroom for ordinary probability arithmetic.
+        assert np.all(block.copying[-1] + 8*np.log(mass) > 0.)
+    passes = []
+    run = local_copy._run_slice
+
+    def record(*args):
+        if args[-1] == 0:
+            passes.append((bool(args[4].size), bool(args[5][12].size)))
+        run(*args)
+
+    monkeypatch.setattr(local_copy, "_run_slice", record)
+    monkeypatch.setattr(local_copy, "_STEPS", limit)
+    fit = fit_frequency(block, panel, mass, frequency=frequency, separation=True)
+    assert passes[1] == (True, True)
+    assert fit.converged == (limit > 2)
+    exact = copying(block, panel, fit.frequency, mass, separation=True)
+    for field in ("draws", "sample_log_likelihood", "row_loss", "retained_depth", "bit_odds"):
+        _check(getattr(fit, field), getattr(exact, field))
+
+
+def test_one_named_word_collects_evidence_at_its_fixed_frequency():
+    # Positive map intervals and an unassigned state still leave the
+    # conditional frequency of the single named row fixed at one.
+    block, panel = _data()
+    fit = fit_frequency(block, panel[:1], .15, details=True, separation=True)
+    fixed = copying(block, panel[:1], [1.], .15, details=True, separation=True)
+    assert fit.iterations == 1 and fit.converged
+    for field in ("draws", "sample_log_likelihood", "row_loss", "log_odds", "unknown_probability"):
+        _check(getattr(fit, field), getattr(fixed, field))
 
 
 def test_long_plateau_is_log_only_and_remains_finite_after_reversal():
@@ -938,3 +996,21 @@ def test_plateau_deletion_preserves_a_tiny_but_nonzero_competing_pair():
         assert np.all(result.loss[:, 0, 0] < -1000.)
         _check(result.loss, reference.loss)
         _check(result.copies, reference.copies)
+
+@pytest.mark.parametrize("mass", [.2, 0.])
+def test_single_survivor_at_depths_beyond_the_normal_range(mass):
+    from haploom.emissions import cell_log_likelihood
+
+    # At balanced depths, either survivor emits the same homozygote
+    # likelihood h relative to a heterozygote. Only the absent pair
+    # draws from the uniform dosage background.
+    depth = np.array([400, 584, 586, 1000, 10000])
+    ad = np.repeat(depth[:, None, None]//2, 2, axis=2).astype(np.int32)
+    gl = cell_log_likelihood(ad)
+    block = LocalBlock(gl, np.full_like(gl, 1/3), np.ones(gl.shape[:2], bool), np.empty(0))
+    h = .5 * depth * log(.02*.98/.25)
+    heterozygote = .5*(1.-mass**2) + mass**2/3
+    expected = h - np.log(heterozygote + (1.-heterozygote)*np.exp(h))
+    result = copying(block, [[0], [1]], [.5, .5], mass, details=True)
+    _check(result.library_loss[:, 0], expected)
+    _check(result.log_likelihood, copying(block, [[0], [1]], [.5, .5], mass).log_likelihood)

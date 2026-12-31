@@ -354,6 +354,10 @@ def prepare_block(block: LocalBlock, *, swapped=None):
             rho[:, 1:] = rho[:, :0:-1]
     block = replace(block, log_gl=gl[rows, ::step], background=bg[rows, ::step],
                     observed=observed[rows, ::step], gaps=np.ascontiguousarray(block.gaps[::step]),
-                    heterozygote_skew=None if skew is None else skew[rows, ::step], persistence=rho)
+                    heterozygote_skew=None if skew is None else skew[rows, ::step], persistence=rho,
+                    depth=None if block.depth is None else block.depth[rows, ::step],
+                    depth_weight=None if block.depth_weight is None else
+                    np.ascontiguousarray(block.depth_weight[rows, ::step]),
+                    molecules=None if block.molecules is None else block.molecules.subset(rows, step))
     return block, Presentation(rows, sites, flip[sites], balanced[sites],
                                unoriented[sites], block.observed.any(axis=1))

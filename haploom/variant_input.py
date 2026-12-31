@@ -141,7 +141,7 @@ def indexed_layout(path, lengths, size, parts):
     """
     from pysam import VariantFile
 
-    weights, anchors = {}, {}
+    weights, anchors, records = {}, {}, {}
     # The low 16 bits of a virtual offset are the position within a
     # BGZF block. At most one sample per planned cut across the file.
     stride = ((size << 16) + parts - 1) // parts
@@ -163,6 +163,10 @@ def indexed_layout(path, lengths, size, parts):
                     start, stop = struct.unpack("<QQ", index.read(16))
                     if key == limit + 1 and j == 0:  # Metadata bin, whole reference extent.
                         weights[name] = stop - start
+                    elif key == limit + 1 and j == 1:
+                        # The second metadata pair counts mapped and
+                        # unmapped records. It contains no file offsets.
+                        records[name] = start + stop
                     if leaf <= key < limit and name in lengths:
                         base = (key - leaf) << shift
                         for cut in range((start // stride + 1) * stride, stop + 1, stride):
@@ -171,7 +175,7 @@ def indexed_layout(path, lengths, size, parts):
                                 points.append(bp)
             if points:
                 anchors[name] = sorted(points)
-    return weights, anchors
+    return weights, anchors, records
 
 
 def _outgrows_csi(path, threads):
@@ -262,7 +266,7 @@ def freeze_variants(path, directory, threads):
 def indexed_bounds(path, lengths, *, allow_empty=False):
     """Find inclusive scheduling bounds without changing declared lengths.
 
-    Frozen packages may include empty contigs. Give each its declared span
+    A header or package may include empty contigs. Give each its declared span
     or one scheduling position if unknown. Probe every populated contig
     past its declaration, doubling the bound up to the coordinate limit.
     A contig with an accurate length usually needs just two probes. Reuse a

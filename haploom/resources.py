@@ -5,15 +5,16 @@ import os
 import re
 import resource
 import shutil
-from collections import deque
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from collections import OrderedDict, deque
+from concurrent.futures import CancelledError, ProcessPoolExecutor, ThreadPoolExecutor, wait
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import count
 from numbers import Integral, Real
 from pathlib import Path
-from queue import Empty, SimpleQueue
+from tempfile import TemporaryDirectory, gettempdir
 from threading import Condition, get_native_id
 from time import monotonic, thread_time
 
@@ -24,6 +25,30 @@ _SHUTDOWN_S = 2.
 
 class LargerDraw(MemoryError):
     """The realized chromosome needs a higher reservation before retry."""
+
+
+def _map_ranges(kernel, count, threads, work, *, pool=None):
+    """Run independent slices within a caller's existing thread grant.
+
+    The caller owns one slice. Dispatch the first cold call alone, so
+    workers never have to coordinate compilation. Reuse an outer pool
+    over dependent waves and collect all results before advancing.
+    """
+    width = min(count, threads)
+    if width <= 1:
+        return (work(0, count),)
+
+    def lane(i):
+        return work(i * count // width, (i + 1) * count // width)
+
+    with ThreadPoolExecutor(width-1) if pool is None else nullcontext(pool) as workers:
+        cold = not kernel.signatures
+        if cold:
+            first = lane(0)
+        others = [workers.submit(lane, i) for i in range(1, width)]
+        if not cold:
+            first = lane(0)
+        return first, *(job.result() for job in others)
 
 
 def _positive(name, value):
@@ -280,6 +305,7 @@ class NodeBudget:
     def __init__(self, cpus, memory_bytes, *, resident_bytes, pending_bytes=None, available_bytes=None,
                  monitor_processes=False, scratch=None, stall_timeout_s=None):
         self.scratch = Path("/dev/shm") if scratch is None else Path(scratch).expanduser().resolve()
+        self._auto_scratch = scratch is None
         if scratch is not None and (not self.scratch.is_dir() or not os.access(self.scratch, os.W_OK | os.X_OK)):
             raise ValueError(f"need a writable scratch directory: {self.scratch}")
         if stall_timeout_s is not None:
@@ -309,6 +335,7 @@ class NodeBudget:
         self._transfers = {}
         self.monitor_cpu_seconds = self._next_sample = 0.
         self._headroom = 0
+        self._resident_floor = self._resident_active = self._returned = 0
         self._empty = self._after_drain = 0
         self._change = Condition()
         self._order = count()
@@ -331,7 +358,10 @@ class NodeBudget:
         Measured Linux headroom excludes resident pages. Only charge the
         part of the runtime reserve which has not yet been allocated.
         """
-        reserve = 384 << 20
+        # A second command in this interpreter can inherit a much
+        # larger resident runtime. Admission cannot wait for its own
+        # baseline to drain. Children remain dynamic pressure.
+        reserve = max(384 << 20, _process_bytes(os.getpid()))
         budget = cls(cpus, resolve_memory(memory_limit), resident_bytes=reserve,
                      monitor_processes=True, scratch=scratch, stall_timeout_s=stall_timeout_s)
         budget._application = True
@@ -399,30 +429,53 @@ class NodeBudget:
             return self._progress_count, max(0., monotonic() - self._last_progress)
 
     @contextmanager
-    def mapped_files(self, directory, *, reserve=0):
-        """Claim space before a transfer and track its blocks through unmap.
+    def mapped_files(self, directory=None, *, reserve=0, maximum=None):
+        """Grant a scratch directory and its byte ceiling before a transfer.
 
-        Pending writes and the filesystem's own free-space figure must not
-        both spend the same bytes. Inspect growing files before reading free
-        space, so a concurrent write can only make the estimate conservative.
+        Fixed transfers request their exact size. A chromosome team
+        can use any amount from its largest job to its working limit.
+        Outstanding claims include blocks not written yet. Check those
+        first, so writes during the free-space sample are conservative.
         """
-        with self._change:
-            pending = sum(max(0, size - self._allocated(path))
-                          for path, size in self._transfers.items() if reserve and size)
-            admitted = not reserve or reserve + pending <= shutil.disk_usage(self.scratch).free
-            if admitted:
-                self._transfers[directory] = reserve
-                self._next_sample = 0.
-        try:
-            yield admitted
-        finally:
-            if admitted:
-                with self._change:
-                    del self._transfers[directory]
+        with ExitStack() as stack:
+            with self._change:
+                # An explicit path is binding. With automatic scratch
+                # keep the same mapped workers on a small /dev/shm by
+                # considering the system temporary volume as well.
+                if directory is not None:
+                    directory = Path(directory)
+                roots = [directory if directory is not None else self.scratch]
+                if self._auto_scratch and directory is None:
+                    roots.append(Path(gettempdir()))
+                admitted = False
+                for root in roots:
+                    if not os.access(root, os.W_OK | os.X_OK):
+                        continue
+                    amount = reserve if maximum is None else maximum
+                    if amount:
+                        device = root.stat().st_dev
+                        pending = sum(max(0, size - self._allocated(path))
+                                      for path, size in self._transfers.items()
+                                      if size and path.stat().st_dev == device)
+                        amount = min(amount, shutil.disk_usage(root).free - pending)
+                    if amount >= reserve:
+                        admitted = True
+                        break
+                if admitted:
+                    if directory is None:
+                        directory = Path(stack.enter_context(TemporaryDirectory(dir=root)))
+                    self._transfers[directory] = amount
                     self._next_sample = 0.
-                    if not self._transfers:
-                        self.scratch_bytes = 0
-                    self._change.notify_all()
+            try:
+                yield (directory, amount) if admitted else None
+            finally:
+                if admitted:
+                    with self._change:
+                        del self._transfers[directory]
+                        self._next_sample = 0.
+                        if not self._transfers:
+                            self.scratch_bytes = 0
+                        self._change.notify_all()
 
     @staticmethod
     def _allocated(directory):
@@ -434,6 +487,18 @@ class NodeBudget:
                 except FileNotFoundError:
                     pass  # The owner completed the transfer during the scan.
         return total
+
+    def _return_memory(self, active, parked=0):
+        """Retire overlap under the grant lock, including exceptional exits.
+
+        A just-released buffer can stay in the allocator or a traceback.
+        Its measured pages cannot cover another claim. A buffer that came
+        and went between samples can also explain a later increase in PSS.
+        """
+        if self._monitor_processes:
+            spent = min(active, self._resident_active)
+            self._resident_active -= spent
+            self._returned += active - spent + parked
 
     def _measure(self):
         free = _headroom(self._limits)
@@ -450,14 +515,32 @@ class NodeBudget:
                     runtime = _process_bytes(os.getpid()) - sum(c.held for c in self._calls)
                     pending = max(0, self.resident_bytes - runtime)
                     self._pending = pending if unloaded else min(self._pending, pending)
-                self.process_bytes = _tree_bytes()
+                measured = _tree_bytes()
+                increase = max(0, measured - self.process_bytes - self._returned)
+                self._returned = 0
+                self.process_bytes = measured
+                # The tree and Linux headroom already include touched
+                # workspace. Bound this overlap by the live claim and
+                # the growth beyond the unreserved footprint. Leave all
+                # parked data and scratch outside the credit. A new peak
+                # in the runtime floor persists until the grant drains.
+                held = sum(c.held for c in self._calls)
+                parked = sum(c.parked for c in self._calls)
+                background = max(self.resident_bytes - self._pending, self.process_bytes - held)
+                self._resident_floor = background if unloaded else max(background, self._resident_floor)
+                # Unchanged resident pages never regain expired credit.
+                visible = max(0, measured - self._resident_floor - parked)
+                self._resident_active = min(visible, self._resident_active + increase)
                 self.scratch_bytes = sum(self._allocated(d) for d in self._transfers)
                 cost = thread_time() - start
                 self.monitor_cpu_seconds += cost
                 self.monitor_samples += 1
                 # Up to four checks/s, at most ~5% of one CPU on large trees.
                 self._next_sample = monotonic() + max(.25, 19 * cost)
+            # Admission subtracts every active reservation exactly once.
+            # Credit only the part observed in this same memory sample.
             free = min(free, self.memory_bytes - self.process_bytes - self.scratch_bytes)
+            free += self._resident_active
         free -= self._pending
         # Linux already counts our active and parked pages. An older
         # request might fit after those allocations drain. Use the last
@@ -469,11 +552,291 @@ class NodeBudget:
             ceiling = int(self._probe())
             free = min(free, ceiling)
             self._after_drain = min(self._after_drain, ceiling)
-        self._headroom = max(0, free - sum(c.starting for c in self._calls))
+        starting = sum(c.starting for c in self._calls)
+        self._headroom = max(0, free - starting)
+        self._after_drain = max(0, self._after_drain - starting)
         return self._headroom
 
 
-def _ordered(pool, client, work, items, scratch, *, owner_bytes=None):
+class _Slots:
+    def pause(self, deadline):
+        return max(0., min(.1, self.timeout/4, deadline-monotonic()))
+
+    def drain(self, futures, error=None):
+        """Keep the reader and its leases until running siblings have exited.
+
+        A capacity replan needs every reply. On failure or early close,
+        cancel unstarted work and keep the original exception.
+        """
+        pending = [f for f in futures if not f.done() and not (error is not None and f.cancel())]
+        if pending and wait(pending, timeout=self.timeout if error is None else _SHUTDOWN_S).not_done:
+            message = "worker still active, discard this process"
+            if error is None:
+                failure = TimeoutError(message)
+                self.abandon(failure)
+                raise failure
+            error.add_note(message)
+            self.abandon(error)
+
+
+class _RemoteSlots(_Slots):
+    """The worker requests phases. Only the owner admits CPUs and memory."""
+
+    def __init__(self, pipe, maximum, timeout, room):
+        self.pipe, self.maximum, self.timeout = pipe, maximum, timeout
+        self.limit, self.held = room, 0
+
+    def room_after_drain(self):
+        self.pipe.send("room")
+        return self.pipe.recv()
+
+    def progress(self):
+        self.pipe.send("progress")
+
+    def abandon(self, error):
+        self.pipe.send(error)
+
+    @contextmanager
+    def setup(self, width=1, *, workspace=0, extra_slot_bytes=0):
+        self.pipe.send((width, workspace, extra_slot_bytes))
+        slots = self.pipe.recv()
+        try:
+            yield slots
+        finally:
+            self.pipe.send(None)
+
+    def expand(self, width, extra_slot_bytes):
+        return self.setup(width, workspace=None, extra_slot_bytes=extra_slot_bytes)
+
+
+def _work_in_process(pipe, parameters, fn, args):
+    with pipe:
+        pipe.send(os.getpid())
+        return fn(_RemoteSlots(pipe, *parameters), *args)
+
+
+def _delegate(pool, owner, client, fn, *args):
+    """Lend a process this client's grant without replicating the ledger.
+
+    Each request enters an ordinary setup or expansion on the owning
+    thread. Leases span the whole calculation and ordered reduction.
+    A failed process wakes the owner via its future. Unwinding closes
+    nested leases before the enclosing workload retires.
+    """
+    from multiprocessing import Pipe
+
+    def receive():
+        until = monotonic() + client.timeout
+        while not job.done():
+            if parent.poll(client.pause(until)):
+                return parent.recv()
+            if monotonic() >= until:
+                raise TimeoutError("worker made no progress")
+        job.result()
+        return None
+
+    def serve():
+        while (request := receive()) is not None:
+            if request == "room":
+                parent.send(client.room_after_drain())
+            elif request == "progress":
+                client.progress()
+            elif isinstance(request, BaseException):
+                # The failing child still owns work. Unwind the process
+                # team with the same error as in the thread executor.
+                raise request
+            else:
+                width, workspace, scratch = request
+                lease = (client.expand(width, scratch) if workspace is None else
+                         client.setup(width, workspace=workspace, extra_slot_bytes=scratch))
+                with lease as slots:
+                    parent.send(slots)
+                    serve()
+
+    parameters = client.maximum, client.timeout, client.limit - client.held
+    parent, remote = Pipe()
+    with parent, remote:
+        with client.setup():
+            job = pool.submit(_work_in_process, remote, parameters, fn, args)
+            owner.worker_ready(receive())
+        serve()
+        return job.result()
+
+
+def _format_packet(encode, item):
+    return os.getpid(), encode(item)
+
+
+@contextmanager
+def _formatters(client, width, scratch, *, shared=None):
+    """Borrow report workers only under the current chromosome's grant.
+
+    A delegated fit returns its process before publishing. The shared
+    pool therefore always has a runnable worker, even if every other
+    process is still fitting. Never nest a second process team.
+    """
+    import multiprocessing as mp
+    from functools import partial
+
+    with ExitStack() as life:
+        owner = client
+        width = min(client.maximum, width)
+        if shared is not None:
+            pool, owner, lanes = shared
+            width = min(width, lanes)
+            if width >= 2 and client.reserve(scratch):
+                life.callback(client.retired, scratch)
+            else:
+                width = 0
+        elif width >= 2:
+            runtime = 192 << 20
+            with client.file_capacity() as free:
+                width = min(width, max(0, free-10)//2)
+                while width >= 2 and not client.reserve_pool(width, runtime, 0, shared=scratch):
+                    width //= 2
+            if width >= 2:
+                life.callback(client.retired, width*runtime + scratch)
+                life.callback(setattr, client, "starting", 0)
+                pool = life.enter_context(_workers(client, ProcessPoolExecutor(
+                    width, mp_context=mp.get_context("forkserver"), initializer=os.sched_setaffinity,
+                    initargs=(0, os.sched_getaffinity(0)))))
+        client.clear_request()
+        if width < 2:
+            yield None
+            return
+
+        def distribute(encode, items):
+            work = partial(_format_packet, encode)
+            for pid, text in _ordered(pool, client, work, items, scratch, owner_bytes=scratch, window=width):
+                owner.worker_ready(pid)
+                yield text
+
+        yield distribute
+
+
+_active_tile = ContextVar("active_tile")
+
+
+class _Replies:
+    """Observe failures on completion and optionally deliver in input order.
+
+    A submitted task that already owns a slot has a private clock. Only
+    that task can move its deadline. An outer queue of chromosomes also
+    includes work awaiting admission, supervised by the node's progress.
+    """
+
+    def __init__(self, client, *, timed=False, name="ordered"):
+        self.client, self.timed, self.name = client, timed, name
+        self.changed = Condition()
+        self.live = OrderedDict()
+        self.done = deque()
+        self.ready = set()
+        self.expired = self.pulse = self.stopped = False
+        self.failure = None
+
+    def submit(self, pool, work, *items, tiled=False, report=False):
+        key = object()
+        with self.changed:
+            if self.timed:
+                self._delay()
+                self.live[key] = monotonic() + self.client.timeout
+
+        def advance():
+            with self.changed:
+                if self.stopped:
+                    raise CancelledError()
+                now = monotonic()
+                if now >= self.live[key]:
+                    raise TimeoutError(f"{self.name} task made no progress")
+                self.live[key] = now + self.client.timeout
+                self.live.move_to_end(key)
+                # Coalesce tile progress. Only the owner writes to a
+                # delegated process's pipe or takes the node lock.
+                self.pulse = True
+                if report:
+                    self.changed.notify()
+
+        def complete(future):
+            with self.changed:
+                if self.timed and monotonic() >= self.live.pop(key):
+                    self.expired = True
+                if self.failure is None and not future.cancelled() and future.exception() is not None:
+                    self.failure = future
+                self.done.append(future)
+                self.changed.notify()
+
+        if tiled:
+            future = pool.submit(_run_tile, advance, work, *items)
+        elif report:
+            future = pool.submit(work, *items, advance)
+        else:
+            future = pool.submit(work, *items)
+        future.add_done_callback(complete)
+        return future
+
+    def _delay(self, *, ready=False):
+        # A cached head, a stream of solver ticks or a new submission
+        # cannot conceal a completed error or a silent active sibling.
+        if self.failure is not None:
+            self.failure.result()
+        if self.timed:
+            until = next(iter(self.live.values()), math.inf)
+        else:
+            until = self.client.node._last_progress + self.client.timeout
+        delay = self.client.pause(until)
+        if self.expired or (not delay and (self.timed or not self.done and not ready)):
+            raise TimeoutError(f"{self.name} task made no progress")
+        return delay
+
+    def receive(self):
+        while True:
+            with self.changed:
+                delay = self._delay()
+                if self.done:
+                    return self.done.popleft()
+                if not self.pulse:
+                    self.changed.wait(delay)
+                    continue
+                self.pulse = False
+            self.client.progress()
+
+    def result(self, head):
+        while head not in self.ready:
+            finished = self.receive()
+            self.ready.add(finished)
+        with self.changed:
+            self._delay(ready=True)
+            self.ready.remove(head)
+        return head.result()
+
+    def drain(self, pending, error):
+        # Stop just this wave before waiting for cooperating siblings.
+        # Closing an iterator must not cancel the enclosing chromosome.
+        with self.changed:
+            self.stopped = True
+        self.client.drain(pending, error)
+
+
+def _run_tile(advance, work, item):
+    token = _active_tile.set(advance)
+    try:
+        return work(item)
+    finally:
+        _active_tile.reset(token)
+
+
+def _within(work, items, *, scratch):
+    """Subdivide within a reserved worker without re-entering its pool."""
+    advance = _active_tile.get()
+    for item in items:
+        yield work(item)
+        advance()
+
+
+_within.workers = 1
+
+
+def _ordered(pool, client, work, items, scratch, *, owner_bytes=None, window=None, tiled=False):
     """Charge a slot before advancing inputs and through ordered reduction.
 
     An existing owner lends its first slot to the team. While every slot
@@ -486,14 +849,15 @@ def _ordered(pool, client, work, items, scratch, *, owner_bytes=None):
     if scratch > room:
         raise MemoryError(f"need {scratch} bytes for one task, have {room}")
     jobs, pending = iter(items), deque()
+    width = client.maximum if window is None else min(window, client.maximum)
     deadline = monotonic() + client.timeout
     borrowed = 0
     exhausted = False
-    done, ready = SimpleQueue(), set()
+    replies = _Replies(client, timed=True)
     try:
         while not exhausted or pending:
             client.check()
-            while not exhausted and len(pending) < client.maximum:
+            while not exhausted and len(pending) < width:
                 borrow = not owner or bool(pending)
                 if borrow:
                     if not client.take(scratch):
@@ -506,40 +870,24 @@ def _ordered(pool, client, work, items, scratch, *, owner_bytes=None):
                         borrowed -= 1
                     exhausted = True
                     break
-                future = pool.submit(work, task)
-                pending.append((future, monotonic() + client.timeout))
-                future.add_done_callback(done.put)
+                future = replies.submit(pool, work, task, tiled=tiled)
+                pending.append(future)
                 del task, future
             if pending:
                 client.clear_request()
-                head, until = pending[0]
-                # Notice errors on later tiles immediately. Hold each reply
-                # under its lease until the ordered consumer has used it.
-                while head not in ready:
-                    try:
-                        finished = done.get(timeout=client.pause(until))
-                    except Empty:
-                        if monotonic() >= until:
-                            raise TimeoutError("ordered task made no progress") from None
-                        continue
-                    finished.result()
-                    ready.add(finished)
-                    del finished
-                ready.remove(head)
-                yield head.result()
+                yield replies.result(pending[0])
                 pending.popleft()
-                del head
                 if borrowed:
                     client.release(scratch)
                     borrowed -= 1
                 else:
-                    client.node.record_progress()
+                    client.progress()
                 deadline = monotonic() + client.timeout
             elif not exhausted:
                 client.wait_for_slot(deadline)
     except BaseException as error:
         client.clear_request()
-        client.drain((f for f, _ in pending), error)
+        replies.drain(pending, error)
         raise
     finally:
         for _ in range(borrowed):
@@ -589,34 +937,55 @@ def _workers(client, pool):
         raise
 
 
+# A nested calculation may borrow different slots under the same
+# initialization lock. An unrelated thread sharing the node cannot
+# prolong that lock's deadline.
+_owner = ContextVar("haploom_owner", default=None)
+
+
 @contextmanager
-def _workload(budget, cpus, limit, timeout_s, *, cancelled=None):
+def _workload(budget, cpus, limit, timeout_s, *, cancelled=None, group=None):
     if not isinstance(timeout_s, Real) or isinstance(timeout_s, bool) or not 0 < timeout_s < math.inf:
         raise ValueError("timeout_s must be positive and finite")
     if budget is None:
         budget = NodeBudget(cpus, limit, resident_bytes=0)
     client = _Client(budget, min(budget.cpus, resolve_cpus(cpus)), min(limit, budget.capacity),
                      float(timeout_s), cancelled)
+    parent = _owner.get()
+    if parent is not None and parent.node is budget:
+        client.pulse = parent.pulse
     with budget._change:
+        client.group = group
         budget._calls.add(client)
+    token = _owner.set(client)
     try:
         yield client
     finally:
+        _owner.reset(token)
         with budget._change:
+            budget._return_memory(client.active, client.parked)
             budget._calls.remove(client)
             budget._change.notify_all()
 
 
-class _Client:
+class _Client(_Slots):
     """One producer. Its reservations include inactive simulation processes."""
 
     def __init__(self, node, maximum, limit, timeout, cancelled):
         self.node, self.maximum, self.limit, self.timeout = node, maximum, limit, timeout
         self.cancelled = cancelled
+        self.pulse = None
+        self.extending = False
         self.cpus = self.held = self.parked = self.active = self.starting = self.workspace = 0
-        self.waiting = self.short = self.needs_space = self.publishing = False
+        self.waiting = self.short = self.needs_space = False
+        self.writers = None
         self.turn = math.inf
         self.demand = None
+
+    def progress(self):
+        self.node.record_progress()
+        if self.pulse is not None:
+            self.pulse()
 
     def fail(self, error):
         """Keep the first failure for all participants in just this invocation."""
@@ -635,7 +1004,7 @@ class _Client:
     def pause(self, deadline):
         """Bound the time until we can observe cancellation or a new heartbeat."""
         self.check()
-        return max(0., min(.1, self.timeout/4, deadline-monotonic()))
+        return super().pause(deadline)
 
     def result(self, future, *, progress=None):
         deadline = monotonic() + self.timeout
@@ -651,20 +1020,6 @@ class _Client:
                 continue  # A timeout from the work itself is re-raised below.
         return future.result()
 
-    def drain(self, futures, error=None):
-        """Keep the reader and its leases until running siblings have exited.
-
-        A capacity replan needs every reply. On failure or early close,
-        cancel unstarted work and keep the original exception.
-        """
-        pending = [f for f in futures if not f.done() and not (error is not None and f.cancel())]
-        if pending and wait(pending, timeout=self.timeout if error is None else _SHUTDOWN_S).not_done:
-            self.abandon()
-            message = "worker still active, discard this process"
-            if error is None:
-                raise TimeoutError(message)
-            error.add_note(message)
-
     def clear_request(self):
         """Stop competing for an extra slot after fixing a team's width."""
         with self.node._change:
@@ -673,25 +1028,26 @@ class _Client:
             self.demand = None
             self.node._change.notify_all()
 
+    def _fits(self, headroom, capacity):
+        if self.demand is None:
+            return self.waiting
+        spike, extra = self.demand
+        return spike <= headroom and extra <= min(capacity, self.limit-self.held)
+
     def _before_turn(self, other, headroom, capacity):
         """Number of equal slots the requester can take before I go first."""
-        if self is other or (not self.waiting and self.cpus):
+        if self is other:
             return math.inf
         # Allow the owner of a parked product to take a slot to drain it.
         if self.needs_space and other.parked and not other.cpus:
             return math.inf
-        if self.demand is None:
-            if not self.waiting:
-                return math.inf
-        else:
-            spike, extra = self.demand
-            if spike > headroom or extra > capacity:
-                return math.inf
+        if not self._fits(headroom, capacity):
+            return math.inf
         # Prefer the smaller team. Its earlier request wins at equal size.
         return max(0, self.cpus - other.cpus + int(self.turn >= other.turn))
 
     def _take_once(self, size=0, *, reuse=False, choose=None, local=None, retiring=False, optional=0, park=None,
-                   width=1):
+                   width=1, peak=0):
         node = self.node
         with node._change:
             self.check()
@@ -699,16 +1055,21 @@ class _Client:
                 raise RuntimeError("worker shutdown failed, discard this process")
             used = node.snapshot()
             self.short = self.needs_space = False
-            self.demand = None if choose is not None else (0 if retiring else max(1, size), 0 if reuse else size)
+            need = size if choose is None else choose.minimum
+            # A retained product must leave room for its largest step.
+            # Carry that requirement in its queue entry as well as its
+            # admission test, even if a peer parks between two polls.
+            floor = min(self.limit, park + peak) if peak else 0
+            self.demand = (0 if retiring else max(1, need), 0 if reuse else max(need, floor))
             # Prefer the smaller waiting team. At equal widths, let a
             # waiting caller go first even when one CPU is shared.
             if self.turn == math.inf:
                 self.turn = next(node._order)
-            # Reserving memory for later work does not start a CPU job.
-            # Apply the same queue priority and headroom checks below.
-            if park is None and used.cpus >= node.cpus:
-                self.waiting = True
-                return None, False
+            if park is None:
+                width = min(width, self.maximum-self.cpus)
+                if width <= 0 or used.cpus >= node.cpus:
+                    self.waiting = True
+                    return None, False
             # A parked process keeps its planned bytes. Charge only its
             # possible new spike on reuse. Preparation needs positive
             # headroom after the joint reserve for all pending conversions.
@@ -718,9 +1079,22 @@ class _Client:
             # Neither parked inputs nor a fit's workspace is returned
             # when sample batches drain. A feasible waiter still goes first.
             fixed = sum(c.workspace for c in node._calls)
-            after_drain = self.room_after_drain() - fixed
-            turn = min(c._before_turn(self, node._after_drain-fixed, after_drain) for c in node._calls)
-            self.waiting = turn == 0
+            capacity = self.room_after_drain()
+            after_drain = capacity - fixed
+            # At most the outstanding work can return. Under new
+            # pressure an idle measurement from before the first fit
+            # must not keep a chain of blocked peers ahead of its owner.
+            # The measurement has already credited resident active
+            # pages. Only unsampled, transient memory can return more.
+            transient = used.active_bytes - fixed
+            uncredited = max(0, used.active_bytes - node._resident_active)
+            live = min(node._after_drain, headroom + min(transient, uncredited)) - fixed
+            turn = min(c._before_turn(self, live, after_drain) for c in node._calls)
+            # Extending the result of an admitted job takes no new
+            # CPU. Waiting for a peer here can strand the current slot.
+            # Setup reservations still queue and all bytes still count.
+            extending = self.cpus and park == size
+            self.waiting = turn == 0 and not extending
             if self.waiting:
                 return None, False
             room = free if reuse else min(free, self.limit - self.held, spare)
@@ -729,7 +1103,8 @@ class _Client:
             if choose is None:
                 # Joining finished workers returns their parked memory.
                 # Their CPU turns must not depend on that memory being free.
-                job = True if (room >= size and free > 0) or (retiring and size == 0) else None
+                fits = room >= size and free > 0 and floor <= capacity
+                job = True if fits or (retiring and size == 0) else None
             else:
                 job = choose.take(room)
                 if job is not None:
@@ -739,10 +1114,12 @@ class _Client:
                 # A peer can give back parked memory. Do not ask it to
                 # retire workers for a limit private to this call.
                 need = size if choose is None else choose.minimum
-                spike = max(1, need)  # Setup needs positive room even with zero extra planned bytes.
-                if (local is None or local >= need) and spike <= node._after_drain:
-                    self.demand = spike, 0 if reuse else need
-                    self.needs_space = headroom < spike or (not reuse and spare < need)
+                spike = max(1, need)
+                if (local is None or local >= need + self.active) and (reuse or need <= self.limit-self.held):
+                    self.demand = spike, 0 if reuse else max(need, floor)
+                    self.needs_space = floor > capacity or headroom < spike or (not reuse and spare < need)
+                else:
+                    self.demand = None
                 return None, bool(node._evictors)
             # A reusable buffer can take only slack in this same grant.
             # It must never strand a fit waiting for its mandatory data.
@@ -773,36 +1150,51 @@ class _Client:
             return job, False
 
     def take(self, size=0, *, reuse=False, choose=None, local=None, retiring=False, optional=0, park=None,
-             width=1):
+             width=1, peak=0):
         """Admit a batch, expand a uniform team, or park retained bytes."""
         job, try_evict = self._take_once(size, reuse=reuse, choose=choose, local=local,
-                                         retiring=retiring, optional=optional, park=park, width=width)
+                                         retiring=retiring, optional=optional, park=park, width=width, peak=peak)
         if job is None and try_evict and self.node.evict_caches() > 0:
             job, _ = self._take_once(size, reuse=reuse, choose=choose, local=local,
-                                     retiring=retiring, optional=optional, park=park, width=width)
+                                     retiring=retiring, optional=optional, park=park, width=width, peak=peak)
         return job
 
-    def borrow_idle(self, size):
-        """Lend one slot to an already running worker until its reply.
-
-        Optional help never queues, displaces a waiting caller or
-        evicts a cache. Charge through the same admission as a new job.
-        The caller returns the loan with release after the worker drains.
-        """
+    def has_waiter(self):
+        """Could a waiting client run if this team returned its helpers?"""
         with self.node._change:
-            if self.cpus >= self.maximum or any(c.waiting for c in self.node._calls):
+            peers = [c for c in self.node._calls if c is not self]
+            blocked = [c for c in peers if c.waiting or c.short]
+            if not blocked:
                 return False
-            try:
-                job, _ = self._take_once(size)
-                return job is not None
-            finally:
-                self.clear_request()
+            # Count parked interpreters and the actual working bytes of
+            # all other tasks, even those owned by the waiting caller.
+            capacity = self.node.capacity - self.parked - self.workspace - sum(c.held for c in peers)
+            headroom = self.node._measure() - self.workspace - sum(c.active for c in peers)
+            return any(c._fits(headroom, capacity) for c in blocked)
+
+    def _extra(self, width, size, *, retiring=False):
+        """Non-queuing probe. Leave a concurrent producer's turn intact."""
+        if width <= 0:
+            return 0
+        saved = self.turn, self.demand, self.waiting, self.short, self.needs_space
+        try:
+            self.turn = math.inf  # The loan is younger than every queued request.
+            job, _ = self._take_once(size, width=width, retiring=retiring)
+            return int(job or 0)
+        finally:
+            self.turn, self.demand, self.waiting, self.short, self.needs_space = saved
+
+    def borrow_idle(self, size, width=1):
+        """Lend available slots without displacing a feasible waiter."""
+        with self.node._change:
+            return 0 if self.has_waiter() else self._extra(width, size)
 
     def release(self, size, *, keep=False, reused=False, slots=1):
         """Return slots and their combined bytes, optionally retaining a parked reservation."""
         with self.node._change:
             self.cpus -= slots
             self.active -= size
+            self.node._return_memory(size)
             if not reused:
                 if keep:
                     self.parked += size
@@ -810,6 +1202,8 @@ class _Client:
                     self.held -= size
             self.node._touch_progress_locked()
             self.node._change.notify_all()
+        if self.pulse is not None:
+            self.pulse()
 
     def reserve(self, size, workspace=0, *, peak=0):
         """Leave space for the next work unit and any larger data-dependent peak.
@@ -817,13 +1211,38 @@ class _Client:
         The peak bounds contention with other parked products. Actual
         assignments still have to pass live memory and CPU checks.
         """
+        return self.take(size + workspace, park=size, peak=peak) is not None
+
+    def extend_result(self, size):
+        """Grow an admitted result after its borrowed workspace drains.
+
+        Other running computations can release transient buffers. Never
+        wait for an equally blocked publisher or for our own workspace.
+        """
+        deadline = monotonic() + self.timeout
         with self.node._change:
-            if peak and self.room_after_drain() < min(self.limit, size + peak):
-                return False
-            return self.take(size + workspace, park=size) is not None
+            self.extending = True
+        try:
+            while True:
+                with self.node._change:
+                    peers = any(c is not self and c.active and not c.extending for c in self.node._calls)
+                    can_wait = peers and size <= self.limit-self.held
+                    if not can_wait:
+                        # A terminal refusal must use current residency,
+                        # not a sample taken before the last lane drained.
+                        self.node._next_sample = 0.
+                if self.reserve(size):
+                    return
+                if not can_wait:
+                    raise MemoryError(f"need {size} more bytes to retain the result")
+                self.wait_for_slot(deadline)
+        finally:
+            with self.node._change:
+                self.extending = False
+                self.clear_request()
 
     @contextmanager
-    def file_capacity(self, *, writer=False):
+    def file_capacity(self, *, writers=None):
         """Size and open a group of handles atomically across cooperating callers."""
         with self.node._change:
             limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
@@ -836,12 +1255,14 @@ class _Client:
             # Keep room for the launch socket, temporary pipe ends, tracking,
             # HTS headers and the short-lived handles used to commit a file.
             free = max(0, limit - len(os.listdir("/proc/self/fd")) - 2 * pending - 16)
-            if writer:
+            if writers is not None:
                 # A concurrent publisher can drain. A surrounding map
                 # reservation alone cannot return any file descriptors.
-                if not free and not any(c is not self and c.publishing for c in self.node._calls):
+                if not free and not any(c is not self and c.writers for c in self.node._calls):
                     raise OSError("insufficient open file capacity for observation writer")
-                self.publishing = True
+                # The owning ExitStack clears the live mapping on close.
+                # Seeing capacity or waiting on a peer owns no handles.
+                self.writers = writers
             yield free
 
     def reserve_pool(self, count, worker_bytes, workspace, *, shared=0):
@@ -851,8 +1272,13 @@ class _Client:
         parked workers from competing calls can strand all the memory.
         """
         with self.node._change:
+            if self.cpus and self.has_waiter():
+                return False
             held = count * worker_bytes
-            if not self.reserve(held + shared, workspace):
+            # An optional team must never call user eviction hooks while
+            # holding the descriptor and admission lock. Size to live room.
+            admitted, _ = self._take_once(held + shared + workspace, park=held + shared)
+            if admitted is None:
                 return False
             self.starting = held
             self.worker_bytes = worker_bytes
@@ -899,6 +1325,7 @@ class _Client:
         with self.node._change:
             self.held -= size
             self.parked -= size
+            self.node._return_memory(0, size)
             for client in self.node._calls:
                 if client.needs_space:
                     client.needs_space = False
@@ -973,18 +1400,23 @@ class _Client:
     @contextmanager
     def expand(self, width, extra_slot_bytes, *, retiring=False):
         """Borrow available slots for independent work under an existing lease."""
-        extra = 0
-        limit = min(width, self.maximum) - 1
+        with self.node._change:
+            limit = width - 1
+            if self.group is not None:
+                # Callers awaiting their first reservation own no work.
+                jobs = 1 + sum(c is not self and c.group is self.group and bool(c.parked or c.cpus)
+                               for c in self.node._calls)
+                limit = min(limit, (self.maximum+jobs-1)//jobs - self.cpus)
+            extra = self._extra(limit, extra_slot_bytes, retiring=retiring)
         try:
-            if limit > 0:
-                extra = int(self.take(extra_slot_bytes, retiring=retiring, width=limit) or 0)
-            self.clear_request()
             yield 1 + extra
         finally:
             if extra:
                 self.release(extra * extra_slot_bytes, slots=extra)
 
-    def abandon(self):
+    def abandon(self, error=None):
         with self.node._change:
+            if error is not None and not isinstance(error, GeneratorExit):
+                self.fail(error)
             self.node._failed = True
             self.node._change.notify_all()

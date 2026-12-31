@@ -7,6 +7,15 @@ The names below are keys of the Python `options` dictionary. Dots denote nested 
 All probabilities lie in [0, 1] unless a narrower range is given. The [Haploom guide](haploom.md#generate-a-cross-and-evaluate-predictions)
 covers commands and file workflows.
 
+For TOML simulations, `--timeout-s` sets the permitted silence in seconds
+(default 600). Completed stock offspring and pedigree transmissions renew
+only their own chromosome's preparation. A slow chromosome cannot keep a
+stalled sibling alive. The same scheduling rule applies to a single CPU.
+A split output uses a temporary directory on the destination filesystem
+for the private truth and compressed BCF parts. Plan space there for those
+parts alongside the finished BCF. Shared memory holds the working arrays.
+Resume verifies each completed chromosome before reusing it.
+
 [Sources](#two-ways-to-supply-source-copies) · [Families](#stocks-founders-and-families) ·
 [Markers](#marker-selection-for-generated-material) · [Structure](#structural-variation) ·
 [Libraries](#assigning-libraries) · [Presets](#presets) ·
@@ -243,7 +252,7 @@ any other inherited settings incompatible with the new geometry.
 | --- | --- |
 | `read_length_bp=0`, `long_read_mean_bp=0` | Two zeros select independent Poisson site counts. A positive integer mate length selects paired fragments. A positive long-read mean selects contiguous reads and must be ≥500 bp. |
 | `error_rate=0.02`, `heterozygote_alt_probability=0.5` | Independent sites use ALT probabilities `e`, `p`, `1−e` for genotypes 00, 01, 11. Require 0 ≤ e < 0.5 and 0 < p < 1. Haploom also permits zero error for clean controls. Physical reads require p = 0.5. |
-| `fragment_mean_bp=375`, `fragment_sd_bp=150` | Paired insert length is normal with positive mean and nonnegative SD, rounded and clipped to 50 through max(50, ceil(mean + 6 SD) + 1) bp. One copy supplies both mates. Overlap counts once. Base errors apply to homozygous and single-copy emitters. |
+| `fragment_mean_bp=375`, `fragment_sd_bp=150` | Paired insert length is normal with positive mean and nonnegative SD, rounded and clipped to 50 through max(50, ceil(mean + 6 SD) + 1) bp. One copy supplies both mates. Overlap counts once. Each retained base can flip independently on the chosen copy, including at heterozygous sites. PCR copies inherit that result and can acquire an additional error. |
 | `long_read_length_sigma=0.9` | Natural-log SD of lognormal read length. Log mean is log(arithmetic mean) − σ²/2. Round to bp and clip from 500 through max(501, ceil(exp(log mean + 4σ)) + 1). |
 | `read_quality_mean=20`, `read_quality_sd=4` | One normal Phred Q per long read, clipped to 5–50, with mean parameter in that range. Error probability is 10 raised to −Q/10. Short-read `error_rate` has no effect here. |
 | `substitution_share=0.35` | For long-read error probability e and substitution share s, third-base and indel losses have independent probabilities 2es/3 and e(1−s)/2. The ordinary other-allele probability after survival is es/3. |
@@ -280,7 +289,9 @@ are nonnegative. Physical read windows use the integer quotient `bp // width`, a
   uniformly per molecule. It requires physical reads. There is no uniform bleed with one sample.
 - `reads.contamination_share` (0) and `reads.contamination_sample_fraction` (1) select one
   donor per affected person for all their libraries and chromosomes. Multiply the share by a
-  unit exponential draw and clip at 1. A lone sequenced person has no random donor.
+  unit exponential draw and clip at 1. A positive chance of random contamination needs
+  at least two sequenced individuals. For a lone library, name a donor explicitly or
+  set the contamination probability to zero.
 - Alternatively set `reads.contamination_samples` and `reads.contamination_shares` to aligned
   lists of distinct observed private IDs and shares in (0, 1]. Give `reads.contamination_donors`
   in matching order to allow unsequenced pedigree members. Omit that list to draw from other
@@ -336,6 +347,22 @@ These are the settings under `artefacts` when enabled.
 
 Only cells with a present ALT allele can be missed. Base errors, missing reads and missed
 variant calls are different outcomes. A reported reference block can conceal a biological ALT.
+
+## Observation labels and private records
+
+Generated REF and ALT letters use all twelve ordered pairs of distinct
+DNA bases. A dedicated stream depends only on chromosome name and marker
+ordinal. Letters are independent of inherited sequence and read errors.
+Each encoder can begin at its own ordinal. Output slicing and core count
+leave the public letters, allele depths and private REF/ALT coding intact.
+
+In a saved native simulation the private manifest uses version 2. If
+the experiment has stocks, `truth/stocks.npz` stores their parent pairs
+as signed 32-bit indices. On a verified simulation, `stock_parents(name)`
+loads only that stock. Its axes are generation, individual and parent slot.
+Each index refers to the preceding generation. The manifest binds the
+file and contains its array keys. Use the same version for recovery and
+keep the whole `truth` directory separate from inference.
 
 ## Array and coordinate limits
 

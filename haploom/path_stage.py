@@ -93,24 +93,32 @@ def _inputs(client, row, working, panels_path, local_key, n, span, progress, row
 
         def estimate(room):
             shared, scratch, longest, reuse = chromosome.workspace(
-                loaded[2], n, size, loaded[1], row_room=room if feedback else None, path_room=room,
+                loaded[2], n, size, loaded[1], row_room=room if feedback else None, path_room=room.rows,
                 partitioning=loaded[3])
             selection = local_stage._space(n, longest, room) if longest else (0, 0)
             active = shared + max(scratch, selection[0])
             work = max(tile, active + max(0, mesh-reuse))
             return fixed + work, scratch, selection, reuse + work - active
 
-        # The growth target is optional. The actual requested width is
-        # mandatory. Costs increase monotonically with room. When the
-        # target exceeds capacity, admit the largest affordable width
-        # or let setup reject the minimum before starting any work.
-        minimum = max(widest+1, progress.required_rows)
-        rows = max(minimum, rows)
-        work, scratch, selection, available = estimate(rows)
-        if work + base > client.limit and rows > minimum:
-            rows = minimum + bisect_right(range(minimum+1, rows), client.limit-base,
-                                           key=lambda k: estimate(k)[0])
-            work, scratch, selection, available = estimate(rows)
+        # Grow stored candidates independently of the active pair
+        # grid. Both costs are monotone. Keep all required slots and
+        # admit only the optional growth that fits beside the data.
+        request = local.PanelRoom.limits(rows)
+        live = max(widest+1, progress.required.rows)
+        archive = max(live, progress.required.archive)
+
+        def capacity(extra):
+            return local.PanelRoom(max(live, min(request.rows, live+extra)),
+                                   max(archive, min(request.archive, archive+extra)))
+
+        slack = max(0, request.rows-live, request.archive-archive)
+        room = capacity(slack)
+        work, scratch, selection, available = estimate(room)
+        if work + base > client.limit and slack:
+            extra = bisect_right(range(1, slack+1), client.limit-base,
+                                 key=lambda k: estimate(capacity(k))[0])
+            room = capacity(extra)
+            work, scratch, selection, available = estimate(room)
 
     held = base
     if not client.fits_after_drain(work):
@@ -120,14 +128,14 @@ def _inputs(client, row, working, panels_path, local_key, n, span, progress, row
     try:
         # The opening quota and one extra growth rung can use slack.
         # Only an actual measured demand is mandatory on readmission.
-        target = max(2*mesh, path_mesh.initial(n, count, rows))
+        target = max(2*mesh, path_mesh.initial(n, count, room.rows))
         request = work + base - held
         before = client.held
         with client.setup(workspace=request, optional=max(0, target-available)):
             limit = min(target, available + client.held-before-request)
             if not held:
                 loaded = load()
-            yield (*loaded, index, width, tile, scratch, rows, selection, max(mesh, limit))
+            yield (*loaded, index, width, tile, scratch, room, selection, max(mesh, limit))
     finally:
         if held:
             client.retired(held)
@@ -163,7 +171,7 @@ def _assist(samples, client, scratch, running, fn, items):
                 client.drain(pending, error)
                 raise
             del pending, group
-            local_stage._advance(client)
+            local_stage._advance()
 
 
 def _batches(samples, blocks, client, scratch, limit):
@@ -254,7 +262,7 @@ def _fit(client, teams, progress, row, working, local_input, span, n, outlier, o
             # Local selection and parent joins drain the entire mapped
             # level first. Preserve one writer and release the attempt
             # before _sized asks the controller for a larger reservation.
-            progress.required_rows = need.args[0]
+            progress.required = need.required.merged(progress.required)
             progress.reload()
             raise
         client.check()
@@ -271,11 +279,8 @@ def _assemble(client, teams, job, row, working, local_input, span, n, outlier, o
             # reservation includes its recovered components.
             prior = path_store.info(path, key)
             if not prior.complete:
-                try:
-                    progress = handles.enter_context(
-                        path_store.writing(path, key, progress_minutes=progress_minutes))
-                except BlockingIOError:
-                    return None
+                progress = handles.enter_context(
+                    path_store.writing(path, key, progress_minutes=progress_minutes, client=client))
                 # A concurrent publisher may have finished before acquisition.
                 prior = progress.snapshot
         if prior.complete:
@@ -301,11 +306,11 @@ def _assemble(client, teams, job, row, working, local_input, span, n, outlier, o
 
 def _collect(pool, work, names, timeout, budget):
     """Consume each completion once and defer only a contested writer."""
-    done, blocked, results = SimpleQueue(), deque(), {}
+    done, blocked, results, waiting = SimpleQueue(), deque(), {}, {}
 
-    def submit(name, deadline=None):
+    def submit(name):
         def completed(job):
-            done.put((name, deadline, job))
+            done.put((name, job))
         pool.submit(work, name).add_done_callback(completed)
 
     for name in names:
@@ -314,34 +319,33 @@ def _collect(pool, work, names, timeout, budget):
     while remaining:
         pause = timeout
         if blocked:
-            due, name, deadline = blocked[0]
+            due, name = blocked[0]
             now = monotonic()
             if now >= due:
-                if now >= deadline:
-                    raise TimeoutError(f"another writer still owns assembly for {name!r}")
                 blocked.popleft()
-                submit(name, deadline)
+                submit(name)
                 continue
             pause = due - now
         try:
-            name, deadline, job = done.get(timeout=pause)
+            name, job = done.get(timeout=pause)
         except Empty:
             if remaining > len(blocked) and budget.progress_snapshot()[1] >= timeout:
                 raise TimeoutError("assembly worker made no progress")
             continue
-        summary = job.result()
-        if summary is None:
-            now = monotonic()
+        try:
+            results[name] = job.result()
+        except runs._WriterBusy as peer:
+            peer.defer(waiting, name, timeout)
             # Equal spacing keeps the retry queue ordered. Completion
             # of unrelated contigs must not trigger extra lock probes.
-            blocked.append((now + min(.05, timeout), name, deadline or now + timeout))
+            blocked.append((monotonic() + min(.05, timeout/4), name))
         else:
-            results[name] = summary
             remaining -= 1
     return results
 
 
-def publish(home, state, names, *, budget, options, timeout_s=600, note=None, lanes=None, progress_minutes=5):
+def publish(home, state, names, *, budget, options, timeout_s=600, note=None, lanes=None, progress_minutes=5,
+            linkage=None):
     """Fit or reopen the named chromosomes, returning summaries in caller order.
 
     The run owner checks code and options and publishes reports. The family
@@ -350,12 +354,9 @@ def publish(home, state, names, *, budget, options, timeout_s=600, note=None, la
     """
     if not names:
         return {}
-    with family_stage._saved(home, budget, timeout_s, state=state) as (fit, family):
-        rate = fit.rate
-    del fit
+    settings, paths, family, rate = family_stage._linkage(home, state, budget, timeout_s, linkage)
     with _workload(budget, budget.cpus, budget.capacity, timeout_s, cancelled=Future()) as owner:
         with owner.setup():
-            settings, _, paths, _ = family_stage._inputs(home, state, None)
             jobs = {c: (path_store.path(home, state, c), path_store.key(state, c, family, options))
                     for c in names}
             local_input = {c: (local_stage._path(home, state, c) / "panels",
@@ -384,7 +385,7 @@ def publish(home, state, names, *, budget, options, timeout_s=600, note=None, la
                            cancelled=owner.cancelled) as client:
                 result = _assemble(client, teams, jobs[name], paths[name], working, local_input[name],
                                    state["bounds"][name], len(state["samples"]), family[1], options, progress_minutes)
-            if note is not None and result is not None:
+            if note is not None:
                 note.event("assembly", contig=name, state="reused" if result["reused"] else "complete",
                            wall_seconds=monotonic()-start, identity=jobs[name][1], **result)
             return result

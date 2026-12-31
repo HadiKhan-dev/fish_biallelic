@@ -53,6 +53,30 @@ def test_local_recovery_on_original_grid_and_explicit_public_binding(tmp_path):
     assert node.snapshot().cpus == 0
 
 
+def test_unresolved_projected_unit_retains_its_transmitted_sequences():
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from haploom.resources import _workload
+
+    truth = np.array([[0, 0, 0, 1, 1], [0, 1, 0, 0, 1], [0, 1, 0, 0, 1]])
+    unit = SimpleNamespace(indices=np.arange(4), selected=SimpleNamespace(calls=np.empty((0, 4), np.int8)))
+    blank = SimpleNamespace(indices=np.empty(0, int), selected=None)
+    parts, matches = [], []
+    node = NodeBudget(1, 1024, resident_bytes=0)
+    with (_workload(node, 1, 1024, 5) as client, client.setup(workspace=1024),
+          ThreadPoolExecutor(1) as pool):
+        row = evaluation._evaluate_stage(
+            client, pool, 1024, "a", "selected", [blank, unit],
+            lambda b: evaluation._local_unit(b, "selected", np.arange(5)),
+            dict(positions_bp=np.arange(1, 6)), truth, np.ones_like(truth), parts.append, matches.append)
+    assert len(parts) == 1 and len(matches) == 3
+    assert row["distinct_transmitted_sequences"] == row["missed_sequences"] == 2
+    assert row["sequences_without_strong_match"] == row["row_count_deficit"] == 2
+    assert row["recovered_sequences"] == row["rows_without_strong_match"] == 0
+    assert row["reconstructed_markers"] == 0 and row["uncovered_markers"] == 5
+    assert row["truth_alleles"] == row["truth_to_panel_errors_missing"] == truth.size
+
+
 def test_out38_window_independent_labeling_detects_duplicate_switches():
     """Pub-B1 (OUT38): independent per-row window labeling catches duplicate switches & preserves monotonicity."""
     rng = np.random.default_rng(123)
@@ -90,3 +114,26 @@ def test_out38_window_independent_labeling_detects_duplicate_switches():
     assert c2["window_set_direct_wrong"] <= c2["window_direct_wrong"]
     assert c2["window_set_direct_wrong"] == 2
     assert (2, 1) in cov2 and (2, 2) in cov2
+
+def test_evaluator_notifies_the_first_worker_of_a_later_chromosome_error(tmp_path, monkeypatch):
+    from threading import Event
+
+    config = tmp_path/"both.toml"
+    config.write_text(EXAMPLE.read_text().replace("count = 1000", "count = 12")
+                      .replace("[20, 30, 30]", "[4, 4, 4]"))
+    root = tmp_path/"run"
+    node = NodeBudget.application(2, "2GiB")
+    runs.run(config, output=root, stop_after="discovery", budget=node)
+    first = Event()
+
+    def score(client, pool, name, *args, rows):
+        if name == "x":
+            first.set()
+            client.cancelled.result(timeout=1.5)
+        assert first.wait(1.)
+        raise ValueError("second chromosome input mismatch")
+
+    monkeypatch.setattr(evaluation, "_score_chromosome", score)
+    with pytest.raises(ValueError, match="second chromosome input mismatch"):
+        evaluation.evaluate(root, tmp_path/"scores", budget=node)
+    assert not (tmp_path/"scores").exists() and not node.snapshot().cpus

@@ -37,6 +37,33 @@ def _same(got, want):
         np.testing.assert_array_equal(a, b)
 
 
+def test_deep_pair_bound_keeps_committed_counts_across_changed_tile_cuts(tmp_path, monkeypatch):
+    path = tmp_path/"chrom"
+    n = 141
+    monkeypatch.setattr(records, "_GROUP", 44)
+    full = _block(0, 1538, n)
+    # Include the dense limit, one above it, missing AD and int32 extremes.
+    full.ad[0, :4] = [[16, 16], [17, 16], [-1, 90], [2147483647, 2147483647]]
+    counts = full.ad.astype(np.int64)
+    deep = (counts >= 0).all(axis=2) & (counts.sum(axis=2) > 32)
+    with observation_writer(path, "A") as writer:
+        a = _block(0, 383, n)
+        writer.append(replace(a, ad=full.ad[:, :383]))
+        writer.append(_block(383, 572, n), commit=False)
+    assert records.observation_plan(path)[-1] == deep[:, :383].sum()
+    # Replay the prefix on a different boundary, partly inside a tile.
+    with observation_writer(path, "A", threads=_THREADS) as writer:
+        writer.append(full)
+    with observation_writer(path, "A") as writer:
+        writer.resume()
+        writer.finish()
+    assert records.observation_plan(path)[-1] == int(deep.sum())
+    with observation_reader(path, metadata_only=True) as reader:
+        assert reader.deep_cells == int(deep.sum())
+    with observation_reader(path) as reader:
+        np.testing.assert_array_equal(reader.read("ad"), full.ad)
+
+
 def test_actual_input_with_missing_counts_and_different_boundaries(tmp_path):
     source = tmp_path / "cross.vcf"
     source.write_text(

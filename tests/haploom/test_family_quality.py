@@ -116,10 +116,13 @@ def test_fitted_weights_preserve_all_family_observations(tmp_path):
     original = qc.kept[panel.indices]
     assert_array_equal(tile.original, original)
     assert_array_equal(tile.ad, block.ad[:, original])
-    # write_observations emits A/C. Rebuild the physical labels and
-    # omitted calibration windows from the original simulation axis.
-    coding = qc.fit.coding(np.full(len(original), b"A"), np.full(len(original), b"C"),
-                           block.positions_bp[original])
+    # The physical labels come from the public SNPs, independently
+    # of read bias. Recover them and the omitted calibration windows.
+    import pysam
+    with pysam.VariantFile(tmp_path/"input.bcf") as source:
+        alleles = np.array([record.alleles for record in source], dtype="S1")
+    assert len(np.unique(alleles, axis=0)) == 12
+    coding = qc.fit.coding(*alleles[original].T, block.positions_bp[original])
     assert_array_equal(tile.coding, coding)
     raw, seen = emissions(tile.ad, qc.fit, independent=True, coding=coding)
     assert_array_equal(tile.observed, seen)

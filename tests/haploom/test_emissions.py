@@ -325,7 +325,7 @@ def test_first_success_initializes_only_supported_later_models(monkeypatch, fail
     starts, batches = [], []
     candidate = source._candidate
 
-    def fit(hist, start, *spec):
+    def fit(hist, start, *spec, **kwargs):
         # Reproduce numerical failures without depending on a particular
         # SciPy line search to fail on this platform.
         starts.append(start.name)
@@ -333,9 +333,9 @@ def test_first_success_initializes_only_supported_later_models(monkeypatch, fail
             raise RuntimeError("did not converge")
         if spec == (True,False,False):
             raise FloatingPointError("nonfinite objective")
-        return candidate(hist, start, *spec)
+        return candidate(hist, start, *spec, **kwargs)
 
-    def ordered(fn, specifications, additional_bytes):
+    def ordered(fn, specifications, additional_bytes, parts):
         batches.append((tuple(specifications),additional_bytes))
         return [fn(spec) for spec in reversed(specifications)][::-1]
 
@@ -346,12 +346,13 @@ def test_first_success_initializes_only_supported_later_models(monkeypatch, fail
     assert d["failures"]["shared_beta"] == d["failures"]["sample_beta"] == "insufficient folded moments"
     assert d["failures"]["shared_binomial_fair"] == "did not converge"
     if fail_all:
-        assert starts == ["initial"]*6 and not batches
+        assert starts == ["initial"]*6 and [len(work) for work,_ in batches] == [1]*6
         assert d["status"] == "fixed" and d["reason"] == "no converged finite candidates"
     else:
         assert starts == ["initial"]*2 + ["sample_binomial_fair"]*4
         expected = ((False,False,False), (True,False,False), (False,True,True), (True,True,True))
-        assert batches == [(expected, (2 << 20) + 96*8 + 4096*3)]
+        assert [len(work) for work,_ in batches] == [1, 1, 4]
+        assert batches[-1] == (expected, (2 << 20) + 96*8 + 4096*3)
         assert d["failures"]["sample_binomial"] == "nonfinite objective"
         assert d["models"][0] == "sample_binomial_fair"
         assert list(d["iterations"]) == d["models"]
@@ -413,10 +414,10 @@ def test_fold_ownership_survives_tiles_gaps_high_depth_and_identical_profiles():
         for i in range(0,len(bp),37):
             yield ad[:,i:i+37],bp[i:i+37]
 
-    def reverse(fn, specifications, additional_bytes):
+    def reverse(fn, specifications, additional_bytes, parts):
         # Complete the independent fits in the opposite order and collect
         # in specification order, as required of the managed scheduler.
-        assert len(specifications) == 7
+        assert len(specifications) in (1,7)
         return [fn(spec) for spec in reversed(specifications)][::-1]
 
     split = fit_read_tiles(batches,4,span=(bp[0],bp[-1]),map_fits=reverse)

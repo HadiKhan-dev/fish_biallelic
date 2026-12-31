@@ -15,9 +15,10 @@ import numpy as np
 from numba import literally, njit
 
 from . import local
-from .local_sweep import _log, _mix, _mix_orders, _mul, _weighted
+from .local_copy import bit_weights
+from .local_sweep import LOG, _log, _mix, _mix_orders, _mul, _weighted
 from .local_release import redraw_share
-from .read_dependence import _view
+from .read_dependence import ReadDependence, _view
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class PathData:
     swapped: np.ndarray | None
     outlier: float
     marker_rate: np.ndarray | None = None
+    sharing: ReadDependence | None = None
 
     @cached_property
     def adjusted(self):
@@ -57,16 +59,16 @@ class PathData:
     def block(self, sites, sample_map, row_room):
         """Restrict a contiguous run of selected sites to its own left edge."""
         seen = self.observed[:, sites]
-        rho = self.persistence[:, sites]
-        # The first observation may follow missing positions. It has no
-        # earlier role in this block, even if the chromosome had one.
-        rho[:, 0] = 0.
-        rho[np.arange(len(seen)), seen.argmax(axis=1)] = 0.
         span = self.raw.gaps[sites[0]:sites[-1]]
         gaps = np.add.reduceat(span, sites[:-1] - sites[0], dtype=float)
         skew = self.raw.heterozygote_skew
+        room = local.PanelRoom.limits(row_room)
         block = local.LocalBlock(self.raw.log_gl[:, sites], self.background[:, sites], seen, gaps,
-                                 sample_map, row_room, None if skew is None else skew[:, sites], rho)
+                                 sample_map, room.rows, None if skew is None else skew[:, sites],
+                                 archive_room=room.archive)
+        # Use the first selection's physical projection. Recompute both
+        # read edges and depth exposure for exactly this block's markers.
+        block = local._projected(block, self.raw.depth[:, sites], self.bp[sites], None, self.sharing).block
         if self.marker_rate is not None:
             block = local._mixed(block, self.marker_rate[:, sites])
         return block
@@ -109,7 +111,7 @@ def prepare_data(log_gl, background, observed, bp, *, depth, sharing=None, outli
         raise ValueError("read dependence and observation axes differ")
     reach = np.zeros(n, np.int64) if sharing is None else sharing.reach_bp
     seen = observed & (depth > 0)
-    raw = local.LocalBlock(gl, q, seen, gaps, heterozygote_skew=skew)
+    raw = local.LocalBlock(gl, q, seen, gaps, heterozygote_skew=skew, depth=depth)
     ratio = np.empty_like(gl)
     signed = np.zeros((n, length))
     rho = np.zeros_like(signed)
@@ -126,11 +128,11 @@ def prepare_data(log_gl, background, observed, bp, *, depth, sharing=None, outli
 
     for _ in map_work(prepare, range(0, n, step)):
         pass
-    return PathData(ratio, signed, rho, raw, positions, reach, swapped, outlier)
+    return PathData(ratio, signed, rho, raw, positions, reach, swapped, outlier, sharing=sharing)
 
 
 @njit(cache=True, nogil=True)
-def _donor_cuts(gaps, probability, keep, groups, failure, tolerance, mark):
+def _donor_cuts(gaps, law, groups, failure, tolerance, mark):
     """Offer cuts where a row is better predicted by a single donor redraw.
 
     For each probe, exclude it from the donor pool. Conditional on the
@@ -146,7 +148,7 @@ def _donor_cuts(gaps, probability, keep, groups, failure, tolerance, mark):
     Use the whole discovery span so narrow initial bins cannot hide
     the flanks. Gaps are integrated redraw intensities. O(K² L) work, O(L) scratch.
     """
-    k, n = probability.shape
+    n, k = law.shape[:2]
     span = gaps.sum()
     if k < 3 or span <= 0.:
         return
@@ -161,12 +163,14 @@ def _donor_cuts(gaps, probability, keep, groups, failure, tolerance, mark):
                 continue
             total = 0.
             for t in range(n):
-                z = (2.*probability[i,t]-1.) * (2.*probability[j,t]-1.)
-                if groups[i,t] != groups[j,t]:
-                    z *= (2.*keep[i,t]-1.) * (2.*keep[j,t]-1.)
-                z *= 1. - 2.*failure[t]/k
-                predictive[t] += z
-                terms[t] = math.log1p(z)
+                # Compute 2 P(match) directly. Opposite modal bits can
+                # have a representable overlap even when z rounds to -1.
+                shared = groups[i,t] == groups[j,t]
+                a, b = (LOG+5, LOG) if shared else (LOG+2, LOG+3)
+                match = np.logaddexp(law[t,i,a]+law[t,j,a], law[t,i,b]+law[t,j,b])
+                fair = 2.*failure[t]/k
+                terms[t] = np.logaddexp(math.log(fair), math.log1p(-fair)+math.log(2.)+match)
+                predictive[t] += math.expm1(terms[t])
                 total += terms[t]
                 left[t] = np.logaddexp(left[t], total)
             total = 0.
@@ -201,11 +205,11 @@ def donor_cuts(gaps, bounds, release, tolerance):
     gaps = _view(gaps, np.float64)
     failure = _view(release.failure_probability, np.float64)
     leaders = getattr(release, "tied_evidence", ()) or (
-        (release.alt_probability, release.row_orientation, release.orientation_groups),)
+        (release.bit_log_odds, release.orientation_log_odds, release.orientation_groups),)
     mark = np.zeros(len(gaps)+2, bool)
     mark[bounds] = True
-    for p, keep, groups in leaders:
-        _donor_cuts(gaps, _view(p, np.float64), _view(keep, np.float64),
+    for bit, sign, groups in leaders:
+        _donor_cuts(gaps, _view(bit_weights(bit, sign), np.float64),
                     _view(groups, np.int64), failure, tolerance, mark)
     return np.flatnonzero(mark)
 
@@ -214,11 +218,8 @@ def site_alleles(release):
     """Raw conditional probabilities before one possible named-row redraw."""
     failure = _view(release.failure_probability, np.float64)
     groups = _view(release.orientation_groups.T, np.int64)
-    p = release.alt_probability.T
-    keep = release.row_orientation.T
-    ref = keep*(1.-p) + (1.-keep)*p
-    alt = keep*p + (1.-keep)*(1.-p)
-    return _view(np.stack((p, keep, ref, alt), axis=2), np.float64), groups, failure
+    law = bit_weights(release.bit_log_odds, release.orientation_log_odds)
+    return _view(law, np.float64), groups, failure
 
 
 @njit(nogil=True)
@@ -257,30 +258,32 @@ def pair_terms(evidence, alleles, groups, i, j, linear):
     if i < 0 and j < 0:
         unit = 1. if linear else 0.
         return unit, unit
+    offset = 0 if linear else LOG
     if i < 0 or j < 0:
         known = max(i, j)
-        ref, alt = alleles[known, 2], alleles[known, 3]
-        lead = _weighted(lone[0], lone[1], ref, alt, linear)
-        follow = _weighted(lone[2], lone[3], ref, alt, linear)
+        ref, alt = alleles[known, offset+2], alleles[known, offset+3]
+        lead = _mix_orders(ref, alt, lone[0], lone[1], linear)
+        follow = _mix_orders(ref, alt, lone[2], lone[3], linear)
         return (lead, follow) if i >= 0 else (follow, lead)
-    ref, alt = alleles[i, 2], alleles[i, 3]
+    ref, alt = alleles[i, offset+2], alleles[i, offset+3]
     if i == j:
-        common = _weighted(repeated[0], repeated[1], ref, alt, linear)
+        common = _mix_orders(ref, alt, repeated[0], repeated[1], linear)
         return common, common
     if groups[i] == groups[j]:
-        # One orientation event switches both alleles together.
-        keep = alleles[i, 1]
-        a, d = _mix(d, a, keep, linear), _mix(a, d, keep, linear)
-        b, c = _mix(c, b, keep, linear), _mix(b, c, keep, linear)
-        alt, right = alleles[i, 0], alleles[j, 0]
-        ref, left = 1.-alt, 1.-right
+        # One sign event reverses both labels. Use the conditional
+        # masses for the two independent bits inside this mixture.
+        keep, flip = alleles[i, offset+1], alleles[i, offset+4]
+        a, d = _mix_orders(keep, flip, a, d, linear), _mix_orders(keep, flip, d, a, linear)
+        b, c = _mix_orders(keep, flip, b, c, linear), _mix_orders(keep, flip, c, b, linear)
+        ref, alt = alleles[i, offset+5], alleles[i, offset]
+        left, right = alleles[j, offset+5], alleles[j, offset]
     else:
-        left, right = alleles[j, 2], alleles[j, 3]
-    x = _weighted(a, b, left, right, linear)
-    y = _weighted(c, d, left, right, linear)
-    u = _weighted(a, c, left, right, linear)
-    v = _weighted(b, d, left, right, linear)
-    return _weighted(x, y, ref, alt, linear), _weighted(u, v, ref, alt, linear)
+        left, right = alleles[j, offset+2], alleles[j, offset+3]
+    x = _mix_orders(left, right, a, b, linear)
+    y = _mix_orders(left, right, c, d, linear)
+    u = _mix_orders(left, right, a, c, linear)
+    v = _mix_orders(left, right, b, d, linear)
+    return _mix_orders(ref, alt, x, y, linear), _mix_orders(ref, alt, u, v, linear)
 
 
 @njit(inline="always")
@@ -398,7 +401,7 @@ def block_scores(data, release, sites, cuts, *, map_work=map):
     the unexplained state. The result uses 16 N B R² bytes for B bins.
     Each worker uses 16 R² bytes of scratch plus fixed-size local tuples.
     """
-    n, bins, width = len(data.observed), len(cuts)-1, len(release.alt_probability)+1
+    n, bins, width = len(data.observed), len(cuts)-1, len(release.bit_log_odds)+1
     offsets = np.arange(bins+1)*width**2
     output = np.empty((n, bins*width**2, 2))
     pack_scores(data, [(release, sites, cuts, offsets)], output, map_work)
@@ -432,7 +435,7 @@ def pack_scores(data, plans, transfer, map_work, *, pair=None):
     observed = np.empty((len(plans), n), bool) if pair is not None else None
     common = (_view(data.log_ratio, np.float64), data.background,
               _view(data.heterozygote_skew, np.float64), _view(data.persistence, np.float64))
-    costs = [max(1, len(sites)*(1+len(row.alt_probability))**2) for row, sites, _, _ in plans]
+    costs = [max(1, len(sites)*(1+len(row.bit_log_odds))**2) for row, sites, _, _ in plans]
     tiles = 4*getattr(map_work, "workers", 1)
     target = max(4096, -(-n*sum(costs) // tiles))
 

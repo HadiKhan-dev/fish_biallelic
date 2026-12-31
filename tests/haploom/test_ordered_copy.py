@@ -1,5 +1,6 @@
 """Explicit physical-copy and read-source histories for local founder inference."""
 
+from scipy.special import logit
 from dataclasses import replace
 from itertools import product
 
@@ -9,6 +10,42 @@ import pytest
 from haploom.local import LocalBlock
 from haploom.local_copy import _component_gains, copying
 from tests.haploom.test_local_copy import _check, _data, _histories
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_agreeing_modes_match_simultaneous_focal_changes(linked):
+    block, panel = _data()
+    if linked:
+        block = replace(block, heterozygote_skew=np.array([[.2, -.1, .3], [0., -.2, .1]]),
+                        persistence=np.array([[0., .5, .3], [0., .4, .6]]))
+    f = np.array([.21, .37, .09, .33])
+    groups = np.array([0, 1, 0, 0])
+    h = np.vstack((panel, [0, 1, 1], [1, 0, 1]))
+    plain = copying(block, h, f, .15, details=True)
+    joined = copying(block, h, f, .15, details=True, aliases=groups[2:])
+    _check(joined.sample_log_likelihood, plain.sample_log_likelihood)
+    _check(joined.unknown_probability, plain.unknown_probability)
+    # Both complete settings differ from the original mixture
+    # when modes disagree. Compare them by two independent refits
+    # of the copying paths at fixed frequencies.
+    for i, t in product(range(2), range(3)):
+        changed = groups == i
+        _check(joined.copies[:, t, i], plain.copies[:, t, :4][:, changed].sum(axis=1))
+        scores = []
+        for bit in (0, 1):
+            other = h.copy()
+            other[changed, t] = bit
+            scores.append(copying(block, other, f, .15).sample_log_likelihood)
+        _check(joined.log_odds[:, t, i], scores[1]-scores[0])
+
+    # Splitting a label into two identical observation modes is an exact
+    # change of representation, also for loss, votes and interval support.
+    duplicate = np.vstack((panel, panel[0], panel[0]))
+    full = copying(block, duplicate, f, .15, details=True, aliases=groups[2:], separation=True, summaries=True)
+    merged = copying(block, panel, [f[0]+f[2]+f[3], f[1]], .15, details=True, separation=True, summaries=True)
+    for key in ("row_loss", "bit_odds", "carrier_mass", "peak_response"):
+        _check(getattr(full, key)[:2], getattr(merged, key))
+    np.testing.assert_array_equal(full.voters[:2], merged.voters)
 
 
 def _enumerate(block, panel, n, probability, keep):
@@ -125,8 +162,8 @@ def test_copy_details_and_shared_sign_against_all_histories(reverse, flat, force
     tree = np.tile([0, 1], (3, 1, 1))
     fit = copying(*args, details=True, tree=tree)
     _check(_component_gains(*args, tree), fit.component_gain)
-    held = copying(*args, details=True, probability=p, groups=np.zeros_like(panel),
-                   orientation=np.broadcast_to(keep, p.shape), calibration=True)
+    held = copying(*args, details=True, bit_log_odds=logit(p), groups=np.zeros_like(panel),
+                   orientation_log_odds=logit(np.broadcast_to(keep, p.shape)), calibration=True)
     expected = [_enumerate(block, panel, n, p, keep) for n in range(2)]
     for key in expected[0]:
         value = np.stack([x[key] for x in expected])

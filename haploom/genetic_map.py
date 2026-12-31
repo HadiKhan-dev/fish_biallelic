@@ -74,24 +74,10 @@ def _scan(knots, increments, fallback, sites, distance, uncovered, start, stop):
 
 
 @cache
-def _kernels():
+def _kernel():
     from numba import njit
-    from numba.extending import register_jitable
 
-    register_jitable(_scan)
-
-    @njit(cache=True, nogil=True)
-    def serial_blocks(knots, increments, fallback, sites, distance, uncovered, team):
-        n = len(distance)
-        valid = True
-        for block in range(team):
-            j = np.int64(block)
-            if not _scan(knots, increments, fallback, sites, distance, uncovered,
-                         j * n // team, (j + 1) * n // team):
-                valid = False
-        return valid
-
-    return njit(cache=True, nogil=True)(_scan), serial_blocks
+    return njit(cache=True, nogil=True)(_scan)
 
 
 def _integrate(curve, fallback, sites, threads):
@@ -107,27 +93,16 @@ def _integrate(curve, fallback, sites, threads):
         # Avoid loading a compiler for a handful of intervals in a short command.
         valid = _scan(*args, 0, n)
     elif team == 1:
-        valid = _kernels()[0](*args, 0, n)
+        valid = _kernel()(*args, 0, n)
     else:
-        from concurrent.futures import ThreadPoolExecutor
+        from .resources import _map_ranges
 
-        scan = _kernels()[0]
+        scan = _kernel()
 
-        def chunk(block):
-            return bool(scan(*args, block * n // team, (block + 1) * n // team))
+        def chunk(a, b):
+            return bool(scan(*args, a, b))
 
-        if not scan.signatures:
-            valid = chunk(0)
-            with ThreadPoolExecutor(max_workers=team - 1) as pool:
-                futures = [pool.submit(chunk, block) for block in range(1, team)]
-                for future in futures:
-                    valid = future.result() and valid
-        else:
-            with ThreadPoolExecutor(max_workers=team - 1) as pool:
-                futures = [pool.submit(chunk, block) for block in range(1, team)]
-                valid = chunk(0)
-                for future in futures:
-                    valid = future.result() and valid
+        valid = all(_map_ranges(scan, n, team, chunk))
     if not valid:
         raise ValueError("expected strictly increasing positive marker bp and finite genetic intervals")
     return result

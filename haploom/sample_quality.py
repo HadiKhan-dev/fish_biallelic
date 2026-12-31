@@ -320,10 +320,22 @@ def _em(d, k, region, count, log_choose, het, error, maximum):
     return eps, h, pi, mass, iteration, converged
 
 
-def _fit_null(d, k, region, count, log_choose, shape, error, maximum):
-    """Evaluate heterozygote mass once, then fit the error and nuisance shares."""
+def _fit_null(d, k, region, count, log_choose, shape, maximum):
+    """Fit the library error and nuisance shares on its weighted histogram.
+
+    A clean deep library can have almost zero probability at the cohort
+    error. Starting there assigns its reads to the uniform component.
+    Start at the weighted median of per-cell Jeffreys estimates. The half
+    counts keep both endpoints open and the median resists private variants.
+    This changes the starting point only. The cohort bounds still apply.
+    """
+    fraction = (k+.5)/(d+1.)
+    order = np.argsort(fraction, kind="stable")
+    cumulative = count[order].cumsum()
+    middle = order[np.searchsorted(cumulative, .5*cumulative[-1])]
+    initial = min(maximum, fraction[middle])
     het = np.exp(log_choose + betaln(k+shape, d-k+shape) - betaln(shape, shape))
-    return _Null(*_kernels()[0](d, k, region, count, log_choose, het, error, maximum))
+    return _Null(*_kernels()[0](d, k, region, count, log_choose, het, initial, maximum))
 
 
 def _profile(d, k, region, count, log_choose, null, rates):
@@ -494,7 +506,7 @@ def fit_library(ad_row, positions_bp, sites, *, row, error, balance, sharing=Non
     threshold = float(ndtri(_SCREEN_RISK/(len(sites.observed_count)*grid))**2)
     d, k, region, count = _histogram(d, k, sites.region[at], weights)
     log_choose = gammaln(d+1)-gammaln(k+1)-gammaln(d-k+1)
-    null = _fit_null(d, k, region, count, log_choose, shape, scale, minimum)
+    null = _fit_null(d, k, region, count, log_choose, shape, minimum)
     result = replace(result, iterations=null.iterations, converged=null.converged,
                      minimum=float(minimum), ceiling=float(ceiling), threshold=threshold,
                      error_fit=null.error, heterozygote_share=null.heterozygote,

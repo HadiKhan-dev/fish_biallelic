@@ -1,4 +1,5 @@
 """Whole-block proposals preserve marker uncertainty, geometry and observation mass."""
+from tests.haploom.bit_fixtures import ProbabilityRows
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -9,7 +10,7 @@ from haploom import chromosome, local, path_data, path_search, path_sum
 
 
 def _panel(p, *, keep=1., shared=False, failure=0.):
-    return SimpleNamespace(alt_probability=p, row_orientation=np.full(p.shape, keep),
+    return ProbabilityRows(alt_probability=p, row_orientation=np.full(p.shape, keep),
                            orientation_groups=np.broadcast_to(np.arange(len(p))[:, None], p.shape)*(not shared),
                            failure_probability=np.full(p.shape[1], failure),
                            has_depth=np.ones(2, bool), calls=np.full(p.shape, -1, np.int8))
@@ -79,7 +80,7 @@ def test_tied_pilot_reselection_and_capacity_share_one_partition(spacing, ordina
     panel = _panel(p[:2])
     def evidence(a):
         row = _panel(a)
-        return row.alt_probability, row.row_orientation, row.orientation_groups
+        return row.bit_log_odds, row.orientation_log_odds, row.orientation_groups
     panel.tied_evidence = evidence(p[:2]), evidence(p)
     b = _block(panel)
     panels = SimpleNamespace(blocks=(b,))

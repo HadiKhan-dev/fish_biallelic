@@ -179,13 +179,9 @@ def _fragments(bp, depth, target, rng, own, alleles, present, row, n, donor, sha
                         continue
                     if len(present) and not present[source, p, side]:
                         continue
-                    # A hemizygous emitter takes the homozygous error law.
-                    allele = int(pair[p, side])
-                    if pair[p, 0] == pair[p, 1] or (len(present) and not present[source, p, 1 - side]):
-                        if flip:
-                            allele = 1 - allele
-                    else:
-                        changes = 0
+                    # Copy choice is shared along a molecule. Base errors
+                    # are independent even where its partner differs.
+                    allele = int(pair[p, side]) ^ int(flip)
                     if counts[p, 0] + counts[p, 1] > _MAX - 1 - copies:
                         raise ValueError("paired site depth exceeds int64 range")
                     # PCR copies inherit the parent's realized allele. Their

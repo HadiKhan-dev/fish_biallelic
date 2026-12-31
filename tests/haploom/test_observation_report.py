@@ -351,3 +351,33 @@ def test_grant_too_small_is_reported_before_output_publication(tmp_path):
     with pytest.raises(MemoryError, match="insufficient"):
         report(products, output, budget)
     assert not budget.snapshot().cpus and set(output.iterdir()) == {output / runs._LOCK}
+
+def test_later_report_exception_wakes_the_ordered_consumer(tmp_path, monkeypatch):
+    from threading import Event
+    from haploom import resources
+
+    if _CPUS < 2:
+        pytest.skip("concurrent report readers")
+    first, stop = Event(), Event()
+    fail = resources._Client.fail
+
+    def notify(client, error):
+        stop.set()
+        fail(client, error)
+
+    def read(reader, start, *args):
+        if not start:
+            first.set()
+            if not stop.wait(1.5):
+                raise RuntimeError("undelivered report failure")
+            return []
+        assert first.wait(1.)
+        raise ValueError("later observation tile")
+
+    monkeypatch.setattr(resources._Client, "fail", notify)
+    monkeypatch.setattr(observation_report, "_batch", read)
+    source = _product(tmp_path, "z", [[[1, 1], [-1, 0]]] * 10)
+    node = _budget()
+    with pytest.raises(ValueError, match="later observation tile"):
+        report({"z": source}, tmp_path/"fail", node)
+    assert stop.is_set() and not node.snapshot().cpus

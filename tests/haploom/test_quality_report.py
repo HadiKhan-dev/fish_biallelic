@@ -43,6 +43,20 @@ def _assessment(sites):
         source=source, common=common, ref_total=ref, alt_total=alt)
 
 
+def test_paged_markers_keep_ordinals_across_empty_pages_and_plateaus(tmp_path, monkeypatch):
+    from haploom import quality_report
+
+    a = _assessment(_sites())
+    plain, paged = tmp_path/"direct", tmp_path/"paged"
+    names = write_tables(plain, a)
+    # Raw indices 2 and 3 both fall out. The gap preceding 4 spans
+    # their complete page. Later pages include a mapped zero gap.
+    monkeypatch.setattr(quality_report, "_PAGE", 2)
+    assert names == write_tables(paged, a, distribute=map)
+    for name in names:
+        assert (plain/name).read_bytes() == (paged/name).read_bytes()
+
+
 def test_export_uses_one_sample_selection_for_checkpoint_depth_and_missing_depth_gt():
     from types import SimpleNamespace
 
@@ -258,6 +272,8 @@ def test_empty_assessment_and_disabled_tables_are_distinct_from_zero(tmp_path):
     assert tables["summary"][0]["kept"] == "0"
     assert tables["summary"][0]["sample_applied"] == ""
     assert tables["libraries"][0]["qc_status"] == "not_run"
+    assert tables["summary"][0]["sample_reason"] == a.sites.reason
+    assert tables["libraries"][0]["reason"] == a.sites.reason
     assert tables["libraries"][0]["clean_weight"] == "1.0"
     assert tables["libraries"][0]["flagged"] == ""
     assert tables["libraries"][0]["m0_heterozygosity"] == ""

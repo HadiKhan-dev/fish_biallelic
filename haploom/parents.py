@@ -128,100 +128,51 @@ def _contract(first, stop, donors, summary, evidence, missing, anchor, out):
         out[2, i] = -math.inf if i == anchor else _sum_logs(terms[2])
 
 
-def _serial(x, donors, summary, evidence, missing, anchor, out, team):
-    for i in range(len(donors)):
-        _donor(x[i], donors[i])
-    for s in range(len(missing)):
-        _column(donors, s, summary)
-    _contract(0, len(donors), donors, summary, evidence, missing, anchor, out)
+def _phase(x, donors, summary, evidence, missing, anchor, out, phase, first, stop):
+    if phase == 0:
+        for i in range(first, stop):
+            _donor(x[i], donors[i])
+    elif phase == 1:
+        for s in range(first, stop):
+            _column(donors, s, summary)
+    else:
+        _contract(first, stop, donors, summary, evidence, missing, anchor, out)
 
 
 @cache
-def _kernels():
+def _kernel():
     from numba import njit
     from numba.extending import register_jitable
 
     for function in (_donor, _column, _sum_logs, _contract):
         register_jitable(function)
-
-    @njit(cache=True, nogil=True)
-    def worker(x, donors, summary, evidence, missing, anchor, out, code):
-        m = len(donors)
-        k = len(missing)
-        if code >= 0:
-            for i in range(m):
-                _donor(x[i], donors[i])
-            for s in range(k):
-                _column(donors, s, summary)
-            _contract(0, m, donors, summary, evidence, missing, anchor, out)
-            return
-        packed = -code - 1
-        phase = packed & 3
-        rest = packed >> 2
-        width = rest & 0x3FFFFFFF
-        lane = rest >> 30
-        if phase == 0:
-            first, stop = lane * m // width, (lane + 1) * m // width
-            for i in range(first, stop):
-                _donor(x[i], donors[i])
-        elif phase == 1:
-            first, stop = lane * k // width, (lane + 1) * k // width
-            for s in range(first, stop):
-                _column(donors, s, summary)
-        else:
-            first, stop = lane * m // width, (lane + 1) * m // width
-            _contract(first, stop, donors, summary, evidence, missing, anchor, out)
-
-    return njit(cache=True, nogil=True)(_serial), worker
+    return njit(cache=True, nogil=True)(_phase)
 
 
 def _messages(x, evidence, missing, anchor, team):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+
+    from .resources import _map_ranges
+
     m, k = x.shape
     donors = np.empty_like(x)
     summary = np.empty((k, 3))
     out = np.empty((3, m))
     x = x.view()
     x.flags.writeable = False
-    team = min(team, m)
-    args = x, donors, summary, evidence, missing, anchor, out, team
-    # Use the same equations directly for the bounded four-donor example.
-    if m * k * k <= 64:
-        _serial(*args)
-    elif team == 1:
-        _kernels()[0](*args)
-    else:
-        from concurrent.futures import ThreadPoolExecutor
+    # The four-donor example uses the same loops without compiler startup.
+    tiny = m * k * k <= 64
+    worker = _phase if tiny else _kernel()
+    team = 1 if tiny else min(team, m)
+    # All donors must be ready before taking column summaries, and all
+    # summaries before the final contraction. Only slice within a phase.
+    with ThreadPoolExecutor(team-1) if team > 1 else nullcontext() as pool:
+        for phase, width in enumerate((m, k, m)):
+            def chunk(first, stop):
+                worker(x, donors, summary, evidence, missing, anchor, out, phase, first, stop)
 
-        worker = _kernels()[1]
-
-        def code(phase, lane, width):
-            return -((((lane << 30) | width) << 2) | phase) - 1
-
-        def run_phase(pool, phase, width):
-            if width <= 1:
-                worker(x, donors, summary, evidence, missing, anchor, out, code(phase, 0, 1))
-                return
-            if not worker.signatures:
-                worker(x, donors, summary, evidence, missing, anchor, out, code(phase, 0, width))
-                futures = [
-                    pool.submit(worker, x, donors, summary, evidence, missing, anchor, out,
-                                code(phase, lane, width))
-                    for lane in range(1, width)
-                ]
-            else:
-                futures = [
-                    pool.submit(worker, x, donors, summary, evidence, missing, anchor, out,
-                                code(phase, lane, width))
-                    for lane in range(1, width)
-                ]
-                worker(x, donors, summary, evidence, missing, anchor, out, code(phase, 0, width))
-            for future in futures:
-                future.result()
-
-        with ThreadPoolExecutor(max_workers=team - 1) as pool:
-            run_phase(pool, 0, team)
-            run_phase(pool, 1, min(team, k))
-            run_phase(pool, 2, team)
+            _map_ranges(worker, width, team, chunk, pool=pool)
     return out
 
 

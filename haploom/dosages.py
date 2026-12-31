@@ -13,7 +13,7 @@ import numpy as np
 from numba import njit, types
 from numba.typed import Dict
 
-from ._arrays import real_array
+from ._arrays import real_array, readonly
 
 # Dirichlet(1.5, 1.5, 1.5) mode. A half count in each class regularizes
 # empty samples, repeated copies and absence of an entire dosage.
@@ -25,10 +25,10 @@ _TOL = 1e-10
 
 # A deletion usually moves q very little. The full fit supplies the first
 # six moments of each directional score z. For h=z·delta, expand 1/(1+h)
-# through degree five. The residual score is the true per-row score times
-# h**6. In the inverse Hessian norm its sum is at most sqrt(sum w)*max|h|**6
-# by Cauchy-Schwarz, since the Hessian contains the weighted score Gram
-# matrix. Outside that radius, evaluate the same derivatives row by row.
+# through degree five. The residual score is the true per-row score
+# times h**6. Bound its inverse Hessian norm using the second moment
+# already in the table, including when one rare row has high leverage.
+# Outside the bound evaluate the same derivatives row by row.
 _DEGREE = 6
 _ROW_KEY = types.UniTuple(types.float64, 4)
 
@@ -51,8 +51,7 @@ def _moments(rows, mass, length, center, table):
                 table[m, n] += mixed
                 mixed *= y
             term *= x
-    radius = (_TOL / (4 * math.sqrt(max(table[0, 0], 1.))))**(1. / _DEGREE)
-    return xmax / radius, ymax / radius
+    return xmax, ymax
 
 
 @njit(cache=True, nogil=True)
@@ -98,7 +97,24 @@ def _fit(rows, mass, length, start, table, xscale, yscale, omitted, weight):
         h01 = _PRIOR / (w * w)
         h00, h11 = h01 + _PRIOR / (u * u), h01 + _PRIOR / (v * v)
         dx, dy = u-start[i], v-start[j]
-        near = omitted >= 0 and xscale*abs(dx) + yscale*abs(dy) <= 1
+        near = False
+        if omitted >= 0:
+            # Every h is a weighted mean of fractional changes in q.
+            # The per-axis extrema can give a tighter bound.
+            fraction = max(abs(dx)/start[i], abs(dy)/start[j], abs(dx+dy)/start[k])
+            rho = min(fraction, xscale*abs(dx) + yscale*abs(dy))
+            # Sum w*h² by contraction. Allow for cancellation of the
+            # mixed term, whose magnitude cannot exceed the diagonal.
+            diagonal = table[2, 0]*dx*dx + table[0, 2]*dy*dy
+            mixed = 2.*table[1, 1]*dx*dy
+            variance = max(0., diagonal+mixed) + 4.*np.finfo(np.float64).eps*(length+1)*diagonal
+            # Cauchy-Schwarz bounds the squared score error by this
+            # moment times rho**10. The removed row contributes at
+            # most 1/prior of the regularized curvature. Include the
+            # prior displacement so the series stays local even if
+            # the data are nearly flat along this direction.
+            bound = (1.+1./_PRIOR) * (variance + _PRIOR*fraction*fraction)
+            near = bound * rho**(2*(_DEGREE-1)) <= (_TOL/4)**2
         if near:
             gx, gy, xx, xy, yy = _local(table, dx, dy)
             g0 += gx
@@ -198,5 +214,5 @@ def cohort(log_gl, observed, weights=None, *, leave_one_out=False):
         raise ValueError("expected one weight in [0,1] per sample")
     full = np.empty((sites, 3))
     omitted = np.empty((n if leave_one_out else 0, sites, 3))
-    _cohort(values, np.ascontiguousarray(seen), w, full, omitted)
+    _cohort(readonly(values, float), readonly(seen, bool), readonly(w, float), full, omitted)
     return full, omitted if leave_one_out else None

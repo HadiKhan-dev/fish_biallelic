@@ -73,7 +73,12 @@ transfer resolution within a block stays fixed for either target. Subsequent
 levels follow the children and available support.
 
 The public `inference.toml` records the effective choice. Check
-`target_cm` and `blocks` in each chromosome's discovery receipt. Resume
+`target_cm`, `blocks`, `mean_span_cm` and `max_span_cm` in each chromosome's
+discovery receipt. `span_cm` in `blocks.tsv` is the genetic distance from
+the first to the last projected discovery marker on the fitted working
+map. Uncovered blocks have no length in this summary. A mapped plateau
+has length zero. The cut criterion also considers neighboring half gaps
+so the realized marker span can differ from its target. Resume
 keeps this choice. To change it, use a new run directory. The direct
 Python functions `haploom.local.pilot` and `haploom.local.discover`
 accept the same `target_cm` keyword.
@@ -170,6 +175,14 @@ error. A saved automatic pilot also binds the included chromosomes.
 
 ## Read the fitted panels
 
+The local and assembly checkpoints store signed log odds for each allele
+and for its orientation. The Python probability properties and the
+reported tables are for reading the result. A displayed probability may
+round to zero or one even when both alleles remain possible. The copying
+model, feedback and repair use the underlying log odds in both orientations.
+Start from a new discovery checkpoint when changing from the older
+probability-only development format.
+
 The [Python reader](../haploom/local_stage.py) verifies a completed
 chromosome without rerunning the fit. Run this in a fresh interpreter
 from the checkout after the small example.
@@ -212,10 +225,10 @@ quantity is unavailable.
 
 | File | What to inspect |
 | --- | --- |
-| `blocks.tsv` | One row per block and stage, `initial` or `selected`. The retained interval includes `start` and excludes `stop`. Check `projected`, `status`, active samples, row count, calls, withheld cells, ties and margins. |
+| `blocks.tsv` | One row per block and stage, `initial` or `selected`. The retained interval includes `start` and excludes `stop`. Check `projected`, `span_cm`, `status`, active samples, row count, calls, withheld cells, ties and margins. |
 | `sites.tsv` | Join `block` and `column` to the retained index. Inspect the two orientation probabilities and the selected site failure weight. |
-| `candidates.tsv` | Candidate zero represents a fitted block at this stage. Inspect its components in natural log units, origin, convergence, ties, and `distinguishable`. A rejected candidate retains its fit and separation margin with a blank objective. |
-| `rows.tsv` | Each candidate's local row index, frequency conditional on a named copy, proposed binary sequence and allele-loss ambiguity mask. A blank mask means unevaluated. |
+| `candidates.tsv` | Candidate zero represents a fitted block at this stage. Inspect its components in natural log units, origin, convergence, ties, `distinguishable`, `observation_modes` and `profile_gain_nats`. A rejected candidate retains its fit and separation margin with a blank objective. |
+| `rows.tsv` | Each candidate's local row index, frequency conditional on a named copy, proposed binary sequence and the loss and relative-phase ambiguity masks. A blank mask means unevaluated. |
 | `alleles.tsv` | One cell per representative founder and projected column. A call of 0 means REF, 1 means ALT and −1 means withheld. Inspect agreement, supporters, favourable carrier mass and confidence. |
 | `samples.tsv` | Sample indices follow the input order. Check `has_depth` before interpreting the maximum number of unexplained slots. Without depth both slots are unknown. |
 | `omissions.tsv` | Counts from recorded screens. These cover some of the proposals the search skipped. Others can also give better explanations. |
@@ -237,7 +250,7 @@ finite score margins. A median of the pooled margins can differ from a
 median of the chromosome medians. Each chromosome's `summary.json`
 includes its own `ambiguity` counts and definitions. The count
 `rejected_candidates` covers the retained profiles that failed separation.
-`rejected_leaders` counts blocks where such a profile had an intact score
+`rejected_leaders` counts blocks where a profile that failed separation had an intact score
 above the winning score by more than the numerical tie band. In those
 blocks `rejected_leader_separation_nats` gives the strongest excluded
 profile's separation. Competition and ties include eligible profiles
@@ -260,7 +273,15 @@ between markers. The default 0.25 cM target corresponds to about a 1% chance
 of at least one redraw across two homologues at the working rate. The
 partition also aims for 25 nats per active sample and four discovery
 sites per block, with at most 800 discovery sites. Weak evidence can
-favor a longer interval. In target units, a gap of length
+favor a longer interval. The target is a preference and both settings
+can yield the same partition. For instance, take 5,000 markers spaced
+0.005 cM apart with 0.05 nats of information each. Both targets yield
+ten blocks of 500 markers with 2.495 cM between the end markers. At
+that distance the working probability of at least one redraw on either
+copy is about 9.5%. Imposing the nominal span in such a region can
+produce many extra rows from poorly supported sites.
+
+In target units, a gap of length
 `d` adds `d / sqrt(4 + d²)` to each side. This is about half a short
 gap and approaches one target spacing for very long gaps. The rule
 keeps a marker desert from dominating the choice of block boundaries.
@@ -338,9 +359,16 @@ estimate of how often each row is used. On a flat genetic map these
 posterior counts equal the counts for the entire path. Across a
 crossover they can omit a row used near the other end of the block.
 They guide the search and can affect which panels it proposes.
-Growth can look past one disappointing row count. Once two
-successive counts both score below the best smaller count it stops
-expanding. It can also run out of distinct sequences or reach the
+Growth explores distinct observation patterns. One damaged sequence
+can appear different when inherited with two different partners.
+Haploom fits the leading nomination at each visited count with the
+same copying likelihood, frequency fit and regularization as final
+selection. It uses the score with each observed pattern represented,
+including the full price of each pattern. This lets growth continue
+past a nomination containing damage. Otherwise a weak founder unrelated
+to that damage can be missed. A pattern needs separate evidence to
+qualify as a founder. Growth stops after two successive scores below
+the best earlier score. It can also run out of distinct sequences or reach the
 number of sampled copies or possible distinct words. A stop concerns
 the proposals explored, without ruling out a better larger dictionary.
 
@@ -352,9 +380,19 @@ order. It computes the final sum anew at each frequency. It discards
 the product before testing another panel. A nonzero transition anywhere
 requires the full calculation.
 
-The panel score includes the forward log likelihood, the sequence
-probabilities, a prior on the row count, a frequency regularizer and
-a conditional check for loss of a copy. If there are K distinct rows,
+When a further fourfold reduction of the last change would suffice
+for convergence, the frequency fit can collect the allele summaries
+and the expected draws together. In a single-row fit the frequency
+is already fixed. The previous change only schedules computation.
+The actual update and residual still determine acceptance. Continuing
+the fit replaces all provisional summaries. On a constant map the
+terminal occupancy already supplies the draws. A one-row model
+needs no prefix cache.
+
+The panel score combines the forward log likelihood, the sequence
+probabilities, a prior on the row count, a frequency regularizer and a
+correction for uncertainty about individual alleles. A conditional check
+for loss of a copy can disqualify a panel. If there are K distinct rows,
 the count prior is
 1 / (K (K + 1)). Going from nine to ten costs about 0.201 nats for
 the count itself. Specifying the added row usually costs much more.
@@ -369,18 +407,38 @@ worst-case bound. The choice applies to the complete sequence, with no
 comparison to another candidate row. Subtract log(K!) from the panel
 cost because row order carries no information.
 For example, with equal allele frequencies at all 627 markers,
-a tenth row costs 627 log(2) − log(10), about 432.30 nats.
+the prior cost of a tenth row is 627 log(2) − log(10), about 432.30 nats.
 A one-marker variant pays the same price as any other row under
 those equal frequencies. This limits the incentive to split a founder
 to explain shared read errors. Two genuinely different founders with
 only one distinguishing site can also be indistinguishable in a local
 fit, especially when few copies carry the distinguishing allele.
 
-Every proposed row pays for the full word, including alleles without
-an observed carrier. Increasing the number of concordant sites can
-therefore hide a real founder with few distinguishing sites. A single
-site provides limited evidence even at high depth because the model
-allows genotype errors. Extra copies and independent differences help.
+For each proposed allele, hold the other alleles and fitted frequencies
+fixed and sum over copying paths with that allele set to REF and ALT.
+Let z be the resulting log odds for ALT including the change in the word
+prior. The log mass of both possibilities relative to the more likely one
+is log(1 + exp(−|z|)). This is almost zero for a resolved allele. When
+neither allele has any evidence and the prior is symmetric, it restores
+log(2) nats. A repeated founder has one allele, so both copies change
+together. The same rule applies at every depth.
+
+Add these contributions within each row to the log probability of its
+sequence. Order the resulting values from most negative to least negative.
+For the row at rank r, add log(r) to account for row permutations, up to
+the remaining cost of that row. If a row has no information it pays
+nothing and cannot reduce the cost of the other rows. Holding the other
+row scores fixed, this gives the minimum over all subsets. Indeed the
+minimum for a given size r uses the first r values, and the successive
+increments increase with rank.
+
+The candidate table reports the signed difference from the ordinary
+whole-word prior as `sequence_adjustment_nats`. Usually the adjustment
+restores some of the cost of uncertain alleles. It can also remove a
+permutation bonus on an unusually common word. This regularized score
+uses conditional evidence with the other bits and frequencies fixed.
+It does not integrate all interacting changes or provide calibrated odds
+for the number of founders. Refitting a candidate can change every row.
 
 The numerical interface can also accept a prediction F learned outside
 the whole target block. It combines F with each product separately,
@@ -452,31 +510,235 @@ throughout the block, including the possibility of an unnamed copy.
 These approximations only nominate sequences. The full comparison
 retains every observation, the map, read ordering and frequency fit.
 
-Each full fit must pass the same separation test to lead the search
-or appear as a possible winner. At nomination, after competing rows
-and after joint edits, a rejected panel whose intact score is
-competitive can suggest deleting an unsupported row. Try both that
-removal and an ordinary refinement of the surviving panel. Each of
-those repair steps has a linear budget in the largest fitted row count.
+Every edit competes on a complete explanation of the observations.
+For example, a damaged founder may give two different patterns of
+reads when inherited with two different partners. Both a proposal
+with a rare extra founder and a proposal without it must have the
+opportunity to explain the damage. Removing an observation pattern
+before trying the edit could leave the unedited panel with an unfair
+advantage. Test which rows can be named after comparing the full fits.
 
-At each descent step, take the tied eligible leaders with at least
-two rows together. Fit every single-row removal from the group if the
+At each descent step, take the tied observation leaders with at least
+two rows together. Compare every single-row removal from the group if the
 total rows in the group fit the initial leader's row count K and
 some refinement budget remains. Otherwise record the omission. For
 example, two tied eight-row panels need sixteen trials in a round
-with eight slots. The search records the omission for the whole group. The top eligible removals can receive further refinement
+with eight slots. The search records the omission for the whole group. The top removals can receive further refinement
 even if they lose to their parents. Repeat only on improvement.
-If every removal fails separation, record this and end the descent.
 When a removal beats its parent the search retains the two best
-eligible removals if available. This preserves the second score for
+removals if available. This preserves the second score for
 `margin_nats` even if both panels beat the parent. Only the leading
 removals receive refinement. Other trials contribute to the omission
 counts. Discovery, selection and feedback use the same challenge.
 The bit length of the initial K limits the number of rounds. Up to K removals in total can
 receive full repairs. A tied group that would exceed the remaining
 budget stops the descent with an explicit omission. These bounds keep
-the search within O(K³ log K) work at fixed block length, sample size
+the search before phase comparison within O(K³ log K) work at fixed block length, sample size
 and iteration limits.
+
+Every single-row removal in an admitted round competes. To bound
+its best possible score, temporarily replace each named frequency
+by one in the forward sum. The unassigned weight stays fixed. Before
+normalization, contributions to each terminal density are sums of
+nonnegative products, so this can only increase those densities.
+
+For a terminal pair i,j, putting back the two terminal weights
+multiplies its mass by f_i f_j, at most (f_i + f_j)/2. The unassigned
+multiplier is one. Let U be the terminal count for unassigned copies
+and C_i the terminal counts for named rows, including both orders
+under the bounding weights. Count an inactive library as two
+unassigned copies for this calculation. The arithmetic mean of the
+likelihood ratios over N libraries is at most (U + max C_i)/(2N).
+The product of ratios is at most that bound to the power N. Add
+the count term and an allowance for rounding. Both regularizers
+omitted from this upper score are nonpositive.
+
+Try less frequent rows first to obtain a useful score early. Before
+a removal beats its parent, the best scored removal is a lower
+bound on the runner-up should another one win. After a winning
+removal, use the second-best removal seen. Skip an optimization
+only if its ceiling is strictly below that floor and outside the tie
+allowance. The full intact score can also rule out a row before
+its damage diagnostics are needed. Removals that cannot enter
+the retained set are counted together as before.
+
+### Test relative phase
+
+Two ends can each be well determined without identifying which ends go
+together. The check acts on the named founders in every leading model,
+including a leader discovered by refitting after a removal. For each pair
+consider sites where the two sequences differ and their fitted patterns
+agree within each label. Disputed bases cannot tie the two ends together.
+
+For nomination, compute ordered constant-pair weights under the
+fitted frequencies. The unassigned copy retains its estimated
+mass and background allele probabilities. The carrier probability
+of a named row is its expected copy count less the probability of
+carrying two copies of it.
+
+When comparing two labels i and j, start the other partners and
+their forms at their fitted frequencies. Give i and j their mean
+frequency, preserving their combined mass and the relative weights
+of forms within each label. This keeps the screen from preferring
+a phase just because i is more frequent than j. For a label whose
+fitted mass f becomes g, add log(g/f) to each copy of that label in
+the ordered pair table. Normalize the original and exchanged masses
+under this same change of weights.
+
+Test every physical cut. Also build groups of markers observed in
+the same libraries, including groups interleaved in physical order.
+In each library link consecutive informative differences, skipping
+holes. The contrast d is the absolute difference between carrier
+probabilities. At a marker take the largest absolute log likelihood
+change for a single allele substitution, allowing either partner
+allele. With u the smaller such value at the two ends, the link gains
+d (1 − exp(−u)). Sum separately for libraries favouring each label.
+For the two resulting supports a and b, rank the link by ab/(a+b).
+This is half the harmonic mean and zero if only one side is represented.
+Repeated copies from one side cannot dominate two sets with support
+for both labels. For equal ranks prefer greater a+b, so measured
+one-sided links come before gaps. Merge the strongest links first for a spanning tree,
+completing disconnected parts with zero-weight links. Retain nested
+partitions as well as individual pieces. Link weights only propose
+groups. They contribute nothing to the likelihood.
+
+For a proposed exchange between i and j, group the posterior mass
+of ordered pairs as follows.
+
+* Pairs containing neither disputed row or one of each keep their
+  dosage. For each partner, keep the largest two label weights
+  and sum the tail in log space. Remove any leading weights that
+  are excluded before subtracting a smaller one. At least a third
+  of the sum remains at the subtraction, even for extreme weights.
+* For each other partner form, including the unassigned copy,
+  combine the mass for i plus that partner with the mass for j plus
+  the same partner. Include both copy orders.
+* Combine the two-copy states i,i and j,j into one further group,
+  summing over forms within each label.
+
+Hold the partner fixed across the entire partition. Within a group,
+sum the log likelihood change from i to j on each side using only
+eligible differences. Call these sums x and y. In the two-copy group
+both alleles change together. Giving both orientations the same prior,
+the ratio of exchanged to original likelihood for this group is
+
+    (exp(x) + exp(y)) / (1 + exp(x + y)).
+
+For example, a completely unobserved side gives x = 0 and the ratio
+is one. Several heterozygous markers share one possible partner.
+They cannot each choose a new partner or each count the support
+for identifying that partner again.
+
+For each library add the unchanged mass and all the weighted ratios.
+The same sum with every ratio set to one supplies the original
+mass. Divide both by the same constant. This step exactly compares
+the two constant-pair likelihoods on an undisputed panel at the
+pooled frequencies. Where several forms represent one label, the
+forms determine the group mass. Only differences agreed within
+each label determine its orientation.
+
+Several libraries could change partner together. Keeping the
+starting frequencies fixed can make either arrangement appear to
+win when supplied first. For each arrangement separately, accumulate
+expected copies from its normalized pair weights. The two labels
+start at equal frequencies, then each receives its own count. A
+library can change its assignment between them even at K = 2. Count
+a mixed pair once for each label and count a homozygote twice for
+its label. Hold relative shares of forms within i or j fixed. Each
+external form has its own frequency. Unassigned copies have fixed
+mass. Include a half count per form in its frequency group.
+
+Let c be these adjusted counts, C their sum and f the current
+frequencies within the named population. The gain in the expected
+complete-data objective at the update f′ = c/C is
+
+    sum_r c_r log(f′_r / f_r).
+
+This is a lower bound on the gain in the penalized constant-pair
+fit from one expectation-maximization update. It comes from
+maximizing the expected log prior on the copy draws with the same
+frequency penalty as the full fit. Add the gain to each log
+likelihood. Challenge the exchange if the difference in these
+adjusted scores favours the original by less than log 9 within
+rounding tolerance. This screening approximation does not certify
+a bound on the difference after the full refit.
+
+There is a cheap bound on a group's contribution. Let P and Q
+be the sums of the positive log changes and the magnitudes of the
+negative changes across the eligible markers. The numerator is at
+most exp(P) + exp(−Q), achieved by separating the two signs. The
+denominator is 1 + exp(P − Q). Their ratio is at most exp(min(P,Q)).
+Skip a group only when its weighted bound is below its share of
+machine precision relative to the unchanged mass.
+
+Try exchanging ends across each weak physical or tree partition.
+Among libraries observing a disputed site, sum d on libraries reaching
+only one of the two sides. Assign the disputed site to the side with
+more support. A tie leaves it out. These sites travel with an end but
+cannot certify its connection. Complementary exchanges can coincide
+or produce different hypotheses when observation patterns disagree.
+Cross the distinct pieces of each label with those of the other,
+retaining the alleles that were actually proposed. A combination that
+would expand the number of observation patterns cannot be tested as a
+rearrangement. Count it as untested and withhold the affected phase.
+
+The screen decides which new alternatives to fit. A two-row exchange
+that is already fitted must still compete, including when a challenger
+becomes the leader. Cancel identical rows and check that the remaining
+two words have the same sum at every site under both arrangements.
+Use the same evidence for these rivals and for newly fitted exchanges.
+Several observation models can reduce to one named panel. Resolve
+them first. Only explanations tied with that panel's highest score
+can contribute to either its phase comparisons or its release.
+A worse explanation of the same panel gets no additional vote.
+
+Every priced exchange competes in the complete ordered copying fit,
+with the map, refitted frequencies and outside context. The empirical word penalty can
+help choose a dictionary but cannot establish phase. Keep equally priced
+phases for consensus. If a fitted comparison cannot distinguish the
+two choices at odds of 9 to 1, withhold the less extensive side or both on
+a length tie. A weak orientation already prevents release and retains
+its measured evidence. Where a single-site comparison could otherwise
+release an uncertain connection, separate a disputed pair from the
+unaffected group. An exchange of two labels changes one shared sign.
+The conditional genotype can remain a heterozygote even with equal
+odds for its two orientations. Overlapping disputes with no unique
+partner do not establish a shared sign. A shared
+base remains callable when all the plausible phases agree on it.
+Orientation can be unknown while a heterozygous dosage remains supported.
+
+A library contributes at most L−1 links on L sites. There are
+O(L min(N,L)) distinct edges. Sorting takes O(N L log L) work per
+pair of named rows. Scoring all cuts for a fixed partner uses one
+pass each over the physical order and the tree. Including unchanged
+mass and all partners, time is O(N L K² (K + log L)) per leading
+panel and peak storage is O(N K L + (N+L) K²).
+
+For the whole search let W be the widest fitted panel before the
+phase comparisons. Exchanges and removals cannot increase this
+width. A leading panel spends one unit per observation mode from an
+allowance of W (1 + floor(log₂ W))². Each unit can require work
+across every pair of named rows. This keeps the total within
+O(N L W³ log²(1+W) log(1+L)) even if new leaders keep appearing.
+If a tied layer cannot be examined in full, report its size under
+`unexamined phase leaders`, withhold calls and leave margins blank.
+The screen uses constant pairs and one frequency update per arrangement.
+A two-sided bridge can outrank one-sided groups even when those groups
+contain many observations. With a single proposed phase this can leave
+an alternative untested. The full search also grows competing panels.
+The screen can miss an exchange when the map permits a change of partner,
+a refit moves the weights, or a sparse group escapes the partitions.
+The 9:1 criterion applies to actual comparisons. It does not certify
+odds against untested arrangements.
+
+Up to K new phase dictionaries can receive full fits. If an entire tied
+layer exceeds the allowance, leave the affected margins blank. Intersect
+the pieces on either side of every weak physical cut with the
+interleaved groups. A piece containing a strict majority of
+distinguishing sites keeps its assignment under every proposed
+cut. An untested connection can withhold the other pieces, or all
+of them if no such anchor exists. There is no special path for a depth, read
+type or K. The same check applies to discovery, selection and feedback.
 
 A poor ranking or a misleading constant-pair approximation can hide
 a better solution.
@@ -489,15 +751,15 @@ unvisited counts. Weak or private rows can be missed.
 Each local marker block has two full-cohort results.
 
 1. The **initial** fit estimates exposure. The strict training search
-   proposes the leaders at each count and alternatives within ten nats
-   of the best score. The initial fit compares these panels and a
+   passes alternatives within ten nats of its best fitted score and
+   the leaders one row above or below that winner. The initial fit compares these panels and a
    single pooled sequence on all observed libraries. It fits new
    frequencies and recomputes support under the working observation
    law. If the depth profiles cannot supply an independent split,
    the full cohort must generate the proposals itself.
 2. The **selected** fit can change any row and the count. It searches
    the full cohort under the chromosome's pooled unexplained-copy mass.
-   The initial leaders and close alternatives supply starting sequences.
+   It receives the same shortlist rule from the initial fit.
    All observed libraries participate in growth, including carriers of
    a sequence that never occurred in training.
 
@@ -528,28 +790,197 @@ its two homologues, each with probability one half. A missing observation
 changes neither likelihood. Both contrasts keep read order in the
 intact evidence.
 
-Compare each row against every other row where they differ. Sum
-the conditional log evidence for keeping that row across those sites.
-The weakest such margin is `separation_nats`. A singleton has no rival.
-A margin below zero beyond numerical tolerance means that suppressing
-those distinguishing alleles fits the observations better in this
-comparison. Such panels can still suggest a repair. A tie can retain
-the count with the disputed bits unresolved. A pooled singleton is a
-candidate in every fit. Check `omissions.tsv` for unvisited counts.
+For two rows i and j let D be the sites at which they differ and S
+the full interval between the first and last of those sites. A caller
+can suppress one allele while preserving depth. Physical loss can reduce
+the yield on D or on S. In particular, an observed heterozygote inside
+the interval can contradict loss even where i and j have identical bases.
 
-At release Haploom also asks where a loss could lie. It averages
-over affected founders or libraries and nonempty contiguous intervals.
-Each interval receives the sum of the conditional log ratios within it.
-A running log sum weights the intervals by their likelihood ratios.
-Intact and affected explanations have equal starting weight. A responsive
-bit is withheld if its loss probability meets the abstention cost.
-This location check adds no second term to the founder count score.
+Let q be the expected number of affected copies at a site under the
+intact fit. A non-carrier keeps full exposure. A carrier of one copy
+keeps half. A carrier of two keeps none. The expected retained fraction
+is 1 − q/2 both at positive depth and at measured zero. The implementation
+sums the surviving masses directly. Conditioning q a second time on
+having observed a surviving copy can make the depth comparison reward
+an artefact of missing coverage. Missing AD supplies no measurement,
+including when only one AD count is available.
 
-This is a **composite comparison**. Neighboring contrasts condition on
-overlapping evidence. The library contrast averages over the surviving
-homologue separately at each site. A single event may dominate others,
-and a long partial loss can obscure support elsewhere in the block.
-These diagnostics cannot estimate a physical rate of deletion.
+A long molecule can supply many correlated observations. Within each
+library use the same physical sharing curve as QC. Give each measured
+site weight 1 divided by one plus the sum of its predicted overlaps
+with all other measured sites in the block. Divide again by the larger
+of one and that library's depth dispersion when available. A group of
+m markers always sharing the same molecules contributes one unit before
+dispersion. This adjusts the deletion comparison. The original counts
+still generate the genotype likelihoods and enter the copying model.
+
+Within each fold, fit the library and marker yields on available cells.
+Apply the weights to counts and exposures together, normalizing each
+library to its weighted total. For a proposed loss, multiply affected
+exposures by the retained fractions and restore the library totals.
+Normalize each table separately within a marker. The depth contrast
+A(T) for footprint T sums weighted counts times the log ratio of the
+two within-marker shares. With no depth information A is zero. A shared
+change of site yield alone gives no preference for loss in a group.
+
+For allele evidence, compute sharing on the informative footprint T.
+Include other covered markers in T only. A distinguishing site retains
+one effective observation if the same fragment also covers untested
+markers. Two independent distinguishing sites retain two even when
+each shares a read with many untested markers. Sum the weighted
+conditional log likelihood ratios for suppressing row i to obtain G(T).
+Depth dispersion belongs to the yield comparison A(T) alone. The
+genotype likelihoods already account for uncertainty about alleles.
+
+The implementation indexes occupied lag bins as ranges on the block.
+Let w be a marker's full allele weight and d the sharing mass removed
+with the other sites. Its weight on the retained footprint is
+w/(1 − wd). The two directions of the comparison use the same ranges
+and the same weights. With no overlap this reduces to the original sum.
+For each excluded site, one vector counts observations that share
+reads through that position in all libraries. Subtracting two vectors gives every library's
+count inside a lag bin. Each comparison reuses the same packed weights
+and needs one private table of counts with at most N × L entries. The
+controller reserves this space for every concurrent comparison.
+
+The mechanism has equal prior odds for depth-preserving and physical
+loss. Split physical
+mass equally between the two footprints. They coincide for contiguous
+differences, so that the two half weights recombine. Directional odds are
+
+    E(i,j) = exp(G(D))/2 + exp(G(D) + A(D))/4 + exp(G(S) + A(S))/4.
+
+Before computing every profile, bound G at each site by allowing all
+discounts for shared observations to be removed separately for either
+sign. For the yield term first condition each marker on its total.
+Restoring library totals multiplies the exposure of one library by
+exp(s). By Jensen's inequality its gain is at most s times the
+observed minus predicted library count before scaling. With lost
+exposure z and initial total r, s = −log(1 − z/r) is convex. Bound
+a positive initial residual using the chord from zero to total possible
+loss. At affected sites add the positive decrease in expected count
+times the maximum s. This is additive over any proposed footprint.
+A zero surviving exposure gives no finite upper bound.
+
+The technical component alone gives a lower bound on the largest pair
+odds. Skip the two directions together only when both upper bounds are
+below this lower bound and the threshold for withholding a call. Include
+a rounding allowance in the direction of doing more exact work.
+
+The pair's loss odds are the arithmetic mean of E(i,j) and
+E(j,i). The smallest negative log of these pair odds is
+`separation_nats`. A singleton has no rival. Suppression must beat
+the intact interpretation after integrating direction to disqualify a
+panel. A repair can remove a row only if the directional comparison
+also favors suppressing it. The whole-span term contributes
+exp(G(S) + A(S)) / (4(1 + E(i,j))) to the conditional probability of
+loss between the differences. If this reaches the abstention threshold,
+withhold the intervening bases too. A base shared by all the apparent
+forms is not proof it survived a deletion. A tie within numerical tolerance can retain
+the count with disputed bits unresolved. A pooled singleton competes in
+every fit. See `omissions.tsv` for unvisited counts.
+
+Suppose a common founder has a missing segment. When the other
+parent supplies different sequences, the apparent words can differ
+in that segment. A direct comparison of a smaller undamaged panel
+with a larger fit that explains that damage can obscure a rare founder
+elsewhere. Instead, draw an arrow from each disputed pattern to
+every alternative that passes its directional loss test. Find the strongly connected components once and consider
+those with no remaining outgoing arrows first. Within this set use
+the least disputed pattern, preferring the better occupied one and
+then the one explaining more neighbours. Canonical order resolves a
+remaining tie. Remove only patterns pointing directly to a survivor.
+Each row and column retires once, for O(K²) work. Each suppressed row
+maps directly to a remaining witness supported by its directional
+loss comparison.
+
+Refit the narrower panel. Test whether it wins on its own evidence.
+Higher prices precede lower ones and equal prices prefer wider parents
+for the purposes of exploration. Charge each distinct reduction once,
+allowing one first contraction per rejected profile, one full descent
+of the widest panel and one additional contraction per new phase fit.
+The number of new profiles is at most linear in the original number
+of candidates and their maximum width. A narrower refit can score
+higher than its parent. If an entire tied layer cannot be evaluated,
+report the omission and leave both calls and margins unresolved.
+Compose the reduction maps in order of increasing panel width. Select
+the best explanation for each destination using the unrounded score,
+then canonical sequence order. Combine the uncertainty masks of all
+contributors tied with that same maximum.
+
+The eligible price of a named panel is the best score of its own
+observation patterns, including its own narrower fit. All patterns pay
+their full sequence and count costs. Retain the ordinary copying states
+of that winning explanation. Sum the fitted frequencies within each
+named label and calculate each shared allele replacement and suppression
+across its whole group. Compare setting every copy to ALT with
+setting every copy to REF even when the original observed forms
+disagree. Each pair of different patterns from the same
+label carries two copies of that label. A disagreement that admits
+mutual loss stays disputed. A single arbitrary partner cannot replace
+the evidence of the others. Carry both the winning sequence set and the
+supporting observation patterns to the next fit as nominations only.
+
+The candidate table reports the number of fitted patterns as
+`observation_modes` and the gain over the narrower panel's own fit
+as `profile_gain_nats`. For each eligible panel the narrower model's
+score components are retained, while its reported frequencies sum
+the contributing observation states. The stored `mode_source` is the
+index of that observation model or −1 for a direct fit. Its mapping
+to the reported labels is stored in the eligible candidate's `labels`.
+A genuine founder can remain unresolved when
+only a few sites or copies distinguish it.
+
+At release the directional odds concern the allele on a particular row.
+For localization, each founder has an intact state and all contiguous
+damage intervals, with endpoints uniform over valid pairs. Each of the
+K founders and N informative libraries has prior odds 1/(K+N) of a
+damage event. Different sources can be affected simultaneously. Their
+normalizers cancel when assessing one row. A severe problem elsewhere
+therefore cannot by itself turn a disputed allele into a release. The
+raw per-library contrasts remain available as diagnostics.
+
+A forward and backward log sum measures risk at each site across
+all intervals. The conditional calculation holds depth fixed. The
+joint calculation averages technical and physical loss with equal
+weights for the entire event. To localize it in linear time, hold
+the fitted library yields fixed and condition each marker on its
+observed total. The marker-wide physical contrast adds the observed
+counts times the log retained fraction and subtracts the total times
+the log mean retained fraction weighted by baseline exposure.
+
+Sharing depends on the interval being tested. A short deletion can
+be hidden by the many other markers on a long read if a whole-block
+weight is used everywhere. For each site, group intervals by the
+distance to their farther endpoint. A singleton contributes the
+undiluted allele contrast. A farther endpoint at least r and less
+than 2r markers away covers at least r sites on one side, and at
+most 4r−1 sites altogether. Use powers of two for r and sum library
+bounds before taking the extreme across possible distances.
+
+When this bound cannot certify a decision, partition the possible
+start and end pairs by symmetric halving. Apart from singleton choices,
+the variable range of either endpoint is at most half the common
+core. Each included marker shares at least with the sites between
+it and that core and at most with those on the longest possible
+interval. A forward and backward sum gives upper mass covering
+the marker and lower mass elsewhere. Divide the former by the sum
+of both for an upper risk. There are linearly many groups of total
+span O(W log W) for width W. This conservative bound can withhold
+a call which a direct sum would permit. It never discards a possible
+loss based on whole-block dilution.
+
+A call must remain supportable under both readings of coverage. Use
+the larger of the two normalized risks for withholding a responsive
+allele. This conservative decision protects calls where the fitted
+depth law is uncertain. Neither risk contributes another term to the
+founder count score.
+
+This is a **composite comparison**. Adjacent conditional contrasts use
+overlapping evidence. The read covariance is estimated from aggregated
+depths. A single interval within one row can obscure additional damage
+elsewhere on that same row. The comparisons do not estimate a population
+rate of structural deletion.
 
 ### Allele calls and confidence
 
@@ -599,6 +1030,17 @@ for each row. The column summaries show the lowest group weight.
 A simulation of both homologues from separate marginal probabilities
 can erase evidence for heterozygosity. The pilot and calibration first
 predict dosage within each tied panel and then average predictions.
+
+The names on local rows are arbitrary. To align a proposed row across
+tied dictionaries, consider its nearest word in each. Count the sites
+where these words disagree. On the remaining sites, every competing
+word must differ more often than that count. This proves the match
+is unique from any of the tied dictionaries. An example is 000000
+and 111111 tied with 000011 and 111100. The first four bases agree
+under a unique alignment. The last two have no resolved connection
+to the first four. Both arrangements remain available to assembly.
+Rows without a proved correspondence share an exchangeable class.
+A missing class in one dictionary cannot support a consensus call.
 
 A local call needs agreement across tied explanations and at least 0.9
 support for the allele after accounting for orientation. Withholding
@@ -703,8 +1145,11 @@ if any checked product is stale or unreadable. Inspect `contigs` for
 raw observations and `discovery` for local fits. A chromosome can be `missing`, `partial`,
 `complete` or in `error`. Each partial checkpoint reports the planned
 `blocks` and committed `initial` and `selected` counts. The chromosome
-has a single checkpoint and one writer. It records each result with its
-planned block number as soon as it finishes. The counts alone do not
+has a single checkpoint and one writer. It groups completed replies
+already available at each write, keeping the planned ordinal of every
+block. A data sync precedes the group's commit flag. An interruption
+before publication leaves the earlier committed groups available and
+the incomplete group eligible for recomputation. The counts alone do not
 identify which blocks finished. Calibration must also commit before a
 chromosome is complete. Restart from the run directory to fit the missing
 blocks, even after copying a partial chromosome. For completed panels `tables_current`
@@ -719,8 +1164,10 @@ together. When many blocks are ready, a worker can fit a wide block in a
 separate interpreter. The parent reads the counts and sends only the
 calibration entries needed by the block. The worker computes its likelihoods
 and fits its rows. During the fit, the controller can lend idle cores to that
-worker for independent batches of samples. It reserves scratch space for
-each loan and releases it when the worker returns. Positions within a
+worker for independent sample batches and founder pairs. It reserves the additional
+scratch space as a group. When another caller needs the capacity, the
+worker returns the loan after the current batch finishes. Any remaining
+loan ends with the worker's reply. Positions within a
 sample stay in order. Small blocks can start while a larger one waits for RAM. If a panel needs
 more space, the writer saves the completed work before the controller
 replans. Reductions, published rows and table entries follow genomic
@@ -736,9 +1183,11 @@ resources and resume. The first call can also need compilation.
 
 Score both complete local fits against the hidden founder sequences with
 the same markers and samples that entered the public analysis. The
-default evaluates the selected panels. Supply `--stages initial` to
-inspect just discovery, `--stages selected` to require selection, or
-`--stages all` for both. Use `--contigs` for an included subset.
+default evaluates the latest complete result on each included chromosome.
+This can combine assembly on one chromosome with selection on another.
+Use `--stages initial` for discovery or `--stages selected` for a uniform
+selection comparison. Choose `--stages all` to include every available
+stage, including assembly. Use `--contigs` for an included subset.
 
 ```sh
 bin/haploom evaluate simulated-panels --stages all --output local-scores --cores 2 --memory-limit 2GiB
@@ -754,6 +1203,39 @@ chromosomes, samples, stored evidence and fitted positions. The inference
 commands never need this extra truth argument. Automatic selection
 (`available` or `all`) records unfinished chromosomes under `skipped`.
 An explicit stage requires all requested dictionaries.
+
+### Count distinct recovered sequences
+
+Start with the sequence counts in `founder_components.csv`. A target is
+a founder transmitted somewhere in that interval, according to the
+homologue counts used for evaluation. Count identical sequences once on
+the evaluated markers. The same sequence in different blocks counts once
+in each block. A projected block with zero inferred rows contributes
+every distinct transmitted sequence to the missing count. Its markers
+remain uncovered. A block without projected markers has no local sequence
+target. The chromosome summary adds those local counts. It does
+not estimate the number of chromosome-length founders.
+
+| Measure | Meaning |
+|---|---|
+| `distinct_transmitted_sequences` | Number of distinct targets in the unit |
+| `recovered_sequences`, `missed_sequences` | True sequences with and without a unique closest assignment from at least one nonempty predicted row |
+| `repeated_sequence_rows` | Further unambiguous rows pointing to an already credited sequence |
+| `empty_sequence_rows`, `tied_sequence_rows` | Predictions with no calls, or with calls at equal minimum distance to multiple distinct targets |
+| `rows_without_transmitted_target` | Nonempty predictions in units with no eligible truth |
+| `unassigned_sequence_rows` | Total of the preceding four categories |
+| `strong_sequence_matches` | Distinct targets with a unique nearest assignment covering at least 90% of the unit and disagreeing at no more than 1% of called alleles |
+| `sequences_without_strong_match`, `rows_without_strong_match` | Distinct targets and predictions left over after crediting at most one strong match per target |
+| `row_count_deficit`, `excess_row_count` | Positive shortfalls and surpluses in row number relative to distinct targets, counted separately in each interval |
+
+Distance counts disagreements on called sites. A weak match can contain
+substantial errors or little sequence. Repeated assignments may include
+different fragments of a founder. Distinct identity recovery and both
+strong-match shortfalls therefore accompany the row-count differences.
+These are evaluation rules only. The original all-founder assignment and
+allele error totals below remain separate.
+
+### Read the files
 
 * `summary.json` lists every configured chromosome under `configured`,
   those kept for reconstruction under `included` and the scored set

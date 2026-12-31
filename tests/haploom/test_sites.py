@@ -7,7 +7,7 @@ import pytest
 
 from haploom.coordinates import Chromosome
 from haploom.genetic_map import load_map
-from haploom.sites import _kernels, _probabilities, _profile, draw_sites
+from haploom.sites import _kernels, _probabilities, _profile, _race, draw_sites
 
 
 def _flat(first, last):
@@ -38,6 +38,19 @@ def test_carried_changes_within_two_plateaus_and_at_terminal_base(tmp_path):
         _draw(axis, tree, count=len(expected) + 1)
 
 
+def test_overlay_applies_all_coincident_knots_before_scoring():
+    a = np.array([12, 15, 21, 21, 41, 42])
+    b = np.array([12, 12, 16, 21, 32, 42, 42])
+    x = np.arange(len(a), dtype=float)
+    y = np.array([0., -np.inf, 0., -np.inf, 0., -np.inf, 0.])
+    starts, log = _kernels()[3](a, x, b, y)
+    cuts = np.union1d(a, b)
+    np.testing.assert_array_equal(starts, cuts)
+    expected = x[np.searchsorted(a, cuts, side="right")-1] + y[np.searchsorted(b, cuts, side="right")-1]
+    # Above addition-order noise and well below a meaningful score change.
+    np.testing.assert_allclose(log, expected, rtol=1e-8, atol=1e-9)
+
+
 def test_exact_weighted_race_subset_probabilities():
     # Enumerate every ordered result by successive weighted sampling and
     # compare *joint* unordered subset masses. This also tests draws with
@@ -51,13 +64,13 @@ def test_exact_weighted_race_subset_probabilities():
             remaining -= weights[i]
         expected[sum(1 << i for i in order)] += probability
 
-    _, race, locate = _kernels()
+    locate = _kernels()[2]
     starts, widths = np.array([1, 4]), np.array([3, 2])
     log_rate = np.log([1.0, 4.0])
     rng = np.random.Generator(np.random.Philox(941))
 
     def trial():
-        hits = race(widths, log_rate, 3, rng)
+        hits = _race(widths, log_rate, 3, rng)
         bp = locate(starts, widths, hits, rng)
         return np.bitwise_or.reduce(1 << (bp - 1))
 

@@ -1,5 +1,7 @@
 """REC39. A change in the partner of a rare row can imitate an allele error."""
 
+from scipy.special import logit
+from tests.haploom.bit_fixtures import ProbabilityRows
 from dataclasses import replace
 from itertools import combinations_with_replacement
 from types import SimpleNamespace
@@ -84,7 +86,7 @@ def _inputs(proposed, dosage):
         sites = np.arange(start, start+WIDTH)
         h = proposed[:, sites]
         alt = .001+.998*h
-        selected = SimpleNamespace(calls=h, alt_probability=alt, calibrated_alt_probability=alt.copy(),
+        selected = ProbabilityRows(calls=h, alt_probability=alt, calibrated_alt_probability=alt.copy(),
                                    row_orientation=np.ones_like(h, float), failure_probability=np.zeros(WIDTH),
                                    orientation_groups=np.broadcast_to(np.arange(len(h))[:, None], h.shape),
                                    has_depth=seen[:, sites].any(axis=1))
@@ -279,7 +281,7 @@ def test_filling_one_label_cannot_split_a_different_unchanged_label(failure):
 
     def block(start, calls, p, phi=0.):
         labels = np.broadcast_to(np.arange(len(calls))[:,None], p.shape)
-        selected = chromosome._Selected(calls, p, np.ones_like(p), labels, np.full(p.shape[1], phi))
+        selected = chromosome._Selected(calls, logit(p), logit(np.ones_like(p)), labels, np.full(p.shape[1], phi))
         stop = start + p.shape[1]
         return local.LocalResult(start, stop, np.arange(start, stop), None, selected)
 
@@ -318,8 +320,8 @@ def test_split_score_matches_a_new_graded_table_at_the_original_source_prior(ori
     p = .06+.88*h[0,target.indices]
 
     def build(alt):
-        item = chromosome._Selected(np.full(alt.shape, -1, np.int8), alt,
-                                    np.full_like(alt, orientation), np.zeros(alt.shape, int), failure)
+        item = chromosome._Selected(np.full(alt.shape, -1, np.int8), logit(alt),
+                                    logit(np.full_like(alt, orientation)), np.zeros(alt.shape, int), failure)
         blocks = (panels.blocks[0], replace(target, selected=item), panels.blocks[2])
         return blocks, path_search.prepare(data, blocks, pos, MASS, map)
 

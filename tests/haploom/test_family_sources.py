@@ -310,12 +310,14 @@ def test_family_evidence_neutralizes_roundoff_but_keeps_weak_heterozygote_suppor
     logs = np.log(np.tile([.25, .25, 1.], (3, 3, 1)))
     logs[2, 2] = np.log([.8, .8, 1.])
     axis = np.arange(3)
-    fit = SimpleNamespace(samples=("a", "b", "c"), contig="x", kept=axis)
-    panel = SimpleNamespace(indices=axis, intervals_morgans=np.zeros(2))
+    fit = SimpleNamespace(samples=("a", "b", "c"), contig="x", kept=axis, sharing=None,
+                          positions_bp=axis+1, observed_samples=np.full(3, 3),
+                          frequencies=np.tile([.25, .5, .25], (3, 1)),
+                          intervals_morgans=np.zeros(2), fallback_bp=np.zeros(2, np.int64))
 
-    def tiles(_, indices):
+    def tiles(_, indices, project):
         for at in (indices[:1], indices[1:]):
-            yield SimpleNamespace(original=at, log_likelihoods=logs[:, at], background=[.25,.5,.25])
+            yield project(SimpleNamespace(original=at, log_likelihoods=logs[:, at], background=[.25,.5,.25]))
 
     # At the flat boundary the normalized pair correlations are 1 and
     # the following two cosines, computed over shared coordinates only.
@@ -324,7 +326,7 @@ def test_family_evidence_neutralizes_roundoff_but_keeps_weak_heterozygote_suppor
     expected = np.median(cosines) / np.mean(cosines)
     for gap, exposed in ((0., False), (4*np.finfo(float).eps, False), (1.e-11, True)):
         logs[0, 0] = [-gap, 0., -gap]
-        raw, _, _ = _evidence([fit], [panel], tiles, 0., 0.)
+        _, _, _, raw = _evidence(iter([fit]), tiles, 5., 0., 0.)
         assert bool(_contrast(raw)[1][0, 0]) is exposed
         model = FamilyModel(one_source(raw, [.5]*3), [(0, 1)])
         np.testing.assert_array_equal(model._slot_ids([0, 1, 2], 1), [0 if exposed else -1, 1, 2])

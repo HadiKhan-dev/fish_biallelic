@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from haploom import quality_stage, runs
+from haploom import quality_stage, resources, runs
 from haploom.invocations import invocation
-from haploom.resources import NodeBudget
+from haploom.resources import NodeBudget, _workload
 
 DOCS = Path(__file__).resolve().parents[2] / "docs/examples"
 
@@ -51,10 +51,10 @@ def test_rebuild_without_variant_files_then_repair_one_sibling(tmp_path, monkeyp
     exclusive = runs._exclusive
     requests = []
 
-    def observe_lock(folder, timeout):
+    def observe_lock(folder, timeout, **kw):
         if folder == target:
             requests.append(node.snapshot().cpus)
-        return exclusive(folder, timeout)
+        return exclusive(folder, timeout, **kw)
 
     monkeypatch.setattr(runs, "_exclusive", observe_lock)
     result = quality_stage.render_quality(home, state, ["chr1", "chr2"], target, budget=node)
@@ -64,6 +64,8 @@ def test_rebuild_without_variant_files_then_repair_one_sibling(tmp_path, monkeyp
     for name, row in result["contigs"].items():
         folder = Path(row["output"])
         assert folder.parent == target and row["reused"] and row["rendered"]
+        assert not row["site_applied"] and row["site_reason"]
+        assert row["site_reason"] == original["contigs"][name]["site_reason"]
         assert {p.name: p.read_bytes() for p in folder.glob("*.tsv")} == expected[name]
         assert not (folder / "assessment").exists()
 
@@ -123,3 +125,176 @@ def test_requested_assessments_must_be_available_and_compatible(tmp_path):
         quality_stage.render_quality(home, state, ["chr2"], target, budget=node)
     assert (_snapshot(root), _snapshot(target)) == before
     assert node.snapshot().cpus == 0 and node.snapshot().reserved_bytes == node.resident_bytes
+
+def test_calibration_deadline_belongs_to_each_running_fit(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from haploom import quality
+
+    # Four rounds of successful fits outlast one task deadline. Advance
+    # the test clock only between jobs. The pool lane has the last reply.
+    elapsed = [0.]
+    gate = Barrier(2, action=lambda: elapsed.__setitem__(0, elapsed[0]+.25))
+    monkeypatch.setattr(resources, "monotonic", lambda: elapsed[0])
+
+    def fit(item):
+        gate.wait(timeout=1.)
+        if item == 7:
+            from time import sleep
+            sleep(.04)
+        return item*item
+
+    with ThreadPoolExecutor(2) as pool, _workload(None, 2, 1 << 30, .75) as client:
+        assert quality._map_bounded(pool, fit, range(8), 2, client) == [n*n for n in range(8)]
+
+
+def test_quality_supervises_the_only_slot_and_observes_sibling_failures():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from haploom import quality
+
+    done = Event()
+    start = Event()
+
+    def run(item):
+        if item:
+            assert start.wait(1.)
+            raise ValueError("later tile")
+        start.set()
+        done.wait(.15)
+        done.set()
+
+    for items, expected, message in (([0], TimeoutError, "quality task"), ([0, 1], ValueError, "later tile")):
+        start.clear()
+        done.clear()
+        with (ThreadPoolExecutor(2) as team, _workload(None, 2, 1 << 30, .05 if len(items) == 1 else 1.) as client):
+            with pytest.raises(expected, match=message):
+                quality._map_bounded(team, run, items, 2, client)
+            assert done.is_set()  # Still inside the caller's lease.
+
+
+def test_optimizer_helper_stops_before_releasing_its_grant():
+    from threading import Event
+    from haploom import quality
+
+    started, done = Event(), Event()
+
+    def fit(item, evaluate):
+        def score(part):
+            if not part:
+                assert started.wait(1.)
+                raise ValueError("fit failed")
+            started.set()
+            done.wait(.1)
+            done.set()
+        evaluate(score, [0, 1])
+
+    with _workload(None, 2, 1 << 30, 1.) as client, client.setup():
+        with pytest.raises(ValueError, match="fit failed"):
+            quality._solvers(client, None, fit, [0], 1 << 20, 2)
+        assert done.is_set() and client.cpus == 1
+
+
+def test_each_objective_evaluation_renews_only_its_own_fit(monkeypatch):
+    from threading import Event
+    from haploom import quality
+    clock = [0.]
+    reply = Event()
+    def run(item, tick):
+        for _ in range(6):
+            clock[0] += .3
+            tick()
+            assert reply.wait(1.)
+            reply.clear()
+        return item
+    monkeypatch.setattr(resources, "monotonic", lambda: clock[0])
+    with _workload(None, 1, 1 << 30, 1.) as client:
+        client.pulse = reply.set
+        assert quality._map_bounded(None, run, [4], 1, client, report=True) == [4]
+
+
+def test_solver_progress_cannot_hide_a_silent_fit(monkeypatch):
+    from threading import Event
+    from haploom import quality
+
+    now = [0.]
+    monkeypatch.setattr(resources, "monotonic", lambda: now[0])
+    quiet, finished = Event(), Event()
+
+    def fit(i, tick):
+        if i:
+            assert quiet.wait(1.)
+            try:
+                for _ in range(6):
+                    now[0] += .3
+                    tick()
+            finally:
+                finished.set()
+        else:
+            quiet.set()
+            assert finished.wait(1.)
+
+    with _workload(None, 2, 1 << 30, 1.) as client:
+        with pytest.raises(TimeoutError, match="quality task"):
+            quality._map_bounded(None, fit, [0, 1], 2, client, report=True)
+
+
+@pytest.mark.parametrize("mode", ["fit", "family", "close"])
+def test_cancellation_drains_cooperative_tasks_and_returns_the_budget(mode, monkeypatch):
+    from concurrent.futures import Future
+    from threading import Event
+    from time import sleep
+    from haploom import family_stage, quality
+
+    node = NodeBudget(2, 64 << 20, resident_bytes=0)
+    monkeypatch.setattr(resources, "_SHUTDOWN_S", .25)
+    started, joined = Event(), Event()
+    cancelled = Future()
+
+    def work(i, advance=None):
+        if not i:
+            assert started.wait(1.)
+            if mode == "close":
+                return 1
+            raise ValueError("original error")
+
+        def part(j):
+            started.set()
+            sleep(.01)
+            return j
+
+        try:
+            if advance is None:
+                return sum(team.within(part, range(90), scratch=4096))
+            for j in range(90):
+                part(j)
+                advance()
+        finally:
+            joined.set()
+
+    def execute():
+        with _workload(node, 2, node.capacity, 2., cancelled=cancelled) as client:
+            if mode == "fit":
+                with client.setup(2):
+                    quality._map_bounded(None, work, [0, 1], 2, client, report=True)
+                return
+            with family_stage.family_jobs(client, resident=4096, scratch=8192) as jobs:
+                nonlocal team
+                team = jobs
+                stream = team(work, [0, 1], scratch=4096)
+                if mode == "close":
+                    assert next(stream) == 1
+                    stream.close()
+                else:
+                    list(stream)
+
+    team = None
+    if mode == "close":
+        execute()
+        assert not cancelled.done()
+    else:
+        with pytest.raises(ValueError, match="original error"):
+            execute()
+    assert joined.is_set()
+    with _workload(node, 2, node.capacity, 1.) as client, client.setup(2):
+        assert client.cpus == 2

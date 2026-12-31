@@ -451,3 +451,394 @@ def test_smaller_team_can_only_catch_up_to_a_peer_with_an_earlier_turn():
         peer.release(_WORKER)
         batch.release(_WORKER)
     assert node.snapshot().cpus == node.snapshot().reserved_bytes == 0
+
+
+@pytest.mark.parametrize("progress", [False, True])
+def test_qc_waiter_uses_peer_progress_only_during_admission(monkeypatch, progress):
+    from haploom import quality_stage
+
+    now = 0.
+    monkeypatch.setattr(resources, "monotonic", lambda: now)
+    monkeypatch.setattr(quality_stage, "monotonic", lambda: now)
+    monkeypatch.setattr(quality_stage.records, "observation_plan", lambda ad: (5, 100, 1000, 0))
+    monkeypatch.setattr(quality_stage.qc, "workspace", lambda *args: (20, 15, 65))
+    monkeypatch.setattr(quality_stage.qc, "resident", lambda *args: 20)
+    node = NodeBudget(1, 100, resident_bytes=0)
+    with resources._workload(node, 1, 100, 1) as owner, resources._workload(node, 1, 100, 1) as peer:
+        assert owner.reserve(50, workspace=10)
+
+        def advance(delay):
+            nonlocal now
+            now += .4
+            if now > 1.5:
+                owner.retired(50)
+            elif progress:
+                node.record_progress()
+
+        monkeypatch.setattr(node._change, "wait", advance)
+        if progress:
+            assert quality_stage._reserve(peer, None, 100, 1000) == (5, 5)
+            peer.retired(25)
+        else:
+            with pytest.raises(TimeoutError, match="insufficient CPU or memory"):
+                quality_stage._reserve(peer, None, 100, 1000)
+            owner.retired(50)
+    assert node.snapshot().reserved_bytes == 0
+
+
+def test_sparse_admission_scales_with_deep_input_cells():
+    from haploom import quality
+
+    n, m = 320, 220_000
+    node = NodeBudget(1, 16 << 30, resident_bytes=0)
+    settings = quality.switches({})
+    size, unit, low = quality.workspace(n, m, 16_000_000, node.capacity, settings, 0)
+    _, _, high = quality.workspace(n, m, 16_000_000, node.capacity, settings, n*m)
+    assert high-low == 256*n*m
+    with resources._workload(node, 1, node.capacity, 1) as a, resources._workload(
+            node, 1, node.capacity, 1) as b:
+        assert a.reserve(size, unit, peak=low)
+        assert not b.reserve(size, unit, peak=high)
+        assert b.reserve(size, unit, peak=low)
+        a.retired(size)
+        b.retired(size)
+    assert node.snapshot().reserved_bytes == 0
+
+@pytest.mark.skipif(len(os.sched_getaffinity(0)) < 4, reason="shared chromosome waves")
+def test_chromosome_teams_rebalance_on_release_and_memory_pressure():
+    unit = 16 << 20
+    available = 8 * unit
+    node = NodeBudget(4, available, resident_bytes=0, available_bytes=lambda: available)
+    with (resources._workload(node, 1, node.capacity, 5) as owner,
+          resources._workload(node, 4, node.capacity, 5, group=owner) as long):
+        with resources._workload(node, 4, node.capacity, 5, group=owner) as short:
+            # A queued request for an infeasible reservation cannot use
+            # a CPU. An admitted fit receives half of the next wave.
+            assert not short.reserve(9*unit)
+            with long.setup(4, workspace=unit, extra_slot_bytes=unit) as all_slots:
+                assert all_slots == 4
+            assert short.reserve(unit)
+            with (long.setup(4, workspace=unit, extra_slot_bytes=unit) as a,
+                  short.setup(4, workspace=unit, extra_slot_bytes=unit) as b):
+                assert (a, b) == (2, 2)
+                assert node.snapshot().reserved_bytes == 5*unit
+                with long.expand(4, 0) as helpers:
+                    assert helpers == 1
+            short.retired(unit)
+        available = 2*unit
+        with long.setup(4, workspace=unit, extra_slot_bytes=unit) as slots:
+            assert slots == 2
+        available = 8*unit
+        with long.setup(4, workspace=unit, extra_slot_bytes=unit) as slots:
+            assert slots == 4
+    assert not node.snapshot().reserved_bytes and not node.snapshot().cpus
+
+
+def test_peak_change_cannot_block_an_already_admitted_result():
+    node = NodeBudget(2, 100, resident_bytes=0)
+    with (resources._workload(node, 2, 100, 1.) as active,
+          resources._workload(node, 2, 100, 1.) as first,
+          resources._workload(node, 2, 100, 1.) as later):
+        assert active.take(50)
+        assert not first.reserve(40, 20, peak=20)
+        assert not later.reserve(10, 20, peak=60)
+        active.release(50)
+        assert first.reserve(40, 20, peak=20)
+        assert not later.reserve(10, 20, peak=60)
+        assert first.take(20)
+        first.release(20)
+        first.retired(40)
+        assert later.reserve(10, 20, peak=60)
+        later.retired(10)
+
+
+def test_blocked_peak_preserves_turn_and_does_not_wake_an_identical_waiter(monkeypatch):
+    node = NodeBudget(2, 100, resident_bytes=0)
+    with (resources._workload(node, 2, 100, 1.) as owner,
+          resources._workload(node, 2, 100, 1.) as later):
+        with resources._workload(node, 2, 100, 1.) as busy:
+            assert busy.take(50)
+            assert not owner.reserve(40, 20, peak=20)
+            assert not later.reserve(10, 50, peak=60)
+            busy.release(50)
+        assert owner.reserve(40, 20, peak=20)
+        # The other client's current footprint of 60 could fit but
+        # parking its index would strand its required 60-byte peak.
+        assert owner.take(20)
+        owner.release(20)
+        wakeups = []
+        monkeypatch.setattr(node._change, "notify_all", lambda: wakeups.append(True))
+        turn = later.turn
+        for _ in range(2):
+            assert not later.reserve(10, 50, peak=60)
+        assert later.turn == turn and not wakeups
+        owner.retired(40)
+        assert later.reserve(10, 50, peak=60)
+        later.retired(10)
+
+
+def test_continuing_and_sampled_bytes_do_not_return_twice(monkeypatch):
+    # A continuing 40-byte workspace and a 50-byte queued task cannot
+    # both fit when live availability falls from 100 to 70.
+    free = 100
+    monkeypatch.setattr(resources, "_headroom", lambda _: free)
+    node = NodeBudget(3, 200, resident_bytes=0)
+    with (resources._workload(node, 3, 200, 1.) as a, a.setup(workspace=40),
+          resources._workload(node, 3, 200, 1.) as b,
+          resources._workload(node, 3, 200, 1.) as c):
+        assert b.reserve(20)
+        free = 70
+        assert not c.take(50)
+        assert not a.has_waiter()
+        assert b.take(10)
+        b.release(10)
+        with a.expand(2, 10) as slots:
+            assert slots == 2
+        b.retired(20)
+    resident, free = 0, 100
+    monkeypatch.setattr(resources, "_tree_bytes", lambda: resident)
+    node = NodeBudget(2, 100, resident_bytes=0, monitor_processes=True)
+    with (resources._workload(node, 2, 100, 1.) as a,
+          resources._workload(node, 2, 100, 1.) as b,
+          resources._workload(node, 2, 100, 1.) as c):
+        assert a.take(20)
+        resident, free = 20, 5
+        # With the sampled batch already credited, a drain can only
+        # restore 25. The small job already fits.
+        assert a.fits_after_drain(25)
+        assert not c.reserve(10, 20, peak=20)
+        assert b.reserve(5)
+        a.release(20)
+        b.retired(5)
+
+
+def test_returning_memory_goes_to_waiter_before_a_later_loan():
+    node = NodeBudget(4, 100, resident_bytes=0)
+    with (resources._workload(node, 4, 100, 1.) as a, a.setup(workspace=10),
+          resources._workload(node, 4, 100, 1.) as b, b.setup(workspace=10),
+          resources._workload(node, 4, 100, 1.) as c):
+        assert c.take(75)
+        assert not a.take(90)
+        assert not b.take(10)
+        c.release(75)
+        with a.expand(2, 10) as slots:
+            assert slots == 1
+        assert b.take(10)
+        b.release(10)
+
+
+def test_peak_only_pressure_requests_retirement_of_parked_workers():
+    node = NodeBudget(2, 100, resident_bytes=0)
+    with (resources._workload(node, 2, 100, 1.) as pool,
+          resources._workload(node, 2, 100, 1.) as fit):
+        assert pool.reserve_pool(1, 40, 10)
+        pool.worker_ready(1)
+        assert not fit.reserve(10, 20, peak=60)
+        assert pool.should_retire()
+        pool.retired(40)
+        assert fit.reserve(10, 20, peak=60)
+        fit.retired(10)
+
+
+def test_queue_under_new_pressure_can_drain_the_admitted_fit(monkeypatch):
+    free = 100
+    monkeypatch.setattr(resources, "_headroom", lambda _: free)
+    node = NodeBudget(2, 100, resident_bytes=0)
+    with (resources._workload(node, 2, 100, 1.) as owner,
+          resources._workload(node, 2, 100, 1.) as first,
+          resources._workload(node, 2, 100, 1.) as next_fit):
+        assert owner.reserve(40, 20, peak=20)
+        free = 25
+        assert not first.reserve(10, 20, peak=20)
+        # Only this smaller queued request fits the current headroom.
+        assert next_fit.reserve(5, 10, peak=10)
+        assert owner.take(20)
+        owner.release(20)
+        owner.retired(40)
+        next_fit.retired(5)
+        free = 100
+        assert first.reserve(10, 20, peak=20)
+        first.retired(10)
+
+
+def test_loan_queues_behind_an_equal_peer_and_restores_the_producer():
+    node = NodeBudget(3, 100, resident_bytes=0)
+    with (resources._workload(node, 3, 100, 1.) as a, a.setup(workspace=10),
+          resources._workload(node, 3, 100, 1.) as b, b.setup(workspace=10)):
+        with resources._workload(node, 1, 100, 1.) as c, c.setup(workspace=10):
+            assert not a.take(90)
+            assert not b.take(10)
+        turn = a.turn
+        with a.expand(2, 10) as slots:
+            assert slots == 1
+        assert a.turn == turn and a.waiting
+        assert b.take(10)
+        b.release(10)
+
+
+def test_fixed_workspace_and_starting_workers_are_unavailable_to_a_queued_client():
+    node = NodeBudget(2, 200, resident_bytes=0, available_bytes=lambda: 100)
+    with (resources._workload(node, 2, 200, 1.) as owner,
+          resources._workload(node, 2, 200, 1.) as peer):
+        with owner.setup(workspace=60):
+            assert not peer.take(50)
+            assert not owner.has_waiter()
+            assert owner.reserve_pool(2, 10, 0)
+            owner.worker_ready(1)
+            owner.worker_ready(2)
+            owner.retired(20)
+        peer.clear_request()
+        assert owner.reserve_pool(2, 20, 30)
+        assert not peer.take(65)
+        assert owner.take(25) and owner.take(25)
+        owner.release(50, slots=2)
+        owner.worker_ready(3)
+        owner.worker_ready(4)
+        assert peer.take(65)
+        peer.release(65)
+        owner.retired(40)
+
+
+def test_quality_thread_failure_reaches_a_peer_before_shutdown(monkeypatch):
+    from concurrent.futures import Future
+    from haploom import quality
+
+    node = NodeBudget(2, 100, resident_bytes=0)
+    cancelled, started, stop = Future(), Event(), Event()
+    monkeypatch.setattr(resources, "_SHUTDOWN_S", .01)
+
+    def read(i):
+        if i:
+            assert started.wait(2.)
+            raise OSError("chromosome B")
+        started.set()
+        stop.wait(3.)
+
+    with (resources._workload(node, 2, 100, 2., cancelled=cancelled) as owner,
+          resources._workload(node, 2, 100, 2., cancelled=cancelled) as peer,
+          ThreadPoolExecutor(2) as pool):
+        try:
+            with pytest.raises(OSError, match="chromosome B") as caught:
+                quality._map_bounded(pool, read, range(2), 2, owner)
+            with pytest.raises(OSError, match="chromosome B") as forwarded:
+                peer.take(10)
+            assert forwarded.value is caught.value
+        finally:
+            stop.set()
+
+
+def test_link_publication_observes_memory_returned_since_last_sample(monkeypatch):
+    resident = 0
+    monkeypatch.setattr(resources, "_tree_bytes", lambda: resident)
+    node = NodeBudget(2, 100, resident_bytes=0, monitor_processes=True)
+    with (resources._workload(node, 2, 100, 1.) as owner, owner.setup(workspace=40),
+          resources._workload(node, 1, 100, 1.) as lane):
+        assert lane.take(40)
+        resident = 80
+        assert owner.fits_after_drain(20)
+        lane.release(40)
+        resident = 40
+        owner.extend_result(30)
+        assert node.process_bytes == 40 and owner.held == 70
+        owner.retired(30)
+    assert not node.snapshot().reserved_bytes
+
+
+def test_loan_recall_uses_live_headroom_and_the_parked_owner():
+    node = NodeBudget(4, 100, resident_bytes=0, available_bytes=lambda: 60)
+    with (resources._workload(node, 4, 100, 1.) as helpers,
+          resources._workload(node, 4, 100, 1.) as owner,
+          resources._workload(node, 1, 100, 1.) as peer, owner.setup(workspace=20)):
+        assert helpers.borrow_idle(10, 2) == 2
+        assert not peer.take(30) and helpers.has_waiter()
+        helpers.release(20, slots=2)
+        assert peer.take(30)
+        peer.release(30)
+        # This request cannot run until the current owner retires.
+        assert not peer.take(45)
+        assert not helpers.has_waiter()
+        assert helpers.borrow_idle(10, 3) == 3
+        # A repeated failed CPU request still carries the byte demand.
+        assert not peer.take(45)
+        assert not helpers.has_waiter()
+        helpers.release(30, slots=3)
+
+
+def test_nested_probe_preserves_the_producers_queued_turn():
+    node = NodeBudget(4, 100, resident_bytes=0)
+    with resources._workload(node, 3, 100, 1.) as client, client.setup(2):
+        assert not client.take(120)
+        turn = client.turn
+        with client.expand(3, 1):
+            assert client.cpus == client.maximum
+            assert client.turn == turn and client.short
+        client.clear_request()
+        assert client.cpus == 2
+
+
+def test_link_reservations_wait_for_transient_pressure_and_reject_impossible_size():
+    from time import sleep
+    node = NodeBudget(2, 100, resident_bytes=0)
+    with (resources._workload(node, 2, 100, 1.) as owner, owner.setup(workspace=45),
+          resources._workload(node, 1, 100, 1.) as peer, ThreadPoolExecutor(1) as pool):
+        assert peer.take(20)
+        def finish():
+            sleep(.05)
+            peer.release(20)
+        done = pool.submit(finish)
+        owner.extend_result(48)
+        done.result(timeout=1.)
+        assert owner.held == 93
+        with pytest.raises(MemoryError):
+            owner.extend_result(8)
+        owner.retired(48)
+    assert node.snapshot().reserved_bytes == 0
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_cached_ordered_replies_cannot_mask_a_stalled_or_failed_peer(failure, monkeypatch):
+    from concurrent.futures import Future
+
+    now = [0.]
+    monkeypatch.setattr(resources, "monotonic", lambda: now[0])
+
+    class Submit:
+        def submit(self, *args):
+            return Future()
+
+    node = NodeBudget(3, 100, resident_bytes=0)
+    with resources._workload(node, 3, 100, 1.) as client:
+        q = resources._Replies(client, timed=True)
+        a, b, c = [q.submit(Submit(), int, 0) for _ in range(3)]
+        b.set_result(2)
+        a.set_result(1)
+        assert q.result(a) == 1
+        if failure:
+            c.set_exception(ValueError("late"))
+        else:
+            now[0] += 1.1
+        with pytest.raises(ValueError if failure else TimeoutError):
+            q.result(b)
+        c.cancel()
+
+
+def test_admitted_result_can_grow_while_another_client_queues():
+    node = NodeBudget(1, 64 << 20, resident_bytes=0)
+    with (resources._workload(node, 1, node.capacity, 1.) as owner,
+          resources._workload(node, 1, node.capacity, 1.) as peer):
+        with owner.setup():
+            assert not peer.take()
+            assert owner.reserve(48)
+            assert not owner.reserve(node.capacity)
+            owner.retired(48)
+        assert peer.take()
+        peer.release(0)
+    assert node.snapshot().reserved_bytes == 0
+
+
+def test_only_the_remaining_grant_can_be_lent_to_nested_helpers():
+    node = NodeBudget(4, 64 << 20, resident_bytes=0)
+    with resources._workload(node, 2, node.capacity, 1.) as client, client.setup():
+        with client.expand(2, 1) as outer, client.expand(4, 1) as inner:
+            assert (outer, inner, client.cpus) == (2, 1, 2)
+        assert client.cpus == 1

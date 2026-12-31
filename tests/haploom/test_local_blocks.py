@@ -124,6 +124,9 @@ def test_discovery_and_strict_pilot_use_the_same_block_target(target_cm, expecte
     assert sorted(visited) == list(range(expected))
     called = local.discover(*inputs, outlier=.01, **geometry)
     assert [len(x.indices) for x in called.blocks] == [m//expected]*expected
+    # The actual map length uses only the interior gaps.
+    np.testing.assert_allclose([x.span_cm for x in called.blocks], .001*(m//expected-1),
+                               rtol=1e-8, atol=1e-10)
     # Uninformative gaps and a plateau must respect the same site bounds.
     for distance in (.1, 0.):
         length = 1616
@@ -141,6 +144,16 @@ def test_marker_density_alone_does_not_split_a_supported_span():
         gaps = np.full(n-1, .0025/(n-1))
         spans = partition(gaps, np.ones(n, bool), np.full(n, 120./n))
         assert spans == ((0, n),)
+
+
+@pytest.mark.parametrize("pitch", [.001, .0025])
+def test_information_can_decide_the_same_cuts_for_different_pitches(pitch):
+    # The public pitch is a distance target. In this low-information
+    # stretch each block needs about 500 markers for a supported fit.
+    n = 5000
+    spans = partition(np.full(n-1, 5e-5), np.ones(n, bool), np.full(n, .05),
+                      target_morgans=pitch)
+    assert [b-a for a, b in spans] == [500]*10
 
 
 def test_one_morgan_sparse_cross_accumulates_information_before_splitting():

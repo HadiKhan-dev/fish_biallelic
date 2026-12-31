@@ -3,15 +3,15 @@
 import json
 import os
 import shutil
-import tomllib
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from numbers import Integral
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from .variants import _BGZF_EOF, _CONTIG, Writer, _check_end
+from .scenario import INFERENCE_TABLES, discovery_target, read_inference
+from .variants import _BGZF_EOF, _CONTIG, _SNP_PAIRS, Writer, _check_end, _label_ids
 
 _MAX = np.iinfo(np.int32).max
 
@@ -51,9 +51,10 @@ def _write_header(path, samples, lengths):
         stream.truncate(stream.seek(-len(_BGZF_EOF), os.SEEK_END))
 
 
-# BCF 2.2 little-endian, packed without padding. Only position and the
-# sample-by-two counts vary within a tile. The shared section has 24
-# numeric bytes and seven bytes for missing ID, A, C and PASS.
+# BCF 2.2 little-endian, packed without padding. The shared section
+# has 24 numeric bytes and seven for missing ID, two SNPs and PASS.
+_SITE_BYTES = np.array([b"\x07\x17" + x.encode() + b"\x17" + y.encode() + b"\x11\x00"
+                        for x, y in _SNP_PAIRS], dtype="S7")
 _PREFIX = [
     ("shared", "<u4"), ("individual", "<u4"), ("rid", "<i4"), ("pos", "<i4"),
     ("rlen", "<i4"), ("qual", "<u4"), ("info", "<u2"), ("alleles", "<u2"),
@@ -61,7 +62,7 @@ _PREFIX = [
 ]
 
 
-def _emit(stream, rid, name, length, samples, block):
+def _emit(stream, rid, name, length, samples, block, first=0):
     if block is None or name != block.contig or samples != tuple(block.samples):
         raise ValueError(f"expected observations for {name} in header sample order")
     bp, ad = np.asarray(block.positions_bp), np.asarray(block.ad)
@@ -91,7 +92,7 @@ def _emit(stream, rid, name, length, samples, block):
         rows["info"] = 0
         rows["alleles"] = 2
         rows["samples_fmt"] = n | (1 << 24)  # One FORMAT field.
-        rows["id_ref_alt_filter"] = b"\x07\x17A\x17C\x11\x00"
+        rows["id_ref_alt_filter"] = _SITE_BYTES[_label_ids(name, first+start, len(rows))]
         rows["ad_key"] = b"\x11\x01"  # One int8 with dictionary ID 1.
         rows["ad_type"] = (2 << 4) | code
         rows["ad"] = tile.swapaxes(0, 1)
@@ -100,7 +101,7 @@ def _emit(stream, rid, name, length, samples, block):
 
 
 @contextmanager
-def _output(destination, threads, *, indexed):
+def _output(destination, threads, *, indexed, client=None):
     """Publish a closed BGZF stream and, for complete BCFs, its finished index."""
     if isinstance(threads, bool) or not isinstance(threads, Integral) or threads < 1:
         raise ValueError("threads must be a positive integer")
@@ -118,13 +119,15 @@ def _output(destination, threads, *, indexed):
         if indexed:
             from pysam import bcftools
 
-            bcftools.index("--csi", "--threads", str(int(threads) - 1), str(staged))
+            slots = client.expand(client.maximum, 2 << 20) if client else nullcontext(threads)
+            with slots as width:
+                bcftools.index("--csi", "--threads", str(int(width) - 1), str(staged))
         os.link(staged, data)
         if indexed:
             os.link(staged.with_suffix(".bcf.csi"), index)
 
 
-def write_part(path, samples, rid, length, block):
+def write_part(path, samples, rid, length, block, *, first=0):
     """Write one headerless BGZF body, including a terminator even if empty.
 
     rid is the zero-based contig index in the final ordered header. The
@@ -138,17 +141,17 @@ def write_part(path, samples, rid, length, block):
     _check_samples(samples)
     _check_contig(block.contig, length)
     with _output(path, 1, indexed=False) as (staged, data, _), BGZFile(str(staged), "wb") as body:
-        _emit(body, rid, block.contig, length, samples, block)
+        _emit(body, rid, block.contig, length, samples, block, first)
     return data
 
 
-def join_parts(destination, samples, lengths, parts, *, threads=1):
+def join_parts(destination, samples, lengths, parts, *, threads=1, client=None):
     """Join one write_part body per contig in header order and build one CSI.
 
     Parts must share the sample order. Copy the compressed streams as
     blocks, replacing each intermediate EOF with the next stream.
     """
-    with _output(destination, threads, indexed=True) as (staged, data, index):
+    with _output(destination, threads, indexed=True, client=client) as (staged, data, index):
         paths = tuple(map(Path, parts))
         if not paths or len(paths) != len(lengths):
             raise ValueError("supply at least one BCF part and exactly one per contig")
@@ -184,13 +187,6 @@ def write_observations(destination, samples, lengths, blocks, *, threads=1):
             for rid, (name, block) in enumerate(zip(lengths, blocks, strict=True)):
                 _emit(body, rid, name, lengths[name], samples, block)
     return data, index
-
-
-_TABLES = (
-    ("genetic_map", "file", "genetic_map.tsv"),
-    ("family_phase", "protected_intervals", "protected_intervals.tsv"),
-    ("recombination", "order_breakpoints", "order_breakpoints.tsv"),
-)
 
 
 def _value(item):
@@ -234,7 +230,6 @@ def write_inference(directory, settings, *, qc=None, variant_name="observations.
     precedence. Resolve auto filters for simulation before switching to VCF.
     All paths in inference.toml are relative to the published directory.
     """
-    from .scenario import discovery_target
 
     root = Path(directory)
     sections = {key: dict(settings[key]) for key in (
@@ -246,7 +241,7 @@ def write_inference(directory, settings, *, qc=None, variant_name="observations.
     sections["discovery"] = dict(target_cm=discovery_target(settings))
     sections.setdefault("run", {}).update(output="", checkpoints="", stop_after="")
     files = {}
-    for name, key, filename in _TABLES:
+    for name, key, filename in INFERENCE_TABLES:
         source = sections.get(name, {}).get(key)
         if not source:
             continue
@@ -273,22 +268,3 @@ def write_inference(directory, settings, *, qc=None, variant_name="observations.
     with (root / "inference.toml").open("x", encoding="utf-8") as output:
         output.write("\n".join(lines) + "\n")
     return ("inference.toml", *files)
-
-
-def read_inference(directory):
-    """Read only the portable analysis inputs, resolving paths after relocation."""
-    root = Path(directory).resolve()
-    with (root / "inference.toml").open("rb") as stream:
-        sections = tomllib.load(stream)
-    sections["input"]["vcf"] = str(root / sections["input"]["vcf"])
-    for name, key, _ in _TABLES:
-        source = sections.get(name, {}).get(key)
-        if isinstance(source, dict):
-            sections[name][key] = {contig: str(root / file) for contig, file in source.items()}
-        elif source == "":
-            # An unset optional path uses TOML's empty string. In memory
-            # load_map(None, ...) selects the declared fallback throughout.
-            sections[name][key] = None
-        elif source:
-            sections[name][key] = str(root / source)
-    return sections

@@ -1,5 +1,6 @@
 """Independent finite-state and physical overlap checks for assembly evidence."""
 
+from tests.haploom.bit_fixtures import ProbabilityRows
 from itertools import product
 from types import SimpleNamespace
 
@@ -29,7 +30,7 @@ def _release(p, *, groups=None, keep=None, failure=None):
     if keep is None:
         keep = np.ones_like(p)
     failure = np.zeros(length) if failure is None else np.asarray(failure)
-    return SimpleNamespace(alt_probability=p, calibrated_alt_probability=_calibrated(p, failure),
+    return ProbabilityRows(alt_probability=p, calibrated_alt_probability=_calibrated(p, failure),
                            failure_probability=failure, row_orientation=np.asarray(keep),
                            orientation_groups=np.asarray(groups), calls=np.full(p.shape, -1, np.int8))
 
@@ -111,6 +112,46 @@ def test_opposite_bits_reverse_together_and_a_withheld_bit_can_link():
     _close(result[4, -1], np.array([.06*.8, .06*.2+.94*.8, .94*.2]) @ gl)
     _close(result[-1, -1], q @ gl)
     assert release.calls[4, 0] == -1
+
+
+@pytest.mark.parametrize("depth", [8, 30, 1000])
+def test_recoding_keeps_the_small_opposing_mass_through_local_storage(tmp_path, depth):
+    from haploom import local, local_store
+    from haploom.emissions import fit_reads
+    from haploom.evidence import _laws, discovery_support, site_support
+
+    n, length = 11, 10
+    sites = np.arange(length)
+    ad = np.zeros((n, length, 2), np.int32)
+    ad[:, :, 1] = depth
+    ad[-1, 0] = [depth, 0]
+    ref, alt = np.full(length, b"T"), np.full(length, b"A")
+
+    def run(label):
+        law = fit_reads(ad, sites+1, read_calibration=False)
+        d, info, *_ = site_support(ad, law, np.ones(n), n)
+        use, info = discovery_support(d, info)
+        coding = law.coding(ref, alt, sites+1)
+        _, seen, gl, _, bg = _laws(ad, law, np.ones(n), coding=coding, exclude=True)
+        gap = np.zeros(length-1)
+        opts = dict(bp=sites+1, outlier=0., depth=ad.sum(-1), swapped=coding < 0)
+        fit = local.discover(gl, bg, seen, gap, use, info, **opts)
+        path = tmp_path/label
+        local_store.write_panels(path, label, fit)
+        stored = local_store.read_panels(path, label)
+        data = prepare_data(gl, bg, seen, gaps=gap, **opts)
+        block, = stored.blocks
+        score = _marginal(data, block.selected, block.indices, [0, len(block.indices)])
+        _close(score, _marginal(data, fit.blocks[0].selected, block.indices, [0, len(block.indices)]))
+        return block.selected, score
+
+    original, a = run("one")
+    ad[:, 0] = ad[:, 0, ::-1]
+    ref[0], alt[0] = b"A", b"T"
+    exchanged, b = run("two")
+    assert len(original.calls) == len(exchanged.calls) == 1
+    _close(original.bit_log_odds[:, 0], -exchanged.bit_log_odds[:, 0])
+    _close(a, b)
 
 
 def test_unmixed_deep_cells_preserve_severe_finite_log_contrasts():

@@ -86,13 +86,16 @@ def _summary(fit):
                     decision_reason=rate.decision_reason, working_rate_cm_per_mb=rate.working_rate_cm_per_mb,
                     warning=rate.warning or None)
     return dict(samples=len(fit.samples), contigs=len(fit.contigs), families=len(fit.parents),
+                assessed=bool(len(source.frequencies)),
                 sampled_slots=int(np.count_nonzero(fit.parents >= 0)), half_sib_links=len(fit.half_sib),
                 family_sites=len(source.frequencies), support_units=len(fit.ranges),
                 score_nats=_cell(fit.score), search=fit.search, search_margin_nats=_cell(fit.search_margin),
                 search_disagreement_pairs=int(fit.disagreement), sweeps=int(fit.sweeps),
                 converged=bool(fit.converged), sources=sources, rate=decision, pilot=fit.pilot,
-                interpretation="Sampled slots are candidate relatives. Parent direction is unresolved. "
-                               "Support measures placement stability across weighted genomic units.")
+                interpretation=("Sampled slots are candidate relatives. Parent direction is unresolved. "
+                                "Support measures placement stability across weighted genomic units."
+                                if len(source.frequencies) else
+                                "No eligible family markers. Singleton rows carry no relationship evidence."))
 
 
 def write_tables(folder, fit) -> list[str]:

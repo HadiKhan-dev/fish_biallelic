@@ -1,5 +1,6 @@
 """Joint changes that defeat every single transposition."""
 
+from scipy.special import logit
 from itertools import permutations
 
 import numpy as np
@@ -416,7 +417,7 @@ def _physical_junction(left, right):
 
     n, k = left.shape
     words = np.eye(k, dtype=np.int8)
-    release = chromosome._Selected(words, words.astype(float), np.ones_like(words, float),
+    release = chromosome._Selected(words, logit(words.astype(float)), logit(np.ones_like(words, float)),
                                    np.broadcast_to(np.arange(k)[:, None], words.shape), np.zeros(k))
     blocks = [local.LocalResult(t, t+k, np.arange(t, t+k), None, release) for t in (0, k)]
     # Each column contributes the stated log contrast to a homozygote
@@ -630,7 +631,7 @@ def _ambiguous_flanks(size, copies, reverse, identifying=False, repeats=2):
     m = np.repeat(.001*np.arange(2*repeats), width)
     data = path_data.prepare_data(gl, np.broadcast_to([.25, .5, .25], gl.shape), seen,
                                  1+np.arange(len(m)), depth=seen*12, outlier=.001, gaps=np.diff(m))
-    selected = chromosome._Selected(rows, rows.astype(float), np.ones_like(rows, float),
+    selected = chromosome._Selected(rows, logit(rows.astype(float)), logit(np.ones_like(rows, float)),
                                     np.broadcast_to(np.arange(k)[:, None], rows.shape), np.zeros(width))
     blocks = [LocalResult(i, i+width, i+np.arange(width), None, selected) for i in range(0, len(m), width)]
     return data, blocks, m

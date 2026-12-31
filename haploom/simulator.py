@@ -14,11 +14,12 @@ import numpy as np
 from .drawing import draw_contigs
 from .experiment import Experiment
 from .locking import _lock
-from .observations import join_parts, write_inference, write_part
+from .observations import _check_contig, _check_samples, join_parts, write_inference, write_part
+from .records import _team
 from .resources import NodeBudget, _workload, resolve_cpus
 from .scenario import read_scenario
 from .truth import project_truth, read_truth, write_truth
-from .variants import VCF, VariantBlock
+from .variants import VCF, VariantBlock, _label_ids, _SNP_PAIRS
 
 _GENERATORS = (
     "_arrays artefacts cohorts coordinates descent drawing draw_workers experiment extra_reads genealogy "
@@ -101,12 +102,86 @@ def _identity(settings, replicate, recorded=None):
     return hashlib.sha256(payload.encode()).hexdigest(), files
 
 
+def _plan_space(settings):
+    """Size a generating plan before drawing any family or loading positions.
+
+    A stock stores two int32 indices per member of every generation.
+    Its temporary vector is one generation. Positions from text stay
+    int64, while an inline list can also appear in serialized settings.
+    Include the map and the one largest simultaneous work area.
+    """
+    from .experiment import _cohorts
+    from .molecules import _depth
+    from .genetic_map import map_memory
+    from .sites import listed_count
+    from .stocks import _dimensions, _coding, _header
+
+    options = settings["simulation"]
+    names = settings["input"]["contigs"]
+    retained, peak = map_memory(options.get("generating_map"), names, generating=True)
+    temporary = peak-retained
+    parental = sources = 0
+    for name, spec in options.get("stocks", {}).items():
+        _, founders, size, age = _dimensions(name, spec)
+        sources += 2*founders
+        parental += 8*size*age
+        temporary = max(temporary, 8*(size if age else founders))
+    # Per-person aliases, row and cohort arrays, observation settings,
+    # contig dictionaries and file labels. Account for long input names
+    # separately from these fixed record estimates.
+    metadata = 2048*len(names) + 512*sources
+    if options.get("pedigree"):
+        path = Path(options["pedigree"])
+        with path.open("rb") as rows:
+            people = sum(1 for _ in rows)
+        metadata += 8*path.stat().st_size
+    else:
+        people = _cohorts(options, _depth(options.get("depth", 5.))).children
+    metadata += 2048*people + 8*sum(len(name) for name in names)
+    source = options.get("source", {})
+    if source.get("kind") == "file":
+        if not sources and names:
+            # File panels without named stocks supply the founders.
+            path = Path(source["file"])/f"{names[0]}.npz"
+            with np.load(path, allow_pickle=False) as data, data.zip.open(_coding(data, path)+".npy") as stream:
+                shape, _, _ = _header(stream)
+                if shape:
+                    metadata += 2048*shape[0]
+        table = Path(source["file"])/"haplotypes.tsv"
+        if table.exists():
+            metadata += 32*table.stat().st_size
+        temporary = max(temporary, 4 << 20)  # 65,536 streamed template cells.
+    positions = options.get("sites", {}).get("positions", ())
+    if isinstance(positions, (str, Path)):
+        count = listed_count(positions)
+        metadata += 8*count
+    else:
+        count = 0 if positions is None else len(positions)
+        metadata += 48*count
+    # Conversion, validation and temporary axis copies. The transfer
+    # to a private NPZ uses NumPy's bounded 16 MiB array writer.
+    temporary = max(temporary, 24*count, min(16 << 20, parental))
+    retained += metadata + parental
+    return retained, retained + temporary
+
+
+def manifest_bytes(directory):
+    """Allow JSON text and its decoded records together on a managed reopen."""
+    return 16*(Path(directory)/"truth"/"manifest.json").stat().st_size
+
+
 def _record(plan, identity, files):
-    return dict(version=1, identity=identity, inputs=files, design=plan.options, replicate=plan.replicate,
+    # Never expand G×S parent pairs into Python objects during a
+    # managed run. The keys identify arrays in one shared truth file.
+    stocks = () if plan.stocks is None else tuple(
+        dict(name=s.name, population=s.population, first_source=s.first_source, founders=s.founders,
+             parents=f"stock_{i}", taken=s.taken.tolist())
+        for i, s in enumerate(plan.stocks.stocks))
+    return dict(version=2, identity=identity, inputs=files, design=plan.options, replicate=plan.replicate,
                 requested_seed=plan.requested_seed, seed=plan.seed, contigs=plan.contigs, lengths=plan.lengths,
                 samples=plan.samples, observed_rows=plan.observed_rows.tolist(), individuals=plan.individuals,
                 parents=plan.parent_rows.tolist(), cohort=plan.cohort.tolist(), founders=plan.founders,
-                stocks=plan.stocks.records if plan.stocks else (),
+                stocks=stocks,
                 founder_stocks=plan.stocks.order if plan.stocks else (),
                 source_populations=plan.populations, source_haplotypes=plan.labels[0],
                 source_individuals=plan.labels[1])
@@ -182,7 +257,7 @@ def _delivered(contig, progress):
         progress(contig)
 
 
-def _publish(root, plan, settings, record, parts, slots):
+def _publish(root, plan, settings, record, parts, client):
     with TemporaryDirectory(dir=root.parent) as temporary:
         stage = Path(temporary) / "package"
         private = stage / "truth"
@@ -192,11 +267,16 @@ def _publish(root, plan, settings, record, parts, slots):
             os.link(part / "truth.npz", private / f"contig_{i:06d}.npz")
         public = write_inference(stage, settings, qc=plan.qc)
         join_parts(stage / "observations.bcf", plan.samples, plan.lengths,
-                   (p / "ad.bgz" for p in parts.values()), threads=slots)
+                   (p / "ad.bgz" for p in parts.values()), client=client)
         files = (*public, "observations.bcf", "observations.bcf.csi", "truth/pedigree.csv")
         checks = {name: _digest(stage / name) for name in files}
         for i, part in enumerate(parts.values()):
             checks[f"truth/contig_{i:06d}.npz"] = _read(part / "done.json")["truth"]
+        if plan.stocks:
+            path = private / "stocks.npz"
+            np.savez(path, **{r["parents"]: s.parents for r, s in zip(
+                record["stocks"], plan.stocks.stocks, strict=True)})
+            checks["truth/stocks.npz"] = _digest(path)
         _write(private / "manifest.json", dict(record, files=checks))
         _unused(root)
         stage.rename(root)
@@ -247,8 +327,11 @@ def simulate_to_directory(config, directory, *, replicate=0, cpus=None, memory_b
     if reuse is not None:
         if resume or workspace.exists():
             raise ValueError("reuse needs a fresh destination without a partial draw")
-        with _workload(budget, cpus, limit, timeout_s) as client, client.setup():
-            archived = VerifiedSimulation(reuse)
+        with (_workload(budget, cpus, limit, timeout_s) as client,
+              client.setup(workspace=2*manifest_bytes(reuse)),
+              client.expand(len(settings["input"]["contigs"]), 1 << 20) as slots,
+              _team(slots) as distribute):
+            archived = VerifiedSimulation(reuse, distribute=distribute)
             data = archived.manifest
             # Explicit reuse keeps the original draw even if the generating
             # implementation has changed. Keep source and stock order significant.
@@ -259,45 +342,52 @@ def simulate_to_directory(config, directory, *, replicate=0, cpus=None, memory_b
             _, inputs = _identity(settings, replicate, data["inputs"])
             if inputs != data["inputs"]:
                 raise ValueError("a generating input changed since the requested draw")
-            return _copy(archived, root, settings)
+            return _copy(archived, root, settings, distribute=distribute)
 
     # Plan and validate before creating any recovery workspace. In particular,
     # an invalid source must not prevent retrying the same destination.
-    from .genetic_map import map_memory
-
     generating = settings["simulation"].get("generating_map")
     with _workload(budget, cpus, limit, timeout_s) as client:
-        with client.setup():
-            retained, peak = map_memory(generating, settings["input"]["contigs"], generating=True)
+        listed = settings["simulation"].get("sites", {}).get("positions")
+        with client.setup(workspace=(1 << 20) if isinstance(listed, (str, Path)) else 0):
+            retained, peak = _plan_space(settings)
         if generating:
             from .kernels import prepare
 
             prepare("map", budget, cpus=cpus, memory_bytes=limit, timeout_s=timeout_s)
-        with client.setup(workspace=peak, retain=retained):
-            marker = workspace / "plan.json"
-            if resume and not marker.is_file():
-                raise ValueError(f"no incomplete simulation for {root}")
-            if not resume and workspace.exists():
-                raise FileExistsError(f"simulation already started, use --resume for {root}")
-            identity, inputs = _identity(settings, replicate)
-            record = _read(marker) if resume else None
-            if resume and record["identity"] != identity:
-                raise ValueError("cannot resume with different simulation inputs, code or replicate")
-            plan = Experiment(settings["simulation"], contigs=settings["input"]["contigs"],
-                              replicate=replicate, realized_seed=record["seed"] if resume else None)
-            if any(length > np.iinfo(np.int32).max for length in plan.lengths.values()):
-                raise ValueError("BCF requires chromosome lengths representable as signed int32")
-            if not resume:
+        def acquire(reopen, needed=0):
+            with client.setup(workspace=max(peak, retained+needed), retain=retained):
+                marker = workspace / "plan.json"
+                if reopen and not marker.is_file():
+                    raise ValueError(f"no incomplete simulation for {root}")
+                if not reopen and workspace.exists():
+                    raise FileExistsError(f"simulation already started, use --resume for {root}")
+                identity, inputs = _identity(settings, replicate)
+                prior = _read(marker) if reopen else None
+                if reopen and prior["identity"] != identity:
+                    raise ValueError("cannot resume with different simulation inputs, code or replicate")
+                plan = Experiment(settings["simulation"], contigs=settings["input"]["contigs"],
+                                  replicate=replicate, realized_seed=prior["seed"] if reopen else None)
+                _check_samples(plan.samples)
+                for name, length in plan.lengths.items():
+                    _check_contig(name, length)
                 record = _record(plan, identity, inputs)
-                with TemporaryDirectory(dir=root.parent) as temporary:
-                    stage = Path(temporary) / "plan"
-                    stage.mkdir()
-                    _write(stage / "plan.json", record)
-                    stage.rename(workspace)
-        return _draw_package(root, workspace, plan, settings, record, client, progress, peak)
+                if not reopen:
+                    with TemporaryDirectory(dir=root.parent) as temporary:
+                        stage = Path(temporary) / "plan"
+                        stage.mkdir()
+                        # The seed and checked inputs recreate all private
+                        # arrays. Keep only what status and resume consume.
+                        fields = ("identity", "seed", "replicate", "contigs", "samples")
+                        _write(stage / "plan.json", {k: record[k] for k in fields})
+                        stage.rename(workspace)
+                return plan, record
+
+        return _draw_package(root, workspace, settings, client, progress, acquire, resume, peak-retained)
 
 
-def _draw_package(root, workspace, plan, settings, record, client, progress, peak):
+def _draw_package(root, workspace, settings, client, progress, acquire, resume, scratch):
+    plan, record = acquire(resume)
     # The immutable plan names this draw until the package has been
     # published. A peer may have opened the plan just before retirement.
     with (workspace / "plan.json").open("r+b") as marker:
@@ -305,12 +395,15 @@ def _draw_package(root, workspace, plan, settings, record, client, progress, pea
         with client.setup():
             _unused(root)
             parts = {name: workspace / str(i) for i, name in enumerate(plan.contigs)}
-            missing = []
+            missing, saved = [], []
             for name, part in parts.items():
                 if part.exists():
-                    _saved(part, name)
+                    saved.append((part, name))
                 else:
                     missing.append(name)
+            with client.expand(len(saved), 1 << 20) as slots, _team(slots) as distribute:
+                for _ in distribute(lambda item: _saved(*item), saved):
+                    client.progress()
 
         def save(name, *result):
             # In a process pool the worker has already committed this
@@ -319,29 +412,23 @@ def _draw_package(root, workspace, plan, settings, record, client, progress, pea
                 _save(parts[name], plan, *result)
             _delivered(name, progress)
 
-        if missing and client.held:
+        if client.held:
             from .drawing import _reservation
-            from .genetic_map import load_map
 
-            # Only the completed plan knows the chromosome reservations.
-            # If two maps strand each other, release ours and admit it
-            # again together with room for the largest outstanding draw.
-            needed = max(_reservation(plan, name)[0] for name in missing)
+            # If plans compete for the last workspace, drop the entire
+            # plan before retiring its claim. Recreate it from the same
+            # verified seed only after a draw can also fit.
+            needed = max(scratch, max((_reservation(plan, name)[0] for name in missing), default=0))
             if not client.fits_after_drain(needed):
-                retained = client.held
-                plan.genetic_map = None
-                client.retired(retained)
-                with client.setup(workspace=max(peak, retained + needed), retain=retained):
-                    if _identity(settings, plan.replicate)[0] != record["identity"]:
-                        raise ValueError("generating inputs changed while waiting for memory")
-                    plan.genetic_map = load_map(plan.options["generating_map"],
-                                                fallback_cm_per_mb=plan.options.get("generating_rate_cm_per_mb", 5.0))
+                del plan, record
+                client.retired(client.held)
+                plan, record = acquire(True, needed)
 
         if missing:
             draw_contigs(plan, emit=save, cpus=client.maximum, memory_bytes=client.limit - client.held,
                          budget=client.node, contigs=missing, timeout_s=client.timeout, _parts=parts)
-        with client.setup(client.maximum) as slots:
-            _publish(root, plan, settings, record, parts, slots)
+        with client.setup(workspace=scratch):
+            _publish(root, plan, settings, record, parts, client)
             _retire(workspace, parts)
     return root
 
@@ -349,8 +436,9 @@ def _draw_package(root, workspace, plan, settings, record, client, progress, pea
 def _check_alleles(obs):
     if isinstance(obs, VariantBlock):
         sites = len(obs.positions_bp)
-        if obs.ref != "A" * sites or obs.alt != "C" * sites:
-            raise ValueError("expected the simulated A/C allele labels in REF/ALT order")
+        bases = np.asarray(_SNP_PAIRS, dtype="S1")[_label_ids(obs.contig, 0, sites)]
+        if (obs.ref.encode() != bases[:, 0].tobytes() or obs.alt.encode() != bases[:, 1].tobytes()):
+            raise ValueError("expected the simulated allele labels in REF/ALT order")
 
 
 class VerifiedSimulation:
@@ -361,14 +449,17 @@ class VerifiedSimulation:
     instance per reader and a with block to close its lazy indexed handle.
     """
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, distribute=map):
         self.root = Path(directory).absolute()
         self.manifest = data = _read(self.root / "truth" / "manifest.json")
-        if data["version"] != 1:
+        if data["version"] != 2:
             raise ValueError("unknown simulation version")
         self.indices = {name: i for i, name in enumerate(data["contigs"])}
-        for path, digest in data["files"].items():
-            _check(self.root / path, digest)
+        def verify(path):
+            _check(self.root / path, data["files"][path])
+
+        for _ in distribute(verify, data["files"]):
+            pass
 
         self._reader = None
 
@@ -382,6 +473,18 @@ class VerifiedSimulation:
         if self._reader is not None:
             self._reader.close()
             self._reader = None
+
+    def stock_parents(self, name):
+        """Ordered int32 stock parents [generation, individual, parent slot].
+
+        Generation zero is the original panel. Each entry indexes the
+        preceding generation. Load only the explicitly requested stock.
+        """
+        for stock in self.manifest["stocks"]:
+            if stock["name"] == name:
+                with np.load(self.root/"truth"/"stocks.npz", allow_pickle=False) as data:
+                    return data[stock["parents"]]
+        raise ValueError(f"unknown stock {name!r}")
 
     def truth_path(self, contig):
         """Resolve a verified archive for planning a bounded evaluation."""
@@ -400,12 +503,14 @@ class VerifiedSimulation:
 
     def truth_for(self, observations):
         """Check the actual retained AD, including sample order, before returning filtered truth."""
-        _check_alleles(observations)
+        labelled = isinstance(observations, VariantBlock)
         name = observations.contig
         bp = observations.positions_bp
         subset = project_truth(self.truth(name), observations.samples, bp)
         if observations.ad.shape != (len(observations.samples), len(bp), 2):
             raise ValueError("observation axes do not match")
+        if labelled and (len(observations.ref) != len(bp) or len(observations.alt) != len(bp)):
+            raise ValueError("expected REF/ALT labels on the observed marker axis")
         if not len(bp):
             return subset
         if self._reader is None:
@@ -418,7 +523,11 @@ class VerifiedSimulation:
         for record in self._reader(name):
             if record.POS < bp[cursor]:
                 continue
-            if (record.POS != bp[cursor] or record.REF != "A" or record.ALT != ["C"]
+            # Filtered observations retain their original ordinal and
+            # labels. Compare to the verified public file at this bp.
+            if labelled and (record.REF != observations.ref[cursor] or record.ALT != [observations.alt[cursor]]):
+                raise ValueError(f"observed REF/ALT labels differ at {name}, bp {bp[cursor]}")
+            if (record.POS != bp[cursor]
                     or not np.array_equal(record.format("AD")[rows], observations.ad[:, cursor])):
                 raise ValueError(f"observed counts or marker differ at {name}, bp {bp[cursor]}")
             cursor += 1
@@ -427,12 +536,13 @@ class VerifiedSimulation:
         raise ValueError("observation markers absent from BCF")
 
 
-def copy_simulation(source, destination):
+def copy_simulation(source, destination, *, distribute=map):
     """Preserve all initializer products even if analysis will select a subset."""
-    return _copy(VerifiedSimulation(source), Path(destination).absolute())
+    return _copy(VerifiedSimulation(source, distribute=distribute), Path(destination).absolute(),
+                 distribute=distribute)
 
 
-def _copy(original, root, settings=None):
+def _copy(original, root, settings=None, *, distribute=map):
     _unused(root)
     if _work(root).exists():
         raise FileExistsError("destination has a partial simulation")
@@ -448,12 +558,15 @@ def _copy(original, root, settings=None):
             qc = preset(settings["simulation"].get("reads", {}).get("preset", ""))["qc"]
             public = write_inference(stage, settings, qc=qc)
             files = {k: v for k, v in files.items() if k.startswith(("truth/", "observations.bcf"))}
-        for name in files:
+        def transfer(name):
             shutil.copyfile(original.root / name, stage / name)
+
+        for _ in distribute(transfer, files):
+            pass
         if settings is not None:
             files.update({name: _digest(stage / name) for name in public})
         _write(stage / "truth" / "manifest.json", dict(original.manifest, files=files))
-        VerifiedSimulation(stage)
+        VerifiedSimulation(stage, distribute=distribute)
         _unused(root)
         stage.rename(root)
     return root

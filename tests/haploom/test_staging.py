@@ -21,6 +21,40 @@ def _record(name, samples, sites, rng):
     return Observations(name, samples, bp, rng.integers(0, 15, (len(samples), sites, 2), dtype=np.int32))
 
 
+@pytest.mark.parametrize("lanes", [1, 4])
+def test_completed_replay_prices_each_map_curve_once(tmp_path, monkeypatch, lanes):
+    from haploom.genetic_map import GeneticMap
+
+    names = tuple(f"c{i}" for i in range(20))
+    samples = ("a", "b")
+    products = {c: (tmp_path/f"{c}.data", c) for c in names}
+    lengths = dict.fromkeys(names, 1_000_020)
+    mapping = tmp_path/"map.tsv"
+    mapping.write_text("chromosome position_bp map_cm\n" +
+                       "".join(f"{c} 1 0\n{c} 1000020 1\n" for c in names))
+    curve = load_map(mapping, fallback_cm_per_mb=5.)
+    path = tmp_path/"observed.bcf"
+    rng = np.random.default_rng(207)
+    write_observations(path, samples, lengths, [_record(c, samples, 2, rng) for c in names])
+    ledger = NodeBudget(2, 512 << 20, resident_bytes=0)
+    original = GeneticMap.storage_bytes.fget
+    prices = []
+
+    def observe(g):
+        prices.append(len(g._curves))
+        return original(g)
+
+    monkeypatch.setattr(GeneticMap, "storage_bytes", property(observe))
+    for resume in (False, True):
+        prices.clear()
+        seen = []
+        result = materialize(path, curve, products, lengths, samples, ledger, lanes=lanes,
+                             progress=lambda c, n, done: seen.append((c, n, done)))
+        assert result == ({} if resume else dict.fromkeys(names, 2))
+        assert sum(prices) <= len(names)
+        assert sorted(x for x in seen if x[2]) == sorted((c, 2, True) for c in names)
+
+
 def test_checkpoint_restarts_at_next_marker_and_bridges_map(tmp_path):
     rng = np.random.default_rng(487)
     samples = ("B", "A", "D")

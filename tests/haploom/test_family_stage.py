@@ -99,6 +99,32 @@ def test_monitor_snapshots_and_empty_scaffold_budget():
     assert _output_bytes(3, names, 0) > _output_bytes(3, names[:1], 0) + (5 << 20)
 
 
+def test_relatedness_streams_one_assessment_even_with_empty_scaffolds(tmp_path, monkeypatch):
+    import weakref
+
+    from haploom import family_stage
+
+    node = NodeBudget.application(2, "2GiB")
+    data = (DOCS/"observed.vcf").read_text().replace(
+        "#CHROM", "##contig=<ID=unplaced,length=500>\n#CHROM")
+    (tmp_path/"axis.vcf").write_text(data)
+    source = tmp_path/"inputs.toml"
+    source.write_text('[input]\nkind="vcf"\nvcf="axis.vcf"\n')
+    run = tmp_path/"stream"
+    read = family_stage.read_assessment
+    refs = []
+
+    def one(*args, **kwargs):
+        assert all(r() is None for r in refs)
+        fit = read(*args, **kwargs)
+        refs.append(weakref.ref(fit))
+        return fit
+
+    monkeypatch.setattr(family_stage, "read_assessment", one)
+    runs.run(source, output=run, budget=node, stop_after="relatedness", outlier_rate=.001)
+    assert len(refs) == 3 and all(r() is None for r in refs)
+
+
 def test_density_bound_charges_the_selection_map():
     import numpy as np
 

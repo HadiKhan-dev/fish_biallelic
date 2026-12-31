@@ -75,6 +75,21 @@ def test_split_profiles_the_share_even_if_the_first_bit_does_not_change():
     assert_allclose(gain, raw(fit.x), rtol=1e-6, atol=1e-6)
 
 
+def test_pair_weights_and_available_likelihood_gain_include_the_unknown_mate():
+    from haploom.local_search import _responsibilities
+
+    h = np.array([[0], [1]], np.int8)
+    table = np.array([[[0., -1., -3., -.4, -.9, 0., -.75]]])
+    # Explicit sum over ordered pairs. The final row and column
+    # represent the unknown mate, including two unknown copies.
+    p = np.array([.48, .32, .20])
+    joint = np.outer(p, p) * np.exp([[0., -1., -.4], [-1., -3., -.9], [-.4, -.9, -.75]])
+    (_, pair, log_fit), = _responsibilities(table, h, np.array([.6, .4]), .2)
+    # Comfortable rounding tolerance far below a disputed log-odds margin.
+    assert_allclose(pair[0], joint/joint.sum(), rtol=1e-8, atol=1e-9)
+    assert_allclose(-log_fit[0], np.log(1./joint.sum()), rtol=1e-8, atol=1e-9)
+
+
 def test_split_projection_counts_each_mate_order_and_the_diagonal_once(monkeypatch):
     from haploom import local_search as search
 
@@ -91,7 +106,7 @@ def test_split_projection_counts_each_mate_order_and_the_diagonal_once(monkeypat
 
     monkeypatch.setattr(search, "_children", inspect)
     monkeypatch.setattr(search, "_responsibilities",
-                        lambda *a: iter([(slice(None), joint.copy())]))
+                        lambda *a: iter([(slice(None), joint.copy(), np.zeros(1))]))
     lead = SimpleNamespace(panel=panel, frequency=np.array([.5, .5]))
     prior = SimpleNamespace(log_mass=lambda rows: np.zeros(len(rows)))
     list(search._split_panels(search._split_evidence(table), lead, .15, prior, lambda *x: None, growth=True))
@@ -181,8 +196,9 @@ def test_partial_carriers_propose_one_word_and_partner_evidence_decides(differen
     if different_partners:
         assert proposal.separation > 100. and fit.candidates[0] is proposal
     else:
-        # With only a REF partner, the missing word's REF sites also
-        # fit a loss of its copy. The margin is close to zero. Check
-        # the evidence and eligibility together without pinning its sign.
-        assert abs(proposal.separation) < .01
-        assert (fit.candidates[0] is proposal) == proposal.distinguishable
+        # One REF partner leaves one loss direction almost neutral.
+        # In that direction, the alternating shared sites rule out
+        # physical loss of the whole span. Technical and narrow loss
+        # keep 3/4 of the weight. The other direction has witnesses.
+        assert abs(proposal.separation - np.log(8./3.)) < .01
+        assert proposal.distinguishable and fit.candidates[0] is proposal

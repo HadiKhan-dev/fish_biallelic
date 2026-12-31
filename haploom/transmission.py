@@ -110,7 +110,7 @@ def _valid_gamete(observations):
 
 
 @cache
-def _kernels():
+def _kernel():
     """Compile the long-chain recurrence lazily, with one or several workers."""
     from numba import njit
     from numba.extending import register_jitable
@@ -119,26 +119,19 @@ def _kernels():
         register_jitable(function)
 
     @njit(cache=True, nogil=True)
-    def serial(panels, gaps, evidence, out):
-        for g in range(len(evidence)):
-            if not _valid_gamete(evidence[g]):
+    def scan(panels, gaps, evidence, out, first, stop):
+        # A slice of the panel × gamete grid visits consecutive gametes
+        # cyclically. Validate each one at most once in this slice.
+        n = len(evidence)
+        for i in range(first, min(first + n, stop)):
+            if not _valid_gamete(evidence[i % n]):
                 return False
-        for h in range(len(panels)):
-            for g in range(len(evidence)):
-                out[h, g, :] = _meiosis(panels[h], gaps, evidence[g])
+        for i in range(first, stop):
+            h, g = divmod(i, n)
+            out[h, g, :] = _meiosis(panels[h], gaps, evidence[g])
         return True
 
-    @njit(cache=True, nogil=True)
-    def threaded(panels, gaps, evidence, out):
-        for g in range(len(evidence)):
-            if not _valid_gamete(evidence[g]):
-                return False
-        for h in range(len(panels)):
-            for g in range(len(evidence)):
-                out[h, g, :] = _meiosis(panels[h], gaps, evidence[g])
-        return True
-
-    return serial, threaded
+    return scan
 
 
 def _array_terms(panels, intervals, likelihoods, threads):
@@ -171,49 +164,15 @@ def _array_terms(panels, intervals, likelihoods, threads):
     if np.any(gaps < 0) or not np.isfinite(gaps).all():
         raise ValueError("intervals_morgans must be finite and nonnegative")
 
-    serial, threaded = _kernels()
-    h_count, g_count = len(rows), len(data)
-    out = np.empty((h_count, g_count, 4))
-    team = min(threads, h_count * g_count)
-    if team <= 1:
-        valid = serial(rows, gaps, data, out)
-    else:
-        from concurrent.futures import ThreadPoolExecutor
+    from .resources import _map_ranges
 
-        if g_count >= team:
-            def chunk(lane):
-                g0, g1 = lane * g_count // team, (lane + 1) * g_count // team
-                for h in range(h_count):
-                    if not threaded(rows[h:h + 1], gaps, data[g0:g1], out[h:h + 1, g0:g1, :]):
-                        return False
-                return True
-        elif h_count >= team:
-            def chunk(lane):
-                h0, h1 = lane * h_count // team, (lane + 1) * h_count // team
-                return bool(threaded(rows[h0:h1], gaps, data, out[h0:h1]))
-        else:
-            total = h_count * g_count
+    scan = _kernel()
+    out = np.empty((len(rows), len(data), 4))
 
-            def chunk(lane):
-                t0, t1 = lane * total // team, (lane + 1) * total // team
-                for task in range(t0, t1):
-                    h, g = divmod(task, g_count)
-                    if not threaded(rows[h:h + 1], gaps, data[g:g + 1], out[h:h + 1, g:g + 1, :]):
-                        return False
-                return True
+    def chunk(first, stop):
+        return scan(rows, gaps, data, out, first, stop)
 
-        if not threaded.signatures:
-            valid = chunk(0)
-            with ThreadPoolExecutor(max_workers=team - 1) as pool:
-                futures = [pool.submit(chunk, lane) for lane in range(1, team)]
-                for future in futures:
-                    valid = future.result() and valid
-        else:
-            with ThreadPoolExecutor(max_workers=team - 1) as pool:
-                futures = [pool.submit(chunk, lane) for lane in range(1, team)]
-                valid = chunk(0)
-                for future in futures:
-                    valid = future.result() and valid
+    valid = all(_map_ranges(scan, len(rows) * len(data), threads, chunk))
     if not valid:
         raise ValueError("likelihoods must be finite and nonnegative")
     return out

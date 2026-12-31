@@ -360,7 +360,7 @@ def _serial(panel, data, pi, bounds, edges, query, scores, dosage, redraw, pairs
 
 
 @cache
-def _kernels():
+def _kernel():
     from numba import njit
     from numba.extending import register_jitable
 
@@ -368,12 +368,7 @@ def _kernels():
                      _redraw, _report, _cross, _bridge, _sample):
         register_jitable(function)
 
-    @njit(cache=True, nogil=True)
-    def threaded(panel, data, pi, bounds, edges, query, scores, dosage, redraw, pairs):
-        for i in range(len(data)):
-            scores[i] = _sample(panel, data[i], pi, bounds, edges, query, dosage[i], redraw[i], pairs[i])
-
-    return njit(cache=True, nogil=True)(_serial), threaded
+    return njit(cache=True, nogil=True)(_serial)
 
 
 def _edges(gaps, rate):
@@ -502,30 +497,18 @@ def _solve(inputs, first, stop, threads=1):
         with np.errstate(over="ignore", under="ignore", invalid="ignore"):
             _serial(*args)
     elif team == 1:
-        _kernels()[0](*args)
+        _kernel()(*args)
     else:
-        from concurrent.futures import ThreadPoolExecutor
+        from .resources import _map_ranges
 
-        scan = _kernels()[0]
+        scan = _kernel()
 
-        def chunk(block):
-            a, b = block * n // team, (block + 1) * n // team
+        def chunk(a, b):
             scan(rows, data[a:b], pi, bounds, edges, query,
                  result.log_likelihood[a:b], result.genotype_probability[a:b],
                  result.redraw_probability[a:b], result.pair_probability[a:b])
 
-        if not scan.signatures:
-            chunk(0)
-            with ThreadPoolExecutor(max_workers=team - 1) as pool:
-                futures = [pool.submit(chunk, block) for block in range(1, team)]
-                for future in futures:
-                    future.result()
-        else:
-            with ThreadPoolExecutor(max_workers=team - 1) as pool:
-                futures = [pool.submit(chunk, block) for block in range(1, team)]
-                chunk(0)
-                for future in futures:
-                    future.result()
+        _map_ranges(scan, n, team, chunk)
     if not np.isfinite(result.log_likelihood).all():
         raise ValueError("impossible evidence or log likelihood outside binary64 range")
     return result

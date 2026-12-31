@@ -1,5 +1,6 @@
 """Conditional marker discordance against independent beta integrals."""
 
+from scipy.special import logit
 from itertools import product
 from math import comb, prod
 
@@ -126,7 +127,7 @@ def test_marker_prediction_marginalizes_aliases_and_the_unknown_partner():
     h = rng.uniform(.5, .95, (2, width))
     group = np.broadcast_to([[0], [0], [1]], p.shape)
     fail = np.linspace(0., .9, width)
-    row = chromosome._Selected((p > .5).astype(np.int8), p, h[[0, 0, 1]], group, fail)
+    row = chromosome._Selected((p > .5).astype(np.int8), logit(p), logit(h[[0, 0, 1]]), group, fail)
     background = rng.dirichlet([2., 3., 5.], (n, width))
     likelihood = rng.uniform(.02, 2., (n, width, 3))
     likelihood /= (likelihood*background).sum(axis=-1, keepdims=True)
@@ -184,7 +185,7 @@ def test_changing_slots_on_a_single_ref_row_cannot_explain_alt_reads(mass):
     # Move all named copies to slot 1, keeping both unknown margins.
     pair[1] = np.outer([0., 1.-mass, mass], [0., 1.-mass, mass])
     row = np.zeros((1, 1), np.int8)
-    release = chromosome._Selected(row, row.astype(float), np.ones_like(row), row, np.zeros(1))
+    release = chromosome._Selected(row, logit(row.astype(float)), logit(np.ones_like(row)), row, np.zeros(1))
     bg = np.broadcast_to([.81, .18, .01], (3, 1, 3))
     raw = np.exp([-8., -4., 0.])
     cohort = bg[0, 0] @ raw
@@ -217,7 +218,7 @@ def test_normalized_erasure_matches_the_signed_stationary_draw():
     data = path_data.prepare_data(gl, bg, observed, sites+1, depth=8*observed, outlier=.01,
                                   heterozygote_skew=.4*observed, gaps=np.zeros(11))
     bit = np.repeat(np.array([[0], [1]], np.int8), 4, axis=1)
-    row = chromosome._Selected(bit, bit.astype(float), np.ones_like(bit), bit, np.zeros(4))
+    row = chromosome._Selected(bit, logit(bit.astype(float)), logit(np.ones_like(bit)), bit, np.zeros(4))
     blocks = [local.LocalResult(t, t+4, sites[t:t+4], None, row) for t in (0, 4, 8)]
     grid = path_search.prepare(data, blocks, np.zeros(12), .005, map)
     panel = grid.initial
@@ -288,7 +289,7 @@ def test_feedback_estimates_once_and_uses_one_ordered_observation_law():
                                   gaps=np.zeros(11), heterozygote_skew=skew)
     initial = data.log_ratio.copy()
     word = np.repeat(np.array([[0], [1]], np.int8), 4, axis=1)
-    release = chromosome._Selected(word, .005+.99*word, np.ones((2, 4)), word, np.zeros(4))
+    release = chromosome._Selected(word, logit(.005+.99*word), logit(np.ones((2, 4))), word, np.zeros(4))
     blocks = [local.LocalResult(a, a+4, sites[a:a+4], None, release) for a in range(0, 12, 4)]
     grid = path_search.prepare(data, blocks, np.zeros(12), .005, map)
     result, event = path_calibration.calibrate(data, blocks, grid, sites)

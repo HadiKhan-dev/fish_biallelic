@@ -8,21 +8,21 @@ import io
 import mmap
 import os
 import pickle
-import shutil
 from array import array
 from dataclasses import dataclass
 from pathlib import Path
 
 
-def start(plan, cpus, cache_directory):
+def start(plan, cpus, cache_directory, counters, output):
     from .kernels import seed_cache, simulation_tasks
 
     # A long-lived forkserver may predate the current CPU affinity.
     if os.sched_getaffinity(0) != cpus:
         os.sched_setaffinity(0, cpus)
     seed_cache(simulation_tasks(plan), directory=cache_directory)
-    global _plan
-    _plan = plan
+    global _plan, _progress, _output
+    _plan, _output = plan, output
+    _progress = dict(zip(plan.contigs, counters, strict=True))
 
 
 class _Write(pickle.Pickler):
@@ -69,7 +69,7 @@ class Prepared:
 
 def prepare(path, name, held, lanes):
     """Write array buffers once. The output AD and miss mask start empty."""
-    state = _plan._prepare(name, held, lanes=lanes) if lanes > 1 else _plan._prepare(name, held)
+    state = _plan._prepare(name, held, lanes=lanes, progress=_progress[name])
     pending = state.observations.ad, state.reads.truth.missed
     indexed = array("Q")
     with path.open("xb") as file:
@@ -109,7 +109,7 @@ def draw(packet, first, end):
     return os.getpid()
 
 
-def save(packet, part, pieces):
+def save(packet, part, pieces, helpers):
     """Write private truth alongside the BCF chunks, or both for a short draw."""
     from .simulator import _save
     from .truth import write_truth
@@ -118,7 +118,7 @@ def save(packet, part, pieces):
     # digest would only add another pass over the entire count array.
     if pieces:
         _, truth = packet.load(_plan, complete=True).finish(bind=False)
-        write_truth(packet.path.with_suffix(".npz"), _plan, truth)
+        write_truth(_output / (packet.path.name + ".npz"), _plan, truth, helpers=helpers)
     else:
         _save(part, _plan, *packet.finish(_plan, bind=False))
 
@@ -131,7 +131,8 @@ def encode(packet, rid, i, pieces):
     whole = packet.load(_plan, complete=False).observations
     interval = slice(i * packet.sites // pieces, (i + 1) * packet.sites // pieces)
     block = Observations(whole.contig, whole.samples, whole.positions_bp[interval], whole.ad[:, interval])
-    write_part(packet.path.with_suffix(f".{i}"), whole.samples, rid, _plan.lengths[whole.contig], block)
+    write_part(_output / f"{packet.path.name}.{i}", whole.samples, rid, _plan.lengths[whole.contig],
+               block, first=interval.start)
 
 
 def commit(packet, name, part, pieces):
@@ -140,10 +141,10 @@ def commit(packet, name, part, pieces):
     from .simulator import _checkpoint
 
     packet.path.unlink()
-    private = packet.path.with_suffix(".npz")
-    bodies = [packet.path.with_suffix(f".{i}") for i in range(pieces)]
+    private = _output / (packet.path.name + ".npz")
+    bodies = [_output / f"{packet.path.name}.{i}" for i in range(pieces)]
     with _checkpoint(part, name, packet.sites) as stage:
-        shutil.copyfile(private, stage / "truth.npz")
+        private.replace(stage / "truth.npz")
         _append_bodies(stage / "ad.bgz", bodies)
-    for path in (private, *bodies):
+    for path in bodies:
         path.unlink()

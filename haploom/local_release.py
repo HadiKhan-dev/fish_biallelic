@@ -15,13 +15,12 @@ from numba import njit
 from numba.extending import register_jitable
 from scipy.special import expit, logsumexp
 
-from .local import WITHHOLD, LargerPanel, LocalBlock, archive_rows
-from .local_copy import REDRAWS_PER_MORGAN, _component_gains, copying
+from .local_sweep import VOTE_TOLERANCE as _ROUNDING
+from .local import WITHHOLD, LargerPanel, LocalBlock, PanelRoom, archive_rows
+from .local_copy import REDRAWS_PER_MORGAN, _component_gains, _stripes, bit_logs, copying
 from .local_search import PanelSearch, _loss_mask, _word_mass, component_odds, prior_odds
 from .observation_law import CopySupport, copy_support
 
-# Keep round-off near zero out of discrete carrier and polarity decisions.
-_ROUNDING = 1.e-10
 
 
 @dataclass(frozen=True)
@@ -134,7 +133,7 @@ def _orient(p, keep):
 
 
 @njit(cache=True, nogil=True)
-def _phase_tree(log_odds, panel, exposed):
+def _phase_tree(log_odds, panel, different, tree, members, active, first, stop):
     """Nominate nested reversals in O(NLK²) from common bit responses.
 
     For two likelihoods the fraction of the larger that distinguishes
@@ -144,17 +143,8 @@ def _phase_tree(log_odds, panel, exposed):
     from swallowing a whole cluster on a single equal-strength bridge.
     Edge weights rank challenges. Actual support comes from copying.
     """
-    n, length, k = log_odds.shape
-    tree = np.empty((length, k-1, 2), np.int64)
-    members = np.zeros((length, k-1, k), np.bool_)
-    active = np.zeros((length, k-1), np.bool_)
-    different = np.zeros((k, k), np.int64)
-    for i in range(k):
-        for j in range(i):
-            for t in range(length):
-                different[i, j] += exposed[t] and panel[i, t] != panel[j, t]
-
-    for t in range(length):
+    n, _, k = log_odds.shape
+    for t in range(first, stop):
         weight = np.zeros((k, k))
         response = np.empty(k)
         marginal = np.zeros(k)
@@ -219,17 +209,54 @@ def _phase_tree(log_odds, panel, exposed):
                     members[t, r, i] = True
                     imbalance[keys[i]] += 2*panel[i, t] - 1
             active[t, r] = strength[edge] > _ROUNDING and np.any(imbalance)
-    return tree, members, active
 
 
 def _group_minimum(values, groups):
     index = groups, np.arange(groups.shape[1])
-    result = np.ones_like(values)
+    result = np.full_like(values, np.inf)
     np.minimum.at(result, index, values)
     return result[index]
 
 
-def _polarity(block, candidate, mass, log_odds, exposed, context):
+def _orient_disputes(keep, groups, peers):
+    """Keep a label exchange as one sign even if the site tree split it.
+
+    An existing, weak joint sign already represents uncertainty about
+    the pair. A distinct exchange vetoes both cells together. Two
+    overlapping exchanges cannot be represented by one binary sign.
+    In that case do not assert an arbitrary coupling.
+    """
+    k, width = keep.shape
+    rows, columns = np.arange(k, dtype=np.int32)[:, None], np.arange(width)
+    target = np.maximum(0, peers-1)
+    mutual = (peers > 0) & (peers[target, columns] == rows+1)
+    same = groups == groups[target, columns]
+    keep = _group_minimum(keep, groups)
+    veto = (peers != 0) & ((keep >= math.log((1.-WITHHOLD)/WITHHOLD)-_ROUNDING) | (mutual & ~same))
+    if not veto.any():
+        return keep, groups
+    keep[veto] = 0.
+    # Give every unaffected part of a split group its own first row.
+    first = np.full((k, width), k, np.int32)
+    np.minimum.at(first, (groups, columns), np.where(veto, k, rows))
+    joint = np.where(mutual, np.minimum(rows, target), rows)
+    return keep, np.where(veto, joint, first[groups, columns])
+
+
+def _mode_inputs(candidate, search):
+    """Keep all observed states in the fit, with the named rows first."""
+    if candidate.mode_source < 0:
+        return candidate.panel, candidate.frequency, ()
+    raw = search.candidates[candidate.mode_source]
+    # Every named row is literally one of the original hypotheses.
+    order = {word.tobytes(): i for i, word in enumerate(raw.panel)}
+    kept = [order.pop(word.tobytes()) for word in candidate.panel]
+    extra = list(order.values())
+    indices = kept + extra
+    return raw.panel[indices], raw.frequency[indices], tuple(candidate.labels[i] for i in extra)
+
+
+def _polarity(block, candidate, mass, log_odds, exposed, context, model):
     """Keep the strongest challenge to each printed bit.
 
     Every nested reversal challenges all its rows, even when a smaller
@@ -239,7 +266,16 @@ def _polarity(block, candidate, mass, log_odds, exposed, context):
     direction but cannot establish its opposite against joint rivals.
     """
     h = np.require(candidate.panel, np.int8, ("C", "W"))
-    tree, members, active = _phase_tree(log_odds, h, exposed)
+    k, length = h.shape
+    tree = np.empty((length, k-1, 2), np.int64)
+    members = np.zeros((length, k-1, k), bool)
+    active = np.zeros((length, k-1), bool)
+    different = np.count_nonzero((h[:, None] != h) & exposed, axis=2)
+
+    def build(first, stop):
+        _phase_tree(log_odds, h, different, tree, members, active, first, stop)
+
+    _stripes(block.map_work, len(log_odds), length, build)
     groups = np.broadcast_to(np.arange(len(h), dtype=np.int32)[:, None], h.shape).copy()
     best = np.full(h.shape, np.inf)
     if active.any():
@@ -247,8 +283,21 @@ def _polarity(block, candidate, mass, log_odds, exposed, context):
         # the two copies across independent molecules. A joint sign
         # needs a dosage anchor or independent outside evidence. Keep
         # the ordered likelihood for estimating the individual bits.
-        anchor = replace(block, heterozygote_skew=None, persistence=None)
-        gain = _component_gains(anchor, h, candidate.frequency, mass, tree)
+        anchor = block
+        if np.any(block.copying[5]):
+            anchor = replace(block, heterozygote_skew=None, persistence=None)
+        modes, frequency, aliases = model
+        # The tree is defined over named rows. Append the other
+        # observation labels above its root. Their agreeing states
+        # are already folded into each queried bit's cavity.
+        if aliases:
+            more = len(modes)
+            expanded = np.empty((length, more-1, 2), np.int64)
+            expanded[:, :k-1] = np.where(tree < k, tree, tree + more-k)
+            for j in range(k, more):
+                expanded[:, j-1] = (more+j-2, j)
+            tree = expanded
+        gain = _component_gains(anchor, modes, frequency, mass, tree, aliases)[:, :, :k-1]
         odds = component_odds(h, members, context) - gain.sum(axis=0)
         for i in range(len(h)-1):
             rows = members[:, i].T
@@ -258,11 +307,30 @@ def _polarity(block, candidate, mass, log_odds, exposed, context):
             # A nested group moves together. Name the newly joined rows
             # by their own first member to avoid merging distinct signs.
             np.copyto(groups, take.argmax(axis=0).astype(np.int32), where=take)
-    return expit(best), groups
+    return best, groups
+
+
+class BitEvidence:
+    """Signed log odds are authoritative. Probabilities are for readout.
+
+    Reversing physical coding negates the bit evidence. Subtracting a
+    displayed value from one can instead erase a small, important tail.
+    """
+    @property
+    def alt_probability(self):
+        return expit(self.bit_log_odds)
+
+    @property
+    def row_orientation(self):
+        return expit(self.orientation_log_odds)
+
+    @property
+    def calibrated_alt_probability(self):
+        return _calibrated(self.alt_probability, self.failure_probability)
 
 
 @dataclass(frozen=True)
-class LocalRelease:
+class LocalRelease(BitEvidence):
     """One block on the input discovery axes, no ownership of the sample GLs.
 
     search retains the alternative hypotheses, including the latent winner.
@@ -283,17 +351,16 @@ class LocalRelease:
     slots [N] are the maximum observed MAP counts (two without depth).
     exposure instead aggregates posterior expectations over covered copies.
     For multiple leaders, tied_evidence stores each one's conditional
-    ALT, polarity and groups [K_i,L] in search order. A single leader's
+    bit and orientation log odds and groups [K_i,L] in search order. A single leader's
     evidence is already in the reported arrays. Use predictions() to
     integrate the candidates before averaging dosage probabilities.
     """
 
     search: PanelSearch
     calls: np.ndarray
-    alt_probability: np.ndarray
-    calibrated_alt_probability: np.ndarray
+    bit_log_odds: np.ndarray
     failure_probability: np.ndarray
-    row_orientation: np.ndarray
+    orientation_log_odds: np.ndarray
     orientation_groups: np.ndarray
     supporters: np.ndarray
     carrier_mass: np.ndarray
@@ -328,41 +395,54 @@ class LocalRelease:
 
     def marginal_alt(self, *, calibrated=True):
         """Marginal ALT probability per founder cell, for single-bit decisions."""
-        p = self.calibrated_alt_probability if calibrated else self.alt_probability
-        return _orient(p, self.row_orientation)
+        alt, keep, flip, ref = bit_logs(self.bit_log_odds, self.orientation_log_odds)
+        p = np.exp(np.logaddexp(keep+alt, flip+ref))
+        return _calibrated(p, self.failure_probability) if calibrated else p
 
 
 def _classes(ties):
-    """Exact shared rows, then one exchangeable class for unmatched rows.
+    """Identify the same row only when the common sites prove its match.
 
-    Do not select one of multiple unidentifiable alignments. In the
-    residual class every unmatched row of every tie must agree to make
-    a call. An absent class in any alternative cannot support a call.
+    On the positions shared unchanged by a proposed class, every outside
+    row must have more mismatches than the number of disputed positions.
+    Then each member is the unique nearest word to every other member in
+    its dictionary, regardless of the starting panel. A disputed base
+    remains unresolved. Unmatched rows share one exchangeable class.
     """
     if len(ties) == 1:
         return (np.arange(len(ties[0].panel)),), len(ties[0].panel), False
-    words = [tuple(row.tobytes() for row in np.packbits(t.panel, axis=1)) for t in ties]
-    shared = set(words[0]).intersection(*words[1:])
-    ids = {x: i + 1 for i, x in enumerate(shared)}
-    groups = tuple(np.array([ids.get(x, 0) for x in group]) for group in words)
-    return groups, len(shared) + 1, any(len(g) == len(shared) for g in groups)
+    panels = [c.panel for c in ties]
+    groups = tuple(np.zeros(len(h), np.intp) for h in panels)
+    size = 1
+    for word in panels[0]:
+        chosen = [np.argmin(np.count_nonzero(h != word, axis=1)) for h in panels]
+        fixed = np.logical_and.reduce([h[i] == word for i, h in zip(chosen, panels)])
+        radius = len(word) - fixed.sum()
+        for h in panels:
+            distance = np.count_nonzero((h != word) & fixed, axis=1)
+            if np.count_nonzero(distance <= radius) > 1:
+                break
+        else:
+            for group, i in zip(groups, chosen):
+                group[i] = size
+            size += 1
+    return groups, size, any(len(h) == size-1 for h in panels)
 
 
 def _archive_room(search, width):
-    """Smallest reservation covering this release's retained array bytes.
+    """Smallest reservation for contenders and tied forecasts.
 
-    Per representative cell count calls, two ALT arrays, orientation
-    weight and group, supporters, mass and three flags (44 bytes).
-    The controller already charges the per-sample flags and per-count
-    scores separately, even when only one site is available.
-    Only multiple tied leaders need additional predictive arrays.
-    The controller reserves ARCHIVE_BYTES per squared row and projected site
-    for each pass. Its capacity can grow beyond the biological count.
+    PanelRoom.retained_site already pays for the representative at
+    every admitted live width. Never subtract those same columns from
+    the space for storing competing hypotheses.
     """
-    size = 8*width
-    size += 44 * search.candidates[0].panel.size
+    size = 0
     for i, c in enumerate(search.candidates):
         size += c.panel.nbytes + c.frequency.nbytes
+        if c.phase_peer is not None:
+            size += c.phase_peer.nbytes
+        if i >= search.tied and c.loss_ambiguous is not None:
+            size += c.loss_ambiguous.nbytes
         if i < search.tied:
             size += c.panel.size  # One boolean loss mask per leader.
             if search.tied > 1:
@@ -388,80 +468,95 @@ def release(block: LocalBlock, search: PanelSearch, mass, *, context=None, unori
         shape = (0, length)
         flags = np.empty(shape, bool)
         p = np.empty(shape)
-        return LocalRelease(search, np.empty(shape, np.int8), p, p, np.zeros(length), p, np.empty(shape, np.int32),
+        return LocalRelease(search, np.empty(shape, np.int8), p, np.zeros(length), p, np.empty(shape, np.int32),
                             np.empty(shape, np.int32), p, flags, flags, flags, depth,
                             np.full(n, 2, np.int8), CopySupport(0., 0), math.inf, math.inf)
 
     if block.row_room is not None:
         needed = _archive_room(search, length)
-        if needed > block.row_room:
-            raise LargerPanel(needed)
+        available = PanelRoom(block.row_room, block.archive_room or block.row_room)
+        live = max(max(len(c.panel), c.profiled_rows) for c in ties)
+        if not available.covers(live, needed):
+            raise LargerPanel(live if live > available.rows else 0, archive=needed)
     groups, size, unmatched = _classes(ties)
     shape = size, length
-    lower, upper = np.ones(shape), np.zeros(shape)
+    lower, upper = np.full(shape, np.inf), np.full(shape, -np.inf)
     votes, carrier_mass = np.full(shape, n, np.int32), np.full(shape, float(n))
     minimum, maximum = np.ones(shape, np.int8), np.zeros(shape, np.int8)
     unseen, witness = np.zeros(shape, bool), np.ones(shape, bool)
-    orientation = np.ones(shape)
+    orientation = np.full(shape, np.inf)
     slots = np.where(depth, 0, 2).astype(np.int8)
     exposed = []
     evidence = []
     candidates = list(search.candidates)
     for i, (candidate, group) in enumerate(zip(ties, groups, strict=True)):
         h = candidate.panel
-        fit = copying(block, h, candidate.frequency, mass, details=True)
-        loss = _loss_mask(h, fit)
+        modes, frequency, aliases = _mode_inputs(candidate, search)
+        fit = copying(block, modes, frequency, mass, details=True, separation=True, summaries=True,
+                      aliases=aliases)
+        k = len(h)
+        # Coverage and bit contrasts are already on the named rows.
+        # Leave all modes in the observation fit through both HMM passes.
+        fit = replace(fit, row_loss=fit.row_loss[:k], peak_response=fit.peak_response[:k],
+                      retained_depth=None if fit.retained_depth is None else fit.retained_depth[:k],
+                      weighted_loss=None if fit.weighted_loss is None else fit.weighted_loss[:k])
+        loss = _loss_mask(block, h, fit)
+        if candidate.loss_ambiguous is not None:
+            loss |= candidate.loss_ambiguous
         candidates[i] = replace(candidate, loss_ambiguous=loss)
-        d = fit.log_odds.transpose(0, 2, 1)
-        carriers = fit.carrier.transpose(0, 2, 1)
-        informative = (np.abs(d) > _ROUNDING) & block.observed[:, None]
-        responsive = informative & (carriers > _ROUNDING)
-        favour = responsive & ((d > 0) == h)
-        count = np.sum(favour & (carriers > .5 + _ROUNDING), axis=0)
-        support = np.sum(carriers, axis=0, where=favour)
-        unobserved = ~np.any(informative, axis=0)
+        count, support = fit.voters[:k], fit.carrier_mass[:k]
+        unobserved = fit.peak_response <= _ROUNDING
         external = (context.support(h) > .5 + _ROUNDING if context is not None
                     else np.zeros(h.shape, bool))
         # The cohort helped choose the dictionary. Counting that same
         # frequency as a witness can release an allele on nearly flat AD.
-        p = expit(d.sum(axis=0) + prior_odds(h, context))
-        p[unobserved & ~external] = .5
-        keep, components = _polarity(block, candidate, mass, fit.log_odds,
-                                     np.any(~unobserved | external, axis=0), context)
+        bit = fit.bit_odds[:k] + prior_odds(h, context)
+        bit[unobserved & ~external] = 0.
+        exposed.append(copy_support(fit.copies[..., -1], block.observed))
+        u = fit.unknown_probability
+        log_odds = np.ascontiguousarray(fit.log_odds[:, :, :k])
+        del fit  # Release the depth planes before building the phase evidence.
+        keep, components = _polarity(block, candidate, mass, log_odds,
+                                     np.any(~unobserved | external, axis=0), context, (modes, frequency, aliases))
+        del log_odds
+        if candidate.phase_peer is not None:
+            keep, components = _orient_disputes(keep, components, candidate.phase_peer)
         if candidate is ties[0]:
             winner_groups = components
         np.minimum.at(orientation, group, keep)
         if len(h) == 1 and unoriented is not None:
-            p[unoriented[None, :] & ~external] = .5
-        p[loss] = .5
+            bit[unoriented[None, :] & ~external] = 0.
+        bit[loss] = 0.
+        if search.unresolved_bound >= candidate.objective - _ROUNDING:
+            # A pending reduction or unexamined leader can displace this winner.
+            bit.fill(0.)
         # A label can disagree across tied panels while their two-copy
         # dosage agrees. Keep that dependence before taking consensus.
         if len(ties) > 1:
-            evidence.append((p, keep, components))
+            evidence.append((bit, keep, components))
 
         # One pass per tied model. Retain no diploid table per candidate.
-        np.minimum.at(lower, group, p)
-        np.maximum.at(upper, group, p)
+        np.minimum.at(lower, group, bit)
+        np.maximum.at(upper, group, bit)
         np.minimum.at(minimum, group, h)
         np.maximum.at(maximum, group, h)
         np.minimum.at(votes, group, count)
         np.minimum.at(carrier_mass, group, support)
         np.logical_or.at(unseen, group, unobserved)
         np.logical_and.at(witness, group, external)
-        exposed.append(copy_support(fit.copies[..., -1], block.observed))
-        u = fit.unknown_probability
         # Conservative MAP ties. A sample without depth has no assigned copy.
         winners = u >= u.max(axis=-1, keepdims=True) - _ROUNDING
         absent = 2 - winners[..., ::-1].argmax(axis=-1)
         slots = np.maximum(slots, np.max(absent, where=block.observed, initial=0, axis=1)).astype(np.int8)
+        del u, winners, absent
 
     agreement = minimum == maximum
     if unmatched:
         agreement[0] = False
     # Use the least confident common polarity, never confidence supplied
     # only by choosing the printed representative of a tied set.
-    p = np.where(lower > .5, lower, np.where(upper < .5, upper, .5))
-    p[~agreement] = .5
+    bit = np.where(lower > 0., lower, np.where(upper < 0., upper, 0.))
+    bit[~agreement] = 0.
     witness &= agreement
     supported = (votes >= 2) | (carrier_mass >= 2 - _ROUNDING) | witness
     # Approximate the within-orientation uncertainty by the same bit
@@ -469,19 +564,26 @@ def release(block: LocalBlock, search: PanelSearch, mass, *, context=None, unori
     # challenge to the printed assignment, never a second vote for it.
     index = groups[0]
     orientation = _group_minimum(orientation[index], winner_groups)
-    retain = _orient(np.where(minimum, p, 1 - p)[index], orientation)
-    confident = (orientation > .5) & (retain >= 1 - WITHHOLD)
+    retain = _orient(expit(np.where(minimum, bit, -bit)[index]), expit(orientation))
+    confident = (orientation > 0.) & (retain >= 1 - WITHHOLD)
     calls = np.where(supported[index] & confident, minimum[index], -1).astype(np.int8)
     exposure = CopySupport(math.fsum(x.unexplained for x in exposed) / len(ties), exposed[0].copies)
     best = search.candidates[0].objective
     margin = best - search.candidates[1].objective if len(search.candidates) > 1 else math.inf
     alternative = search.by_count.copy()
     alternative[len(ties[0].panel)] = -math.inf
-    p = p[index]
+    other = alternative.max(initial=-math.inf)
+    # An untested projection bounds what the next-best score can be.
+    # Only quote a finite margin when the unanswered price cannot beat it.
+    incomplete = (search.unresolved_bound >= best - _ROUNDING or
+                  bool(dict(search.omitted).get("untested phase exchanges")))
+    if incomplete or search.unresolved_bound > best - margin + _ROUNDING:
+        margin = math.inf
+    count_margin = math.inf if incomplete or search.unresolved_bound > other + _ROUNDING else best - other
     search = replace(search, candidates=tuple(candidates))
-    return LocalRelease(search, calls, p, p, np.zeros(length), orientation, winner_groups, votes[index],
+    return LocalRelease(search, calls, bit[index], np.zeros(length), orientation, winner_groups, votes[index],
                         carrier_mass[index], unseen[index], agreement[index], witness[index], depth, slots, exposure,
-                        float(margin), float(best - alternative.max(initial=-math.inf)), tuple(evidence))
+                        float(margin), float(count_margin), tuple(evidence))
 
 
 @dataclass(frozen=True)
@@ -523,6 +625,16 @@ def _calibrated(p, failure):
     return (1.-share)*p + .5*share
 
 
+def leader_odds(training: LocalRelease):
+    """Expose every tied leader in the same signed coordinates."""
+    ties = training.search.candidates[:training.tied]
+    evidence = training.tied_evidence
+    if len(ties) == 1:
+        evidence = ((training.bit_log_odds, training.orientation_log_odds, training.orientation_groups),)
+    for candidate, (bit, sign, groups) in zip(ties, evidence, strict=True):
+        yield candidate, bit, sign, groups
+
+
 def predictions(training: LocalRelease, *, calibration: Calibration | None = None):
     """Yield each leader with conditional ALT, polarity and group IDs [K_i,L].
 
@@ -530,17 +642,14 @@ def predictions(training: LocalRelease, *, calibration: Calibration | None = Non
     which row was affected, using this leader's own K. For joint dosage
     calculations take raw values and integrate the shared event once.
     """
-    ties = training.search.candidates[:training.tied]
-    evidence = training.tied_evidence
-    if len(ties) == 1:
-        evidence = ((training.alt_probability, training.row_orientation, training.orientation_groups),)
-    for candidate, (p, keep, groups) in zip(ties, evidence, strict=True):
+    for candidate, bit, sign, groups in leader_odds(training):
+        p = expit(bit)
         if calibration is not None:
             p = _calibrated(p, training.failure_probability)
-        yield candidate, p, keep, groups
+        yield candidate, p, expit(sign), groups
 
 
-def _row_models(logs, probability, orientation):
+def _row_models(logs, bit, sign):
     """Integrate the held carriers' shared bit and polarity, then its label.
 
     Conditional on each label in turn, the held samples share its final
@@ -548,21 +657,19 @@ def _row_models(logs, probability, orientation):
     locally. This projects the joint law, including when the focal row
     is weakly represented. Both models use the same projection.
     """
-    with np.errstate(divide="ignore"):
-        ref, alt = np.log1p(-probability.T), np.log(probability.T)
-        keep, flip = np.log(orientation.T), np.log1p(-orientation.T)
+    alt, keep, flip, ref = bit_logs(bit.T, sign.T)
     a, b = logs[:, :, 0, 0], logs[:, :, 0, 1]
     c, d = logs[:, :, 1, 0], logs[:, :, 1, 1]
     panel = np.logaddexp(keep + np.logaddexp(a + ref, b + alt),
                          flip + np.logaddexp(c + alt, d + ref))
     fair = np.logaddexp(keep + np.logaddexp(a, b), flip + np.logaddexp(c, d))
-    return (logsumexp(panel, axis=1) - math.log(len(probability)),
-            logsumexp(fair, axis=1) - math.log(2*len(probability)))
+    return (logsumexp(panel, axis=1) - math.log(len(bit)),
+            logsumexp(fair, axis=1) - math.log(2*len(bit)))
 
 
 def forecasts(training: LocalRelease):
     """Only the conditional predictions needed to validate each tied leader."""
-    return tuple((c.panel, c.frequency, p, keep, groups) for c, p, keep, groups in predictions(training))
+    return tuple((c.panel, c.frequency, bit, sign, groups) for c, bit, sign, groups in leader_odds(training))
 
 
 def heldout(forecast, test: LocalBlock, mass) -> CalibrationTerms:
@@ -576,10 +683,10 @@ def heldout(forecast, test: LocalBlock, mass) -> CalibrationTerms:
         return CalibrationTerms(np.zeros(length), 0)
     panel = np.full(length, -math.inf)
     fair = np.full(length, -math.inf)
-    for word, frequency, p, orientation, groups in forecast:
+    for word, frequency, bit, sign, groups in forecast:
         fit = copying(test, word, frequency, mass, details=True,
-                      probability=p, orientation=orientation, groups=groups, calibration=True)
-        first, second = _row_models(fit.row_log_likelihood, p, orientation)
+                      bit_log_odds=bit, orientation_log_odds=sign, groups=groups, calibration=True, summaries=True)
+        first, second = _row_models(fit.row_log_likelihood, bit, sign)
         panel = np.logaddexp(panel, first)
         fair = np.logaddexp(fair, second)
         del fit
@@ -637,5 +744,4 @@ def calibrate(raw: LocalRelease, terms, fit: Calibration) -> LocalRelease:
     remain conditional on their original probabilities.
     """
     failure = _failure_terms(terms, fit.failure_rate, raw.calls.shape[1])
-    return replace(raw, calibrated_alt_probability=_calibrated(raw.alt_probability, failure),
-                   failure_probability=failure)
+    return replace(raw, failure_probability=failure)

@@ -26,6 +26,24 @@ def test_visible_resident_runtime_is_only_charged_once(monkeypatch):
     assert node.snapshot().reserved_bytes == 384 * MIB
 
 
+def test_automatic_transfer_uses_a_volume_with_space_without_overriding_an_explicit_path(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    empty = tmp_path/"empty"
+    empty.mkdir()
+    auto = NodeBudget(2, 2 << 30, resident_bytes=0)
+    auto.scratch = empty
+    chosen = NodeBudget(2, 2 << 30, resident_bytes=0, scratch=empty)
+    monkeypatch.setattr(resources, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(resources.shutil, "disk_usage", lambda p: SimpleNamespace(free=0 if p == empty else 3*MIB))
+    with auto.mapped_files(reserve=MIB, maximum=4*MIB) as grant:
+        path, amount = grant
+        assert path.parent == tmp_path and amount == 3*MIB
+    assert not path.exists()
+    with chosen.mapped_files(reserve=MIB) as grant:
+        assert grant is None
+
+
 def test_configured_space_error_before_materialization(tmp_path):
     with pytest.raises(ValueError, match="scratch"):
         NodeBudget.application(1, "2GiB", scratch=tmp_path / "missing")
@@ -39,13 +57,13 @@ def test_budget_supplies_directory_and_threads_can_avoid_mapping(tmp_path, monke
                    stocks=dict(base=dict(population="lake", founders=3, size=3, generations=0)))
     budget = NodeBudget.application(2, "2GiB", scratch=tmp_path)
     created = []
-    original = drawing.TemporaryDirectory
+    original = resources.TemporaryDirectory
 
     def capture(*args, **kwargs):
         created.append(kwargs["dir"])
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(drawing, "TemporaryDirectory", capture)
+    monkeypatch.setattr(resources, "TemporaryDirectory", capture)
     plan = Experiment(options)
     before = set(tmp_path.iterdir())
     observed, truth = plan.draw("x", cpus=2, budget=budget, timeout_s=30)
@@ -54,7 +72,7 @@ def test_budget_supplies_directory_and_threads_can_avoid_mapping(tmp_path, monke
     # shared-memory thread calculation instead of starting mapping workers.
     from types import SimpleNamespace
 
-    monkeypatch.setattr(drawing.shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
+    monkeypatch.setattr(resources.shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
     replay, check = plan.draw("x", cpus=2, budget=budget, timeout_s=30)
     assert created == [tmp_path]
     np.testing.assert_array_equal(observed.ad, replay.ad)
@@ -111,6 +129,7 @@ def test_insufficient_mapped_scratch_reports_path_and_bytes(tmp_path, monkeypatc
                            source=dict(kind="coalescent", populations=dict(lake=dict(size=100.))),
                            stocks=dict(base=dict(population="lake", founders=3, size=3, generations=0))))
     monkeypatch.setattr(draw_workers, "_plan", plan, raising=False)
+    monkeypatch.setattr(draw_workers, "_progress", {"x": None}, raising=False)
 
     def exhausted(fd, start, size):
         raise OSError(errno.ENOSPC, "No space left on device")
@@ -120,3 +139,35 @@ def test_insufficient_mapped_scratch_reports_path_and_bytes(tmp_path, monkeypatc
     with pytest.raises(OSError, match=r"cannot reserve [1-9]\d* bytes for mapped scratch") as error:
         draw_workers.prepare(path, "x", 512 * MIB, 1)
     assert error.value.errno == errno.ENOSPC and error.value.filename == path
+
+def test_simulator_and_other_transfers_share_pending_scratch(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    plan = Experiment(dict(seed=400, cohorts=[20, 30, 30], founders=dict(base=3),
+                           genome=dict(contigs=["x"], length_bp=4000000), sites=dict(count=25000),
+                           source=dict(kind="coalescent", populations=dict(lake=dict(size=500.))),
+                           stocks=dict(base=dict(population="lake", founders=3, size=3, generations=0))))
+    budget = NodeBudget(2, 2 << 30, resident_bytes=0, scratch=tmp_path)
+    needed = 2*drawing._reservation(plan, "x")[0]
+    monkeypatch.setattr(resources.shutil, "disk_usage", lambda path: SimpleNamespace(free=needed*3//2))
+    parked = tmp_path/"peer"
+    parked.mkdir()
+    calls = []
+
+    def record(client, plan, todo, team, emit, directory, parts, counters):
+        # No bytes written yet. A concurrent borrower must see this
+        # team's pending writes as well as any files already on disk.
+        with budget.mapped_files(parked, reserve=needed) as fits:
+            calls.append(bool(fits))
+
+    monkeypatch.setattr(drawing, "_schedule", record)
+
+    def offer():
+        with _workload(budget, 2, budget.capacity, 30) as client:
+            return drawing._distributed(plan, ["x"], client, None, None, None)
+
+    with budget.mapped_files(parked, reserve=needed) as fits:
+        assert fits and not offer()
+    assert not calls
+    assert offer() and calls == [False]
+    assert not budget._transfers and not budget.snapshot().reserved_bytes

@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
+from scipy.special import expit
 
 from . import chromosome, path_search, runs
 from .quality_report import _cell
@@ -96,10 +97,11 @@ def _archive(folder, name, result, bp):
                 prefix_j = source+f"candidate_{j}_"
                 data[prefix_j+"panel"] = candidate.panel
                 data[prefix_j+"frequency"] = candidate.frequency
-            for j, evidence in enumerate(fit.tied_evidence):
-                for field, array_ in zip(("alt_probability", "row_orientation", "orientation_groups"),
-                                         evidence, strict=True):
-                    data[source+f"candidate_{j}_"+field] = array_
+            for j, (bit, sign, groups) in enumerate(fit.tied_evidence):
+                label = source+f"candidate_{j}_"
+                data[label+"alt_probability"] = expit(bit)
+                data[label+"row_orientation"] = expit(sign)
+                data[label+"orientation_groups"] = groups
         data[prefix+"breaks"] = np.asarray(record.breaks, np.int64)
         data[prefix+"identity_flags"] = np.asarray(record.identity_flags, np.int64).reshape(-1, 2)
     for i, segment in enumerate(result.segments):

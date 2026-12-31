@@ -76,6 +76,29 @@ def test_certain_dosages_and_a_rare_ambiguous_sample():
     np.testing.assert_allclose(single, exact, rtol=1e-8, atol=1e-9)
 
 
+def test_deleted_frequencies_match_direct_refits_with_rare_high_leverage_rows():
+    rng = np.random.default_rng(11713)
+    n = 640
+    p = rng.uniform(.005, .04, (n, 1))
+    probabilities = np.stack([p, np.full_like(p, .5), 1-p], axis=-1)
+    depths = rng.poisson([1, 5, 100], size=(n, 3))
+    depths[:2] = 100
+    alt = rng.binomial(depths, p)
+    alt[0] = depths[0]
+    alt[1] = depths[1]//2
+    log_gl = alt[..., None]*np.log(probabilities) + (depths-alt)[..., None]*np.log1p(-probabilities)
+    weights = rng.uniform(.01, 1., n)
+    seen = depths > 0
+    _, omitted = cohort(log_gl, seen, weights, leave_one_out=True)
+    for i in (0, 1, 2, 46, n-1):
+        mask = seen.copy()
+        mask[i] = False
+        direct, _ = cohort(log_gl, mask, weights)
+        # Same penalized fit with the removed library physically masked.
+        # Allow solver and reduction error far below one sample.
+        np.testing.assert_allclose(omitted[i], direct, rtol=1.e-8, atol=1.e-9)
+
+
 def test_bad_support_and_weights_are_reported():
     data = np.zeros((1, 1, 3))
     seen = np.ones((1, 1), bool)

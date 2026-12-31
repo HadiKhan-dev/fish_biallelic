@@ -7,6 +7,7 @@ or continuity across separately inferred blocks.
 """
 
 import numpy as np
+from numba import njit
 from scipy.optimize import linear_sum_assignment
 
 from ._arrays import check_entries
@@ -18,6 +19,10 @@ SWITCH_COST = 20
 _STRATA = ("absent", "single", "multi", "represented")
 _STRATIFIED = tuple(f"{s}_{key}" for s in _STRATA for key in ("truth_alleles", "correct", "wrong", "missing"))
 COUNTS = (
+    "distinct_transmitted_sequences", "recovered_sequences", "missed_sequences",
+    "unassigned_sequence_rows", "repeated_sequence_rows", "tied_sequence_rows", "empty_sequence_rows",
+    "rows_without_transmitted_target", "strong_sequence_matches", "sequences_without_strong_match",
+    "rows_without_strong_match", "excess_row_count", "row_count_deficit",
     "markers", "founder_rows", "truth_founders", "called_alleles", "missing_alleles",
     "called_allele_errors", "matched_called_alleles", "one_to_one_called_allele_errors",
     "unmatched_founder_rows", "unmatched_truth_founders", "unmatched_called_alleles",
@@ -101,41 +106,85 @@ def _match(right, wrong):
     return chosen, possible
 
 
-def _segments(calls, truth):
-    """Minimum mismatch + switch cost, with fewer switches breaking ties."""
+@njit(cache=True, nogil=True)
+def _compare(calls, truth, strata):
+    """Count cell agreements and the minimum cost sequence in one pass.
+
+    truth and strata are site-major. Charge one radix per error and
+    SWITCH_COST radices plus one per switch. A path has fewer switches
+    than sites, so equal primary costs prefer fewer switches. A missing
+    call cannot favor any donor. Postpone any switch to the next call.
+    """
     rows, width = calls.shape
-    # Encode a pair of integers exactly. No path has more than w−1
-    # switches, so a single unit of cost dominates the secondary count.
-    radix = width + 1
-    change = SWITCH_COST * radix + 1
-    states = np.zeros((rows, len(truth)), dtype=np.int64)
-    # Marker order is sequential. Each step updates every row and
-    # potential donor together without retaining traceback arrays.
-    for call, allele in zip(calls.T, truth.T, strict=True):
-        np.minimum(states, states.min(axis=1, keepdims=True) + change, out=states)
-        states += radix * ((call[:, None] >= 0) & (call[:, None] != allele))
-    cost, switches = divmod(states.min(axis=1), radix)
-    return cost - SWITCH_COST*switches, switches
+    donors = truth.shape[1]
+    size = max(rows, donors)
+    counts = np.zeros((2, 3, size, size), np.int64)
+    cost = np.empty(donors, np.int64)
+    errors, switches = np.empty(rows, np.int64), np.empty(rows, np.int64)
+    radix = width+1
+    for i in range(rows):
+        cost.fill(0)
+        best = 0
+        for t in range(width):
+            allele = calls[i, t]
+            if allele < 0:
+                continue
+            change = best + SWITCH_COST*radix + 1
+            best = change + radix
+            for j in range(donors):
+                different = int(allele != truth[t, j])
+                counts[different, strata[t, j], i, j] += 1
+                cost[j] = min(cost[j], change) + radix*different
+                best = min(best, cost[j])
+        switches[i] = best % radix
+        errors[i] = best // radix - SWITCH_COST*switches[i]
+    return counts, errors, switches
 
 
 def _points(calls, truth, copies):
-    """Aggregate allele comparisons without a row × founder × marker cube."""
-    r, f = len(calls), len(truth)
-    size = max(r, f)
-    right, wrong = {}, {}
-    zero = (calls == 0).astype(np.int64)
-    one = (calls == 1).astype(np.int64)
-    for name, mask in (("absent", copies == 0), ("single", copies == 1), ("multi", copies >= 2)):
-        ref = mask & (truth == 0)
-        alt = mask & (truth == 1)
-        correct = right[name] = np.zeros((size, size), dtype=np.int64)
-        errors = wrong[name] = np.zeros((size, size), dtype=np.int64)
-        correct[:r, :f] = zero @ ref.T + one @ alt.T
-        errors[:r, :f] = one @ ref.T + zero @ alt.T
+    def pack(a):
+        return np.require(a, np.int8, ("C", "W"))
+
+    counts, errors, switches = _compare(pack(calls), pack(truth.T), pack(np.minimum(2, copies.T)))
+    right, wrong = (dict(zip(("absent", "single", "multi"), row, strict=True)) for row in counts)
     for values in (right, wrong):
         values["represented"] = values["single"] + values["multi"]
         values["all"] = values["represented"] + values["absent"]
-    return right, wrong
+    return right, wrong, errors, switches
+
+
+def _sequence_recovery(truth, copies, errors, called):
+    """Credit a distinct transmitted sequence at most once per interval.
+
+    Equivalent founder names collapse before finding nearest neighbours.
+    A tie on the observed sites cannot be broken by unobserved alleles
+    or by forcing a globally complete assignment. The 90% coverage and
+    1% disagreement criteria describe the existing strong-match benchmark.
+    They never enter fitting or the cost of an allele.
+    """
+    present = np.flatnonzero(copies.any(axis=1))
+    unique = {truth[i].tobytes(): i for i in present}
+    rows = len(called)
+    empty = int(np.count_nonzero(called == 0))
+    hits = strong = ambiguous = 0
+    if unique:
+        distances = errors[:, list(unique.values())]
+        minimum = distances.min(axis=1)
+        nearest = distances == minimum[:, None]
+        unambiguous = nearest.sum(axis=1) == 1
+        known = unambiguous & (called > 0)
+        good = known & (10*called >= 9*truth.shape[1]) & (100*minimum <= called)
+        hits = int(nearest[known].any(axis=0).sum())
+        strong = int(nearest[good].any(axis=0).sum())
+        ambiguous = rows - empty - int(known.sum())
+    no_target = 0 if unique else rows - empty
+    return dict(distinct_transmitted_sequences=len(unique),
+                recovered_sequences=hits, missed_sequences=len(unique)-hits,
+                unassigned_sequence_rows=rows-hits, repeated_sequence_rows=rows-hits-empty-ambiguous-no_target,
+                tied_sequence_rows=ambiguous, empty_sequence_rows=empty, rows_without_transmitted_target=no_target,
+                strong_sequence_matches=strong, sequences_without_strong_match=len(unique)-strong,
+                rows_without_strong_match=rows-strong, excess_row_count=max(0, rows-len(unique)),
+                row_count_deficit=max(0, len(unique)-rows))
 
 
 def score_block(calls, truth, copies):
@@ -146,6 +195,11 @@ def score_block(calls, truth, copies):
     on the same projected markers. A missing truth row costs w. Extra
     predictions count in nearest-row scores but do not replace missing
     truth. Use stratum_totals for wholly uncovered markers.
+
+    Sequence recovery counts the distinct words transmitted in the unit,
+    their unambiguous nearest matches and the subset with high coverage
+    and low error. These counts can expose a missed sequence even when
+    the number of reported rows equals the number of distinct words.
 
     Each inferred row is printed once, followed by any unmatched truths.
     None denotes an absent endpoint or an undefined measure. Alternatives
@@ -171,15 +225,15 @@ def score_block(calls, truth, copies):
         raise ValueError("expected released 0/1 or withheld −1 alleles on the truth marker axis")
     r, width = calls.shape
     f = len(truth)
-    right, wrong = _points(calls, truth, copies)
+    right, wrong, seg, switches = _points(calls, truth, copies)
     chosen, possible = _match(right, wrong)
     errors = wrong["all"][:r, :f]
     nearest = errors.min(axis=1)
     called = (calls >= 0).sum(axis=1)
+    counts.update(_sequence_recovery(truth, copies, errors, called))
     matched = chosen[:r] < f
     paired_calls = int(called[matched].sum())
     matched_errors = int(wrong["all"][np.arange(r), chosen[:r]].sum())
-    seg, switches = _segments(calls, truth)
 
     can_drop = possible[:r, f:].any(axis=1)
     can_miss = possible[r:, :f].any(axis=0)

@@ -1,4 +1,5 @@
 """Check the coarse nominations against direct diploid likelihoods."""
+from scipy.special import logit
 from dataclasses import replace
 from itertools import product
 
@@ -149,7 +150,7 @@ def test_complete_child_tie_needs_two_cuts_after_a_parent_join(flank):
     axis = np.repeat(.001*np.arange(12), 4)
     data = path_data.prepare_data(gl, np.broadcast_to([.25, .5, .25], gl.shape), seen,
                                   1+np.arange(48), depth=12*seen, outlier=.001, gaps=np.diff(axis))
-    selected = chromosome._Selected(words, words.astype(float), np.ones_like(words, float),
+    selected = chromosome._Selected(words, logit(words.astype(float)), logit(np.ones_like(words, float)),
                                     np.broadcast_to(np.arange(2)[:, None], words.shape), np.zeros(4))
     blocks = [LocalResult(i, i+4, i+np.arange(4), None, selected) for i in range(0, 48, 4)]
     result = chromosome._assemble(data, blocks, tuple(range(12)), axis, .005, map, 0)
@@ -218,7 +219,7 @@ def test_a_reused_child_role_cannot_hide_a_tied_interior_connection(flank, rever
     blocks = []
     for i in range(12):
         words = tags[:3] if 4 <= i < 8 else tags
-        selected = chromosome._Selected(words, words.astype(float), np.ones_like(words, float),
+        selected = chromosome._Selected(words, logit(words.astype(float)), logit(np.ones_like(words, float)),
                                        np.broadcast_to(np.arange(len(words))[:, None], words.shape), np.zeros(8))
         blocks.append(LocalResult(8*i, 8*i+8, 8*i+np.arange(8), None, selected))
     result = chromosome._assemble(data, blocks, tuple(range(12)), axis, .005, map, 0)

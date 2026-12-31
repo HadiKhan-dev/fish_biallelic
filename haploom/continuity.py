@@ -149,7 +149,7 @@ def _serial(blocks, local, q, first, stop, high, low, rows, scale):
 
 
 @cache
-def _kernels():
+def _kernel():
     from numba import njit
     from numba.extending import register_jitable
 
@@ -157,36 +157,19 @@ def _kernels():
     register_jitable(_observe)
     register_jitable(_sample)
 
-    @njit(cache=True, nogil=True)
-    def threaded(blocks, local, q, first, stop, high, low, rows, scale):
-        for s in range(len(scale)):
-            if not _sample(blocks, local, q, first, stop, high, low, rows, scale, s):
-                return False
-        return True
-
-    return njit(cache=True, nogil=True)(_serial), threaded
+    return njit(cache=True, nogil=True)(_serial)
 
 
-def _run_batch(pool, step, packed, local, q, first, stop, high, low, rows, scale, team):
-    n = len(scale)
+def _run_batch(pool, packed, local, q, first, stop, high, low, rows, scale, team):
+    from .resources import _map_ranges
 
-    def chunk(lane):
-        a, c = lane * n // team, (lane + 1) * n // team
-        return bool(step(
-            tuple(blk[a:c] for blk in packed),
-            local, q, first, stop,
-            high[a:c], low[a:c], rows[a:c], scale[a:c],
-        ))
+    step = _kernel()
 
-    if not step.signatures:
-        valid = chunk(0)
-        futures = [pool.submit(chunk, lane) for lane in range(1, team)]
-    else:
-        futures = [pool.submit(chunk, lane) for lane in range(1, team)]
-        valid = chunk(0)
-    for future in futures:
-        valid = future.result() and valid
-    return valid
+    def chunk(a, b):
+        return step(tuple(blk[a:b] for blk in packed), local, q, first, stop,
+                    high[a:b], low[a:b], rows[a:b], scale[a:b])
+
+    return all(_map_ranges(step, len(scale), team, chunk, pool=pool))
 
 
 def _path_terms(blocks, paths, reset, threads):
@@ -254,10 +237,8 @@ def _path_terms(blocks, paths, reset, threads):
             packed = tuple(batch)
             if direct:
                 valid = _serial(packed, local, q, first, stop, high, low, rows, scale)
-            elif pool is None:
-                valid = _kernels()[0](packed, local, q, first, stop, high, low, rows, scale)
             else:
-                valid = _run_batch(pool, _kernels()[1], packed, local, q, first, stop, high, low, rows, scale, team)
+                valid = _run_batch(pool, packed, local, q, first, stop, high, low, rows, scale, team)
             if not valid:
                 raise ValueError("log evidence must be symmetric with finite values or -inf")
             batch.clear()

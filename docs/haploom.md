@@ -486,9 +486,10 @@ is an analysis choice and can differ from the generating map.
 
 | File in the output directory | Purpose |
 | --- | --- |
-| `observations.bcf`, `observations.bcf.csi` | Indexed public A/C SNPs with integer REF and ALT depths. Sample names are aliases. Positions are 1-based bp. A zero count is observed data. |
+| `observations.bcf`, `observations.bcf.csi` | Indexed public biallelic SNPs with integer REF and ALT depths. Sample names are aliases. Positions are 1-based bp. A zero count is observed data. |
 | `inference.toml` and referenced tables | Portable analysis settings and working inputs. Simulation auto filters resolve to off. |
 | `truth/manifest.json`, `truth/pedigree.csv` | Private design, seed, source and family identity, alias mapping, pedigrees and file checks. |
+| `truth/stocks.npz` for stock designs | Private stock parent indices for each generation, available through `stock_parents(name)` on a verified simulation. |
 | `truth/contig_000000.npz` and following records | Private arrays in declared chromosome order, including descent paths, recombination events, biological alleles and recorded sequencing effects. |
 
 For a blind analysis, read only the public variants and working inputs. Open the
@@ -545,7 +546,8 @@ excluded from diploid scoring. Missed variants and zero coverage stay in scope.
   value as the original draw. A completed package can travel without the
   generating files.
 - `--cores` and `--memory-bytes` override the TOML grant. The standalone
-  command reserves 384 MiB for its runtime. The [shared budget](../haploom/resources.py)
+  command reserves at least 384 MiB for its runtime, including any larger
+  process footprint already present when the grant is created. The [shared budget](../haploom/resources.py)
   controls concurrent preparation, read batches and delivery using estimated
   array sizes and current memory headroom. Actual space also depends on
   random events, source templates and output buffers. Allow for the largest
@@ -826,7 +828,11 @@ draw arrays above, random event counts, callback scratch and batched
 summaries in `worker_bytes`. A reservation below the fixed returned
 arrays or above the available budget raises `MemoryError`. Reservations
 limit admission. They cannot enforce a ceiling on realized memory.
-The example allows 256 MiB per worker for a tiny design.
+The example allows 256 MiB per worker for a tiny design. If a native
+genealogy exceeds the complete per-worker allowance, the exception
+identifies the replicate and chromosome. Keep already delivered
+results and use the same seed with a larger `worker_bytes` grant for
+the draws still to be delivered. No partial chromosome set is emitted.
 
 One slot runs inline. For multiple slots use Python 3.11 or later on
 Linux with the forkserver start method. Protect the entry point of a script with
@@ -1140,7 +1146,7 @@ print(node.snapshot())
 A successful run completes 4,096 draws, paints three rows and reports
 indices 0, 1 and 2. The dosage probabilities at the first site are
 (0.25, 0.5, 0.25). After both calls finish the snapshot has zero CPUs and
-zero active bytes, with the 384 MiB resident reserve still included.
+zero active bytes, with the resident reserve still included.
 The same `budget` argument works with `paint_to_directory`.
 
 **Plan one grant.** Set `cpus` within the CPU allocation and current
@@ -1461,7 +1467,9 @@ the file reached it.
 
 Use `write_variants(path, observations)` with the public result of
 `simulate_cross`. It writes a single new [VCF 4.2](https://samtools.github.io/hts-specs/VCFv4.2.pdf)
-or BCF file with synthetic alleles A and C and AD only. The writer requires
+or BCF file with synthetic SNP letters and AD only. The labels use a
+reproducible [marker stream](haploom-simulation.md#observation-labels-and-private-records).
+The writer requires
 positive positions and nonnegative depth components at most 2,147,483,647,
 printable identifiers without whitespace, and contig names in the
 [portable sequence-name set](https://samtools.github.io/hts-specs/VCFv4.3.pdf#page=7)

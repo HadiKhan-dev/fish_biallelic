@@ -12,8 +12,8 @@ import json
 import os
 from bisect import bisect_right
 from compression import zstd
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import batched
 from math import prod
@@ -25,15 +25,17 @@ from zlib import crc32
 
 import numpy as np
 
+from ._arrays import DENSE_DEPTH
 from .resources import resolve_cpus
 
-_OBS, _PAYLOAD = b"HLOBS003", b"HLDAT001"
+_OBS, _PAYLOAD = b"HLOBS004", b"HLDAT001"
 _PENDING, _DONE = b"\x5a", b"\xa5"
 _HEADER = Struct("<QQI")  # index offset and length, index CRC
 # Observation headers additionally describe the optional axes JSON (length,
 # CRC, sample count), cumulative site count, chromosome completion,
-# inclusive scan end in bp, cumulative exclusions and end of atomic batch.
-_OBS_HEADER = Struct("<QQIQIQQ?4Q?")
+# inclusive scan end in bp, cumulative exclusions and deep AD cells,
+# and end of atomic batch.
+_OBS_HEADER = Struct("<QQIQIQQ?5Q?")
 _STOP = Struct("<q")
 _ENTRY = Struct("<qII")  # compressed chunk offset, byte length and CRC
 _GROUP = 256 << 10  # cap the writer's index buffer, or one larger tile
@@ -60,9 +62,15 @@ def _team(threads):
         def distribute(function, items):
             for batch in batched(items, n, strict=False):
                 futures = [pool.submit(function, item) for item in batch[1:]]
-                yield function(batch[0])
-                for future in futures:
-                    yield future.result()
+                try:
+                    yield function(batch[0])
+                    for future in futures:
+                        yield future.result()
+                except BaseException:
+                    # A shared team may outlive this file descriptor.
+                    # Never allow an old read or write on a reused fd.
+                    wait(futures)
+                    raise
 
         yield distribute
 
@@ -102,21 +110,28 @@ def _seal(file, start, header, first, commit):
     file.seek(flag)
     file.write(_PENDING if start == first else _DONE)
     file.write(header + _CRC.pack(crc32(header)))
+    file.seek(end)
     if commit:
-        file.flush()
-        os.fdatasync(file.fileno())
-        file.seek(first + len(_OBS))
-        file.write(_DONE)
-        file.flush()
-        os.fdatasync(file.fileno())
+        _commit_frames(file, first)
+
+
+def _commit_frames(file, first):
+    """Expose the ordered group only after every frame is durable."""
+    end = file.tell()
+    file.flush()
+    os.fdatasync(file.fileno())
+    file.seek(first + len(_OBS))
+    file.write(_DONE)
+    file.flush()
+    os.fdatasync(file.fileno())
     file.seek(end)
 
 
-def _publish(file, start, metadata):
+def _publish(file, start, metadata, *, first=None):
     table = json.dumps(metadata, separators=(",", ":"), allow_nan=False).encode()
     header = _HEADER.pack(file.tell(), len(table), crc32(table))
     file.write(table)
-    _seal(file, start, header, start, True)
+    _seal(file, start, header, start if first is None else first, first is None)
 
 
 def _frames(file, version):
@@ -154,18 +169,23 @@ def _index_cost(frame):
     return 2 * frame[1] + 512 + 12 * frame[3] + 128 * frame[5] + (16384 if frame[3] else 0)
 
 
-def index_plan(path):
-    """Return index bytes, sample count and committed sites from fixed headers."""
-    size = samples = retained = 0
+def observation_plan(path):
+    """Index bytes, samples, sites and sparse AD bound, from fixed headers only."""
+    size = samples = retained = deep = 0
     try:
         with Path(path).open("rb") as file:
             for _, frame in _frames(file, _OBS):
                 size += _index_cost(frame)
                 samples += frame[5]
-                retained = frame[6]  # Already cumulative across frames.
+                retained, deep = frame[6], frame[-2]  # Both cumulative.
     except FileNotFoundError:
         pass
-    return size, samples, retained
+    return size, samples, retained, deep
+
+
+def index_plan(path):
+    """Return index bytes, sample count and committed sites from fixed headers."""
+    return observation_plan(path)[:3]
 
 
 def estimated_index_bytes(path):
@@ -205,6 +225,7 @@ class PackedBlock:
     first_bp: int
     last_bp: int
     chunks: tuple
+    deep: tuple[int, ...]
 
     @property
     def nbytes(self):
@@ -237,11 +258,22 @@ def _pack_axis(block):
     return axis
 
 
+def _deep(ad):
+    # Both signed int32 counts can be maximal. Avoid adding them in int32.
+    ref, alt = ad[..., 0], ad[..., 1]
+    return int(np.count_nonzero((ref >= 0) & (alt >= 0) & (ref > DENSE_DEPTH - alt)))
+
+
 def _pack(block, distribute):
+    def encode(tile):
+        # Axis and count tiles are already independent bounded jobs.
+        return _encode(tile), _deep(tile) if tile.ndim == 3 else 0
+
     axis = _pack_axis(block)
     bp = block.positions_bp
+    chunks, deep = zip(*distribute(encode, _tiles(axis, block.ad)), strict=True)
     return PackedBlock(block.contig, tuple(block.samples), len(bp), block.previous_bp, int(bp[0]), int(bp[-1]),
-                       tuple(distribute(_encode, _tiles(axis, block.ad))))
+                       chunks, deep)
 
 
 def pack_block(block, *, threads=1) -> PackedBlock:
@@ -330,7 +362,7 @@ class ObservationReader:
         self.contig = self.samples = None
         self.complete = False
         self.sites = self.committed_bytes = self.index_bytes = 0
-        self.scanned_bp = 0
+        self.scanned_bp = self.deep_cells = 0
         self.dropped = (0, 0, 0)
         self._stops, self._chunks = [], None if metadata_only else []
         fd = file.fileno()
@@ -342,7 +374,7 @@ class ObservationReader:
             if index_bytes is not None and self.index_bytes > index_bytes:
                 raise MemoryError("observation index exceeds reserved bytes")
             offset, length, _, size, code, count, self.sites, self.complete, self.scanned_bp = frame[:9]
-            self.dropped = frame[9:-1]
+            self.dropped, self.deep_cells = frame[9:-2], frame[-2]
             if not self.committed_bytes:
                 saved, self.contig, samples = json.loads(_checked(fd, (offset + length, size, code)))
                 if input_id is not None and input_id != saved:
@@ -391,13 +423,33 @@ class ObservationReader:
                   for j in range(1, len(parts)))
         return self._stops[i] - len(markers), markers, depths
 
-    def verify(self, *, tile=None):
-        """Check all committed chunks, or just one tile, without retaining decoded data."""
+    def verify(self, *, tile=None, distribute=None):
+        """Check the requested payloads and return the last verified marker bp, if any."""
         fd = self._file.fileno()
         chunks = self._data()
-        entries = (e for group in chunks for e in group) if tile is None else chunks[tile]
-        for _ in self._map(lambda entry: _checked(fd, entry), entries):
-            pass
+        groups = chunks if tile is None else (chunks[tile],)
+        if not len(groups):
+            return None
+        # Only the last group supplies the bridge to the next marker.
+        # Group consecutive checks in a task, retaining one blob at a time.
+        endpoint = groups[-1][0][0]
+
+        def check(entries):
+            last = None
+            for entry in entries:
+                payload = _checked(fd, entry)
+                if entry[0] == endpoint:
+                    axis = np.frombuffer(zstd.decompress(payload), _AXIS)
+                    last = int(axis[-1]["positions_bp"])
+            return last
+
+        dispatch = self._map if distribute is None else distribute
+        entries = (e for group in groups for e in group)
+        bp = None
+        for last in dispatch(check, batched(entries, 16)):
+            if last is not None:
+                bp = last
+        return bp
 
     def read(self, name, *, samples=None, sites=None, out=None):
         """Read a VariantBlock field. AD axes are sample, site, REF/ALT.
@@ -509,6 +561,7 @@ class ObservationWriter:
         self._finished = False
         self.sites = 0
         self.committed = old.sites
+        self._deep_cells = old.deep_cells
         self.complete = old.complete
         self.scanned_bp, self.dropped = old.scanned_bp, old.dropped
         file.seek(old.committed_bytes)
@@ -539,7 +592,7 @@ class ObservationWriter:
         axes = b"" if self._header is None else json.dumps(self._header, separators=(",", ":")).encode()
         head = _OBS_HEADER.pack(self._file.tell(), len(self._tiles), crc32(self._tiles), len(axes), crc32(axes),
                                 len(self._old.samples) if axes else 0, self.sites, complete,
-                                self.scanned_bp, *self.dropped, publish)
+                                self.scanned_bp, *self.dropped, self._deep_cells, publish)
         self._file.write(self._tiles)
         self._file.write(axes)
         _seal(self._file, self._start, head, self._first, publish)
@@ -552,7 +605,7 @@ class ObservationWriter:
             self.committed = self.sites
             self.complete = complete
 
-    def resume(self):
+    def resume(self, *, distribute=None):
         """Verify a saved prefix and return its last retained bp or None for map joining.
 
         Call before the first append, only with an identity fully binding the
@@ -560,10 +613,8 @@ class ObservationWriter:
         """
         if self.sites or self._finished:
             raise ValueError("resume before appending observations")
-        self._old.verify()
-        if self.committed:
-            self._previous = int(self._old.read("positions_bp", sites=[-1])[0])
-            self.sites = self.committed
+        self._previous = self._old.verify(distribute=distribute)
+        self.sites = self.committed
         return self._previous
 
     def scanned(self, through_bp, dropped):
@@ -614,11 +665,14 @@ class ObservationWriter:
                 chunks = (_encode(axis), *chunks[1:])
             overlap = min(width, max(self._old.sites - self.sites, 0))
             if overlap > 0:
-                chunks = self._replay(chunks, width, overlap)
+                chunks, deep = self._replay(chunks, width, overlap)
+            else:
+                deep = sum(packet.deep[i * size:(i + 1) * size])
             if overlap < width:
                 if self._tiles and len(self._tiles) + _STOP.size + size * _ENTRY.size > _GROUP:
                     self._commit(False, publish=False)
                 self._begin()
+                self._deep_cells += deep
                 self._tiles.extend(_STOP.pack(self.sites + width))
                 for pair in chunks:
                     self._tiles.extend(_ENTRY.pack(*_put(self._file, pair)))
@@ -635,6 +689,7 @@ class ObservationWriter:
         old = self._old.block(self.sites, self.sites + overlap)
         expected = _pack_axis(old)
         rest = []
+        deep = 0
         for slot, (data, _) in enumerate(chunks):
             raw = zstd.decompress(data)
             if not slot:
@@ -646,11 +701,12 @@ class ObservationWriter:
                 values = np.frombuffer(raw, "<i4").reshape(-1, width, 2)
                 same = np.array_equal(values[:, :overlap], old.ad[row:row + _ROWS])
                 tail = values[:, overlap:]
+                deep += _deep(tail)
             if not same:
                 raise ValueError("changed data in committed observation prefix")
             if overlap < width:
                 rest.append(_encode(tail))
-        return rest
+        return rest, deep
 
     def finish(self, *, contig=None, samples=None):
         """Seal all groups. For an empty chromosome supply both axes explicitly."""
@@ -775,7 +831,8 @@ def payload_info(path):
             total += np.dtype(dtype).itemsize * prod(shape)
         return entry
 
-    with Path(path).open("rb") as file:
+    # A copy can hold a replaceable snapshot open through transfer.
+    with (nullcontext(path) if hasattr(path, "fileno") else Path(path).open("rb")) as file:
         key, _ = _payload_index(file, visit=count)["tuple"]
         return _load(key, file.fileno(), map), os.fstat(file.fileno()).st_size, total
 

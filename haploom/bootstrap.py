@@ -12,6 +12,8 @@ def configure() -> dict[str, str]:
     libraries needs a fresh interpreter. Environment changes alone cannot
     reliably resize existing pools or change compiled math intrinsics.
     """
+    import multiprocessing as mp
+
     from threadpoolctl import threadpool_info
 
     for library in threadpool_info():
@@ -36,4 +38,9 @@ def configure() -> dict[str, str]:
         NUMBA_NUM_THREADS="1", NUMBA_THREADING_LAYER="omp", NUMBA_DISABLE_INTEL_SVML="1",
     )
     os.environ.update(settings)
+    # Both the CLI and in-process API use this worker policy. The
+    # forkserver itself starts only when processes are needed.
+    mp.set_forkserver_preload(["haploom.experiment", "numba", "scipy.special", "scipy.optimize",
+                               "haploom.local_stage", "haploom.family_stage", "haploom.quality_stage",
+                               "haploom.staging", "haploom._forkserver"])
     return settings

@@ -777,16 +777,23 @@ ID and the first difference in the comparison. Reasons are `ties`,
 `candidate`, `count`, `calls`, `orientation` and `probability`.
 Keep the original workspace until the copy and its status have been checked.
 
-A report requested after individual chromosomes finish can rewrite the
-combined tables and archives for the current selection. Grouping the
-desired chromosomes in one request avoids repeated rendering. Repeated
-reporting does not append the completed fits to the checkpoint again.
+After relatedness has finished, a command with `--contigs` checks the
+joint binding and the requested chromosomes. The same call publishes
+their reports. It leaves other chromosomes' tables alone. Run
+`bin/haploom report STUDY --output TABLES` once to gather the available
+products in input order. Add `--stage assembly` to require every selected
+assembly. Omit `--contigs` on an assembly invocation to finish the included
+chromosomes and publish the run's combined results. Rerunning a command
+repairs its own report and reuses the completed fits.
 
 ## Interpreting the reports
 
-For included chromosomes the publisher gathers completed products in
-included order under `<run>/assembly/`. An explicitly assembled excluded
-chromosome has a separate directory under `assembly/excluded/<contig key>/`.
+The complete included set uses `<run>/assembly/`. A strict subset
+uses `<run>/results/<selection key>/assembly/`, with its own adjacent
+`ties/`. Read the `output` field of each assembly entry. Two writers
+of one selection share a publication lock. Disjoint selections can
+finish in either order. An explicitly assembled excluded chromosome
+has a separate directory under `assembly/excluded/<contig key>/`.
 The [report writer](../haploom/path_report.py) uses zero-based retained
 indices, inclusive first and last indices and one-based physical positions.
 Unavailable numeric fields can be blank in TSV or null in JSON.

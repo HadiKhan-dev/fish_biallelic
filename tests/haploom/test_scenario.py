@@ -131,13 +131,42 @@ def test_settings_relative_inputs_and_separate_working_map_survive_relocation(tm
     assert settings["family_phase"]["protected_intervals"] == str(root / "breaks.tsv")
     assert settings["recombination"]["order_breakpoints"] == str(root / "breaks.tsv")
     plan = _plan(settings)
-    assert plan.sites["positions"] == [2, 5, 9]
+    np.testing.assert_array_equal(plan.sites["positions"], [2, 5, 9])
     package = tmp_path / "package"
     package.mkdir()
     write_inference(package, settings, qc=plan.qc)
     frozen = read_inference(package)
     assert Path(frozen["genetic_map"]["file"]).read_bytes() == (root / "working.map").read_bytes()
     assert "simulation" not in frozen
+
+
+def test_inference_directory_owns_its_inputs_even_from_another_package(tmp_path, monkeypatch):
+    from haploom import load_settings
+
+    source = tmp_path/"map.tsv"
+    source.write_text("position Rate(cM/Mb) Map(cM)\n1 0 0\n10 0 5\n")
+    for name in ("first", "other"):
+        directory = tmp_path/name
+        directory.mkdir()
+        write_inference(directory, {"genetic_map": {"file": {"a": source}},
+                                    "family_phase": {"protected_intervals": source}})
+        if name == "first":
+            (directory/"observations.bcf").touch()
+    monkeypatch.chdir(tmp_path/"first")
+    other = tmp_path/"other"
+    # A missing member stays bound to its package for the input reader
+    # to diagnose. A present member cannot be shadowed by another package.
+    for present in (False, True):
+        if present:
+            (other/"observations.bcf").touch()
+        settings = load_settings("../other")
+        assert settings["input"]["vcf"] == str(other/"observations.bcf")
+        assert settings["genetic_map"]["file"] == {"a": str(other/"genetic_map_000000.tsv")}
+        assert settings["family_phase"]["protected_intervals"] == str(other/"protected_intervals.tsv")
+        assert not {"output", "checkpoints", "stop_after"} & settings["run"].keys()
+    # A standalone TOML may intentionally name a working-directory input.
+    with pytest.raises(ValueError, match="ambiguous"):
+        load_settings(other/"inference.toml")
 
 
 def test_file_source_absolute_resolution_and_conflicting_paths(tmp_path, monkeypatch):

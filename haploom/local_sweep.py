@@ -11,6 +11,8 @@ from numba import literally, njit
 # A 32-sample tile reduced padding and working state on the measured
 # 116–320 sample blocks, retaining a multiple of the native vector size.
 _LANES = 32
+# Ignore numerical noise at an uninformative bit or exact carrier tie.
+VOTE_TOLERANCE = 1.e-10
 
 
 # When two log masses are this far apart the smaller contributes less
@@ -80,7 +82,7 @@ def _mix_orders(keep, swap, x, y, linear):
     return _add(_mul(keep, x, linear), _mul(swap, y, linear), linear)
 
 
-@njit(cache=True, nogil=True)
+@njit(nogil=True)
 def _outside(ends, starts, outside, size, linear):
     """Complete the mass excluding i with pairs wholly below or above it."""
     before = after = 0. if linear else -math.inf
@@ -147,7 +149,7 @@ def _components(weights, bits, gl, tree, gain, work, linear):
         gain[r] = _log(gain[r], linear) - _log(total, linear)
 
 
-@njit(cache=True, nogil=True)
+@njit(nogil=True)
 def _dose(by_pair, total, bg, known, absent, linear):
     """Resolve named pairs, one absent allele and two joint absent alleles."""
     for d in range(3):
@@ -161,77 +163,136 @@ def _dose(by_pair, total, bg, known, absent, linear):
 
 # The outer batch owns the cache for both numeric specializations.
 @njit(nogil=True)
-def _reduce_pairs(data, linear):
+def _reduce_pairs(data, linear, rows_only):
     """Sum both orders before excluding either endpoint.
 
     Dosage predictions forget read origin. Conditional bit edits,
     orientation and deletion retain the two directed weights.
     """
     linear = literally(linear)
-    pairs, pi, bits, gl, lanes, store, inspect, diagnostic = data
+    pairs, pi, bits, gl, lanes, store, inspect, diagnostic, layout = data
     weights, partners, outside, ends, starts, sums = store
+    rows_only = literally(rows_only)
+    if linear:
+        # The final partial vector is padded in the normalized sweep.
+        lanes = _LANES
     zero = 0. if linear else -math.inf
     k = len(bits)-1
+    weights.fill(zero)
     sums.fill(zero)
     partners.fill(zero)
     starts.fill(zero)
     ends.fill(zero)
     outside.fill(zero)
-    for i in range(k+1):
+    # Traverse observation modes grouped by their named row. Keep
+    # the original emissions for the two labels. Only a focal edit or
+    # loss acts on the entire group. Starts remains per mode until
+    # its contribution to each intervening group's exterior is known.
+    for r in range(k+1):
+        i, first = layout[r, 0], layout[r, 1]
         a = bits[i]
-        for j in range(k, i-1, -1):
+        for u2 in range(k, r-1, -1):
+            j, second = layout[u2, 0], layout[u2, 1]
+            boundary = u2 == k or layout[u2+1, 1] != second
             c = bits[j]
             tag = 6 if i == k else 3+a if j == k else a+c
             u = int(i == k) + int(j == k)
+            # A polarity reversal moves agreeing modes together.
+            # Preserve disputed partner alleles in all other comparisons.
+            ii = first if a == bits[first] else i
+            jj = second if c == bits[second] else j
             prior = _mul(pi[i], pi[j], linear)
             for b in range(lanes):
                 x = _mul(prior, pairs[i, j, b], linear)
                 y = x if i == j else _mul(prior, pairs[j, i, b], linear)
-                if weights.size:
-                    weights[b, i, j], weights[b, j, i] = x, y
-                if not inspect:
+                if not rows_only and weights.size:
+                    weights[b, ii, jj] = _add(weights[b, ii, jj], x, linear)
+                    if i != j:
+                        weights[b, jj, ii] = _add(weights[b, jj, ii], y, linear)
+                if not rows_only and diagnostic:
+                    combined = x if i == j else _add(x, y, linear)
+                    sums[1, b] = _add(sums[1, b], combined, linear)
+                if not rows_only and not inspect:
                     continue
                 m = _mul(x, gl[3*a+c, b], linear)
-                if i == j:
-                    partners[i, 6, b] = x
-                else:
+                if i != j:
                     m = _add(m, _mul(y, gl[3*c+a, b], linear), linear)
-                    partners[i, c, b] = _add(partners[i, c, b], x, linear)
-                    partners[i, c+3, b] = _add(partners[i, c+3, b], y, linear)
-                    partners[j, a, b] = _add(partners[j, a, b], y, linear)
-                    partners[j, a+3, b] = _add(partners[j, a+3, b], x, linear)
-                    x = _add(x, y, linear)
-                    # Row i's strict suffix has i < j < second label.
-                    outside[j, b] = _add(outside[j, b], starts[i, b], linear)
+                if first == second:
+                    group = x if i == j else _add(x, y, linear)
+                    partners[first, 6, b] = _add(partners[first, 6, b], group, linear)
+                    partners[first, 8, b] = _add(partners[first, 8, b], m, linear)
+                else:
+                    partners[first, c, b] = _add(partners[first, c, b], x, linear)
+                    partners[first, c+3, b] = _add(partners[first, c+3, b], y, linear)
+                    partners[second, a, b] = _add(partners[second, a, b], y, linear)
+                    partners[second, a+3, b] = _add(partners[second, a+3, b], x, linear)
+                    partners[first, 7, b] = _add(partners[first, 7, b], m, linear)
+                    partners[second, 7, b] = _add(partners[second, 7, b], m, linear)
+                    if boundary:
+                        outside[second, b] = _add(outside[second, b], starts[i, b], linear)
                 starts[i, b] = _add(starts[i, b], m, linear)
-                ends[j, b] = _add(ends[j, b], m, linear)
+                ends[second, b] = _add(ends[second, b], m, linear)
                 sums[0, b] = _add(sums[0, b], m, linear)
-                if diagnostic:
-                    sums[1, b] = _add(sums[1, b], x, linear)
-                    sums[2+tag, b] = _add(sums[2+tag, b], x, linear)
+                if not rows_only and diagnostic:
+                    sums[2+tag, b] = _add(sums[2+tag, b], combined, linear)
                     sums[9+u, b] = _add(sums[9+u, b], m, linear)
+    for r in range(k):
+        i, first = layout[r, 0], layout[r, 1]
+        if i != first:
+            for b in range(lanes):
+                starts[first, b] = _add(starts[first, b], starts[i, b], linear)
+                starts[i, b] = zero
+
+
+@njit(nogil=True)
+def _moments(gl, store, lanes, linear):
+    """Finish the conditional allele and deletion totals for a library vector."""
+    linear = literally(linear)
+    if linear:
+        lanes = _LANES
+    _, partners, outside, ends, starts, _ = store
+    k = len(ends)-1
+    for b in range(lanes):
+        _outside(ends[:, b], starts[:, b], outside[:, b], k+1, linear)
+
+    # All three possible observations use these same partner masses.
+    # Their sums replace the three partner channels just consumed.
+    for i in range(k):
+        for b in range(lanes):
+            ref = _mul(partners[i, 6, b], gl[0, b], linear)
+            alt = _mul(partners[i, 6, b], gl[4, b], linear)
+            deleted = outside[i, b]
+            for tag in range(3):
+                x, y = partners[i, tag, b], partners[i, 3+tag, b]
+                ref = _add(ref, _add(_mul(x, gl[tag, b], linear), _mul(y, gl[3*tag, b], linear), linear), linear)
+                alt = _add(alt, _add(_mul(x, gl[3+tag, b], linear), _mul(y, gl[3*tag+1, b], linear), linear), linear)
+                doubled = gl[10 if tag == 2 else 4*tag, b]
+                deleted = _add(deleted, _mul(_add(x, y, linear), doubled, linear), linear)
+            partners[i, 0, b] = _add(outside[i, b], ref, linear)
+            partners[i, 1, b] = _add(outside[i, b], alt, linear)
+            partners[i, 2, b] = deleted
 
 
 @njit(nogil=True)
 def _details(bits, gl, seen, bg, output, n, t, partners, outside, ends, starts, sums, linear):
     """Integrate the held-out dosage and compare both settings of every bit."""
     linear = literally(linear)
-    counts, carriers, missing, odds, known, absent, loss, _, _, _, _ = output
+    counts, carriers, missing, odds, known, absent, loss, _, _, _, _, retained, totals, exposure = output
     k = len(bits)-1
     total, cavity = sums[0], sums[1]
     by_pair, by_missing = sums[2:9], sums[9:12]
     if missing.size:
-        _dose(by_pair, cavity, bg, known[n, t], absent[n, t], linear)
+        if known.size:
+            _dose(by_pair, cavity, bg, known[n, t], absent[n, t], linear)
         for d in range(3):
             missing[n, t, d] = _prob(by_missing[d], total, linear)
     # The last column covers every pair with an unassigned copy.
     # Its diagonal is the last row and must count a second time.
     if counts.size:
-        counts[n, t, k] = min(2., _prob(_add(starts[k], ends[k], linear), total, linear))
-    elif not seen:
-        return cavity
+        counts[n, t, -1] = min(2., _prob(_add(starts[k], ends[k], linear), total, linear))
+    elif not seen and not retained.size:
+        return
 
-    _outside(ends, starts, outside, k+1, linear)
     # Every bit and deletion contrast shares the same intact panel.
     current = _log(total, linear)
     if loss.size and counts.size:
@@ -252,32 +313,57 @@ def _details(bits, gl, seen, bg, output, n, t, partners, outside, ends, starts, 
     for i in range(k):
         # One shared bit controls a repeated label. Deleting both
         # copies gives zero support to an observed cell.
-        if loss.size:
-            deleted = outside[i]
-            for tag in range(3):
-                weight = _add(partners[i, tag], partners[i, 3+tag], linear)
-                doubled = gl[10 if tag == 2 else 4*tag]
-                deleted = _add(deleted, _mul(weight, doubled, linear), linear)
+        if loss.size or totals.size:
+            deleted = partners[i, 2]
             gain = _log(deleted, linear) - current if seen else 0.
-            if not counts.size:
-                # A batch owns its slice in the count comparison. The
-                # per-library diagnostics are needed only at release.
-                loss[n//_LANES, t, i] += gain
+            if retained.size:
+                # Predict dosage exposure under the intact fit. Conditioning
+                # the copy count on successful erasure again would turn a
+                # positive read into evidence for the depth of a deletion.
+                # Outside has two survivors, cross-group pairs one, same-
+                # group pairs none. Sum positive masses even at measured zero.
+                half = .5 if linear else -_LOG_TWO
+                alive = _add(outside[i], _mul(half, partners[i, 7], linear), linear)
+                retained[i, n, t] = min(1., _prob(alive, total, linear))
+            if loss.size:
+                loss[n, t, i] = gain
+            if totals.size:
+                # A single fragment can support the same deletion at
+                # several sites. Depth dispersion applies only to yield.
+                term = gain
+                if exposure.size:
+                    term *= exposure[n, t, 0]
+                    retained[k+i, n, t] = term
+                totals[n//_LANES, t, i] += term
+            if not counts.size and not seen:
                 continue
-            loss[n, t, i] = gain
-        ref = _mul(partners[i, 6], gl[0], linear)
-        alt = _mul(partners[i, 6], gl[4], linear)
-        for tag in range(3):
-            x, y = partners[i, tag], partners[i, 3+tag]
-            ref = _add(ref, _add(_mul(x, gl[tag], linear), _mul(y, gl[3*tag], linear), linear), linear)
-            alt = _add(alt, _add(_mul(x, gl[3+tag], linear), _mul(y, gl[3*tag+1], linear), linear), linear)
-        carrier, opposite = (ref, alt) if bits[i] == 0 else (alt, ref)
-        same = _mul(partners[i, 6], gl[4*bits[i]], linear)
-        counts[n, t, i] = min(2., _prob(_add(carrier, same, linear), total, linear))
-        carriers[n, t, i] = min(1., _prob(carrier, total, linear))
-        revised = _add(outside[i], opposite, linear)
-        odds[n, t, i] = (1 - 2*bits[i])*(_log(revised, linear) - current) if seen else 0.
-    return cavity
+        # Both read orders and both settings include the common
+        # exterior mass, even when aliased forms disagree.
+        a = _log(partners[i, 1], linear)
+        r = _log(partners[i, 0], linear)
+        delta = a-r if seen and (math.isfinite(a) or math.isfinite(r)) else 0.
+        if not counts.size:
+            # Profile only. The row and site are fixed while library
+            # slices accumulate the single-bit evidence independently.
+            totals[n//_LANES, t, k+i] += delta
+            continue
+        carrier = _add(partners[i, 7], partners[i, 8], linear)
+        probability = min(1., _prob(carrier, total, linear))
+        odds[n, t, i] = delta
+        if carriers.size:
+            same = partners[i, 8]
+            counts[n, t, i] = min(2., _prob(_add(carrier, same, linear), total, linear))
+            carriers[n, t, i] = probability
+        else:
+            # Only one sample vector writes to this slab. Keep row
+            # support at the time of the marginal, before rounding it.
+            row = totals[n//_LANES, t]
+            row[k+i] += delta
+            row[4*k+i] = max(row[4*k+i], abs(delta))
+            if (abs(delta) > VOTE_TOLERANCE and probability > VOTE_TOLERANCE
+                    and (delta > 0.) == bits[i]):
+                row[2*k+i] += int(probability > .5 + VOTE_TOLERANCE)
+                row[3*k+i] += probability
 
 
 @njit(inline="always")
@@ -285,6 +371,11 @@ def _mix(a, b, p, linear):
     if linear:
         return (1. - p) * a + p * b
     return np.logaddexp(math.log1p(-p) + a, math.log(p) + b)
+
+
+# Both readout kernels use these coordinates from local_copy.bit_weights.
+LOG = 6
+CHANNELS = 2 * LOG
 
 
 @njit(inline="always")
@@ -296,10 +387,11 @@ def _weighted(a, b, ref, alt, linear):
     return np.logaddexp(math.log(ref) + a, math.log(alt) + b)
 
 
-@njit(cache=True, nogil=True)
+@njit(nogil=True)
 def _predict(weights, cavity, probability, group, bg, known, absent, linear):
     """Pilot dosages use a single bit for self-pairs and one sign per group."""
     k = len(group)-1
+    law = probability.reshape((k, CHANNELS))
     soft = np.zeros(7)
     for i in range(k+1):
         for j in range(i, k+1):
@@ -309,23 +401,23 @@ def _predict(weights, cavity, probability, group, bg, known, absent, linear):
                 soft[6] += w
             elif i == j or j == k:
                 a, b = (0, 2) if i == j else (3, 4)
-                soft[a] += w * probability[2*k+i]
-                soft[b] += w * probability[3*k+i]
+                soft[a] += w * law[i, 2]
+                soft[b] += w * law[i, 3]
             else:
-                r, a = probability[2*k+i], probability[3*k+i]
-                s, b = probability[2*k+j], probability[3*k+j]
+                r, a = law[i, 2], law[i, 3]
+                s, b = law[j, 2], law[j, 3]
                 keep, flip = 1., 0.
                 if group[i] == group[j]:
-                    keep, flip = probability[k+i], probability[4*k+i]
-                    a, b = probability[i], probability[j]
-                    r, s = 1.-a, 1.-b
+                    keep, flip = law[i, 1], law[i, 4]
+                    r, a = law[i, 5], law[i, 0]
+                    s, b = law[j, 5], law[j, 0]
                 soft[0] += w * (keep*r*s + flip*a*b)
                 soft[1] += w * (a*s + r*b)
                 soft[2] += w * (keep*a*b + flip*r*s)
     _dose(soft, 1., bg, known, absent, True)
 
 
-@njit(cache=True, nogil=True)
+@njit(nogil=True)
 def _exclusive(matrix, group, within, result, scratch, linear):
     """Sum all unordered pairs in a group that omit each successive row.
 
@@ -374,6 +466,8 @@ def _row_scores(weights, cavity, gl, prob, group, matrices, work, result, linear
     """
     linear = literally(linear)
     k = len(group)-1
+    law = prob.reshape((k, CHANNELS))
+    offset = 0 if linear else LOG
     zero = 0. if linear else -math.inf
     matrices.fill(zero)
     incident = work[:4]
@@ -400,26 +494,28 @@ def _row_scores(weights, cavity, gl, prob, group, matrices, work, result, linear
             for sign in range(2):
                 if i == j or j == k:
                     x, y = r0, a0
-                elif a == b:
-                    # Keep small probabilities of the opposite orientation.
-                    x = _mix(r1, r0, prob[j], linear) if sign else _mix(r0, r1, prob[j], linear)
-                    y = _mix(a1, a0, prob[j], linear) if sign else _mix(a0, a1, prob[j], linear)
                 else:
-                    r, s = prob[2*k+j], prob[3*k+j]
-                    x = _weighted(r0, r1, r, s, linear)
-                    y = _weighted(a0, a1, r, s, linear)
+                    if a == b:
+                        r, s = law[j, offset+5], law[j, offset]
+                        if sign:
+                            r, s = s, r
+                    else:
+                        r, s = law[j, offset+2], law[j, offset+3]
+                    x = _mix_orders(r, s, r0, r1, linear)
+                    y = _mix_orders(r, s, a0, a1, linear)
                 incident[2*sign, i] = _add(incident[2*sign, i], x, linear)
                 incident[2*sign+1, i] = _add(incident[2*sign+1, i], y, linear)
                 # Within a group store an unordered edge once. A partner
                 # outside the group touches just i on this inner axis.
                 if a != b or i <= j:
-                    value = _mix(y, x, prob[i], linear) if sign else _mix(x, y, prob[i], linear)
+                    r, s = law[i, offset+5], law[i, offset]
+                    value = _mix_orders(r, s, y, x, linear) if sign else _mix_orders(r, s, x, y, linear)
                     end = j if a == b else i
                     layer = matrices[1+sign]
                     layer[i, end] = _add(layer[i, end], value, linear)
                     if i <= j:
                         if sign:
-                            total = _mix(value, total, prob[k+i], linear)
+                            total = _mix_orders(law[i, offset+1], law[i, offset+4], total, value, linear)
                         else:
                             total = value
             if i <= j:
@@ -443,21 +539,29 @@ def _row_scores(weights, cavity, gl, prob, group, matrices, work, result, linear
 def _emit_details(packet, linear):
     linear = literally(linear)
     (pairs, pi, bits, emission, table, bg, output, first, lanes, t, store,
-     probability, groups, work, matrices, row_work) = packet
-    inspect = output[0].size != 0 or output[6].size != 0
-    data = pairs, pi, bits, emission, lanes, store, inspect, output[2].size != 0
-    _reduce_pairs(data, linear)
+     probability, groups, work, matrices, row_work, aliases) = packet
+    inspect = output[0].size != 0 or output[12].size != 0
+    diagnostic = output[2].size != 0 or probability.size != 0
+    data = pairs, pi, bits, emission, lanes, store, inspect, diagnostic, aliases
     weights, partners, outside, ends, starts, sums = store
+    # Let the compiler omit unused matrix and dosage writes when
+    # fitting rows. Both requests use the same ordered accumulation.
+    if inspect and not weights.size and not diagnostic:
+        _reduce_pairs(data, linear, True)
+    else:
+        _reduce_pairs(data, linear, False)
+    if inspect:
+        _moments(emission, store, lanes, linear)
     for b in range(lanes):
         n = first+b
         gl = emission[:, b]
         if output[9].size:
             _components(weights[b], bits, gl, groups[t], output[9][n, t], work, linear)
-        if not inspect:
-            continue
-        cavity = _details(bits, gl, table[n, t, 8] > 0., bg[n, t], output, n, t,
-                          partners[:, :, b], outside[:, b], ends[:, b], starts[:, b], sums[:, b], linear)
-        if probability.size:
+        if inspect:
+            _details(bits, gl, table[n, t, 8] > 0., bg[n, t], output, n, t,
+                     partners[:, :, b], outside[:, b], ends[:, b], starts[:, b], sums[:, b], linear)
+        cavity = sums[1, b]
+        if output[7].size:
             _predict(weights[b], cavity, probability[t], groups[t], bg[n, t],
                      output[7][n, t], output[8][n, t], linear)
         if output[10].size and table[n, t, 8]:
@@ -656,9 +760,9 @@ def _sweep(data, forward, linear, record, ordered, context):
 
         if context is not None:
             (table, bg, output, start, lanes, packed, probability, groups,
-             work, matrices, row_work) = context
+             work, matrices, row_work, aliases) = context
             packet = (cavity, pi, rows[t], gl[t], table, bg, output, start, lanes,
-                      t, packed, probability, groups, work, matrices, row_work)
+                      t, packed, probability, groups, work, matrices, row_work, aliases)
             _emit_details(packet, linear)
 
     if forward and not record and not tally:
@@ -674,12 +778,12 @@ def _sweep(data, forward, linear, record, ordered, context):
 # A direct Numba caller invalidates disk cache entries by source file.
 @njit(cache=True, nogil=True)
 def _copy_batch(rows, prepared, prior, first, stop, scores, draws, output,
-                probability, groups, endpoint, memo):
+                probability, groups, endpoint, memo, aliases):
     """One sample vector using one ordered recurrence in either numeric range."""
     table, bg, edges, single, base, ordered, active, room = prepared
     g = first // _LANES
     length, s = rows.shape
-    details = output[0].size > 0 or output[6].size > 0 or output[9].size > 0
+    details = output[0].size > 0 or output[12].size > 0 or output[9].size > 0 or probability.size > 0
     pairs = s*s if ordered[g] else s*(s+1)//2
     history = np.empty((length if details else 0, pairs, _LANES))
     roles = 1 + int(ordered[g])
@@ -687,7 +791,13 @@ def _copy_batch(rows, prepared, prior, first, stop, scores, draws, output,
     inverse = np.empty((length, _LANES))
     result = np.zeros((s, _LANES))
     log_prior = np.log(prior)
-    linear = room[g] + 8.*np.min(log_prior) > 0.
+    headroom = room[g] + 8.*np.min(log_prior)
+    if output[6].size:
+        # Erasing either homologue in the whole library leaves one
+        # survivor. Unlike an intact absent pair it cannot emit a
+        # heterozygote. Include its homozygote mixture in the bound.
+        headroom += np.min(table[first:stop, :, 5])
+    linear = headroom > 0.
     evidence = np.zeros(_LANES if linear else stop-first)
     pi = prior if linear else log_prior
     prefix = table[:0]
@@ -713,7 +823,7 @@ def _copy_batch(rows, prepared, prior, first, stop, scores, draws, output,
     data = rows, gl, edges, pi, history, result, reset, inverse, evidence, prefix, reuse, ordered[g]
     if details:
         weights = np.empty((_LANES, s if groups.size else 0, s))
-        partners = np.empty((s, 7, _LANES))
+        partners = np.empty((s, 9, _LANES))
         scans = np.empty((3, s, _LANES))
         sums = np.empty((12, _LANES))
         packed = weights, partners, scans[0], scans[1], scans[2], sums
@@ -722,7 +832,7 @@ def _copy_batch(rows, prepared, prior, first, stop, scores, draws, output,
         matrices = np.empty((3, width, width))
         row_work = np.empty((11, width))
         context = (table, bg, output, first, stop-first, packed, probability, groups,
-                   work, matrices, row_work)
+                   work, matrices, row_work, aliases)
         if linear:
             _pass(data, True, True, True, None)
             _pass(data, False, True, True, context)

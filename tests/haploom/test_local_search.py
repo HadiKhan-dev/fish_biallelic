@@ -17,14 +17,836 @@ from haploom.local_search import (
     _CohortPrior,
     _Search,
     _intervals,
-    _erasure_gains,
+    _loss_odds,
     _score,
+    _tie,
     _split_panels,
     component_odds,
     prior_odds,
     search_panel,
     sequence_prior,
 )
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_suppression_in_a_common_row_does_not_hide_rarer_rows(deleted):
+    from haploom.local import _release
+
+    rng = np.random.default_rng([330517, 4, 5, 3])
+    words = rng.integers(2, size=(7, 120), dtype=np.int8)
+    ids = rng.permutation(np.repeat(np.arange(7), [62, 51, 3, 3, 3, 3, 3])).reshape(64, 2)
+    pairs = words[ids]
+    counts = rng.poisson(2.5, pairs.shape)
+    if deleted:
+        counts[ids == 0, 30:90] = 0
+    # No identities, hidden sequence or depth mask enter the search.
+    alt = rng.binomial(counts, .02 + .96*pairs).sum(1)
+    depth = counts.sum(1)
+    prob = np.array([.02, .5, .98])
+    gl = alt[..., None]*np.log(prob) + (depth-alt)[..., None]*np.log1p(-prob)
+    gl -= gl.max(axis=2, keepdims=True)
+    seen = depth > 0
+    bg = cohort(gl, seen, leave_one_out=True)[1]
+    block = LocalBlock(gl, bg, seen, np.full(119, .0025/119), depth=depth)
+    chosen = _release(block, np.zeros(120, bool), .002, None)
+    winner = chosen.search.candidates[0]
+    assert winner.distinguishable and len(winner.panel) == 7
+    if deleted:
+        # The first rejected proposal used to truncate growth at four.
+        assert any(c.unsupported and len(c.panel) == 3 for c in chosen.search.candidates)
+
+
+@pytest.mark.parametrize("lost", [True, False])
+def test_loss_with_two_fixed_partners_preserves_the_five_rare_sequences(lost):
+    from haploom.local import _release
+
+    # The common word is inherited with either of two partners. Its
+    # erased tract can mimic an extra word for each different partner.
+    rng = np.random.default_rng([842933, 0, 2, 1])
+    h = rng.integers(2, size=(8, 120), dtype=np.int8)
+    tail = rng.permutation(np.repeat(np.arange(1, 8), [17, 16, 3, 3, 3, 3, 3])).reshape(-1, 2)
+    ids = np.vstack([np.column_stack((np.zeros(40, int), np.repeat([1, 2], 20))), tail])
+    counts = rng.poisson(2.5, size=(64, 2, 120))
+    if lost:
+        counts[ids == 0, 30:90] = 0
+    alt = rng.binomial(counts, .01+.98*h[ids]).sum(1)
+    depth = counts.sum(1)
+    rate = np.array([.01, .5, .99])
+    gl = alt[..., None]*np.log(rate) + (depth-alt)[..., None]*np.log1p(-rate)
+    gl -= gl.max(axis=2, keepdims=True)
+    bg = cohort(gl, depth > 0, leave_one_out=True)[1]
+    block = LocalBlock(gl, bg, depth > 0, np.zeros(119), depth=depth)
+    out = _release(block, np.zeros(120, bool), .002, None)
+    assert len(out.calls) == 8
+    # Match on known sequence only, with no forced matches on the
+    # lost interval. Each rare word has just three transmitted copies.
+    visible = np.ones_like(h, bool)
+    if lost:
+        visible[0, 30:90] = False
+    correct = ((out.calls[:, None] == h) & visible).sum(axis=2)
+    order = correct.argmax(axis=0)
+    assert len(set(order)) == 8
+    assert np.all(correct[order, np.arange(8)] >= .9 * visible.sum(axis=1))
+    if lost:
+        assert out.search.candidates[0].profiled_rows == 9
+        assert (out.calls[order[0], 30:90] < 0).all()
+
+
+@pytest.mark.parametrize("bridge", [False, True])
+def test_phase_challenge_includes_the_fitted_loss_on_both_sides(bridge):
+    from haploom.local import _release
+
+    # A separate founder pair is observed on disjoint flanks. One
+    # additional intact observation can fix the relative phase. Test
+    # this in the presence of two observed forms for a damaged word.
+    h = np.random.default_rng([193975, 0]).integers(2, size=(5, 120), dtype=np.int8)
+    h[4, 40:80] = h[3, 40:80]
+    ids = np.array([[0, 1]]*20 + [[0, 2]]*20 + [[1, 1], [2, 2]]*12 + [[3, 3], [4, 4]]*16)
+    counts = np.full((*ids.shape, 120), 3, dtype=np.int32)
+    counts[ids == 0, 40:80] = 0
+    counts[-32:-16, :, 80:] = 0
+    counts[-16:, :, :40] = 0
+    if bridge:
+        counts[-1, :, :40] = 3
+    depth, alt = counts.sum(1), (h[ids]*counts).sum(1)
+    p = np.array([.01, .5, .99])
+    gl = alt[..., None]*np.log(p) + (depth-alt)[..., None]*np.log1p(-p)
+    gl -= gl.max(axis=2, keepdims=True)
+    bg = np.broadcast_to([.25, .5, .25], gl.shape)
+    b = LocalBlock(gl, bg, depth > 0, np.zeros(119), depth=depth)
+    start = h[[0, 0, 1, 2, 3, 4]].copy()
+    start[:2, 40:80] = h[1:3, 40:80]
+    result = _release(b, np.zeros(120, bool), .002, None, starts=(start,))
+    phases = set()
+    for c in result.search.candidates[:result.tied]:
+        assert c.profiled_rows == 6 and len(c.panel) == 5
+        # The input supplies a single phase. Check the identities of
+        # the tied founders, since the damaged word has its own tie.
+        a, = c.panel[(c.panel[:, :40] == h[3, :40]).all(axis=1)]
+        phases.add(a[80:].tobytes())
+    assert phases == set(map(bytes, h[3:4 if bridge else 5, 80:]))
+
+
+@pytest.mark.parametrize("common, copies, reads, witnesses, resolves", [
+    (False, 5, 0, 0, False), (True, 3, 0, 0, False), (False, 3, 1, 1, False),
+    (False, 3, 8, 1, True), (True, 3, 8, 1, False), (True, 3, 8, 2, False),
+    (True, 3, 1, 1, False), (True, 5, 2, 1, True),
+])
+def test_word_prevalence_or_weak_libraries_cannot_certify_phase(common, copies, reads, witnesses, resolves):
+    from haploom.emissions import cell_log_likelihood
+    from haploom.local import _release
+
+    # A common partner can explain even two apparently confirming libraries.
+    width = 10
+    z = np.zeros(2*width, np.int8)
+    known = (np.arange(len(z)) % width % 4 == 1).astype(np.int8)
+    raw = []
+    for start in (0, width):
+        for bit, count in enumerate((copies, 3)):
+            a = np.full((len(z), 2), -1)
+            a[start:start+width] = (0, 10) if bit else (10, 0)
+            raw.extend([a]*count)
+    if common:
+        raw.extend([np.stack((10*(1-known), 10*known), axis=1)]*18)
+    if reads:
+        bridge = np.full((len(z), 2), -1)
+        bridge[[0, width]] = reads, 0
+        if common and reads in (1, 2):
+            # A confident carrier with a weak or a resolving right end.
+            # Libraries fitting the third row cannot veto the latter.
+            bridge[:width, 1] = 5*known[:width]
+            bridge[:width, 0] = 10 - bridge[:width, 1]
+        raw.extend([bridge]*witnesses)
+    ad = np.asarray(raw, np.int32)
+    seen = ad[:, :, 0] >= 0
+    depth = np.where(seen, ad.sum(axis=2), -1)
+    gl = cell_log_likelihood(ad)
+    background = cohort(gl, seen, leave_one_out=True)[1]
+    b = LocalBlock(gl, background, seen, np.full(len(z)-1, .00001), depth=depth)
+    panel = np.array([z, 1-z, known][:2+common])
+    fit = _release(b, None, .001, None, starts=(panel,))
+    # Fully observed third-founder markers are unaffected. The other
+    # two rows may be joined only under the informative comparison.
+    assert len(fit.calls) == len(panel)
+    if common:
+        assert (fit.calls == known).all(axis=1).any()
+    assert int(np.count_nonzero((fit.calls >= 0).all(axis=1))) == int(common) + 2*resolves
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_opposite_bridges_cannot_choose_a_phase_in_either_discovery_pass(interleaved):
+    from haploom.emissions import cell_log_likelihood
+
+    # Two well-supported sets of four. Of the two bridging libraries
+    # one favours the crossed phase and one favours the straight phase.
+    # Their evidence cancels exactly before a phase has been selected.
+    ad = np.full((18, 8, 2), -1, np.int32)
+    for a in range(2):
+        for bit in range(2):
+            for j, d in enumerate((8, 9, 10, 11)):
+                ad[8*a+4*bit+j, 4*a:4*a+4] = (0, d) if bit else (d, 0)
+    ad[-2:, :4] = (10, 0)
+    ad[-2:, 4] = [(2, 0), (0, 2)]
+    if interleaved:
+        ad = ad[:, np.arange(8).reshape(2, 4).T.ravel()].copy()
+    seen = ad[:, :, 0] >= 0
+    gl = cell_log_likelihood(ad)
+    bg = cohort(gl, seen, leave_one_out=True)[1]
+    result = discover(gl, bg, seen, np.zeros(7), np.ones(8, bool), np.ones(8),
+                      outlier=.001, depth=np.where(seen, ad.sum(axis=2), -1),
+                      bp=1+100*np.arange(8), swapped=np.zeros(8, bool))
+    block, = result.blocks
+    for fit in (block.initial, block.selected):
+        assert fit.tied >= 2
+        assert (fit.calls < 0).all()
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+@pytest.mark.parametrize("depth, crossing", [(8, 2), (1, 12)])
+@pytest.mark.parametrize("extra", [0, 1, 5])
+def test_opposite_contacts_on_different_markers_challenge_the_whole_group(
+        interleaved, depth, crossing, extra):
+    from haploom.emissions import cell_log_likelihood
+    from haploom.local import _release
+
+    # A and B are each well supported. The two observations for A–B1
+    # oppose the two for A–B2. Their sum still matters after one B
+    # marker appears to agree with A. More reads in one library do
+    # not constitute additional independent observations.
+    ad = np.full((20+int(extra > 0), 8, 2), -1, np.int32)
+    for side in range(2):
+        for bit in range(2):
+            for r in range(4):
+                v = depth+r
+                ad[8*side+4*bit+r, 4*side:4*side+4] = (0, v) if bit else (v, 0)
+    ad[16:20, :4] = (10, 0)
+    ad[16:18, 4] = (crossing, 0)
+    ad[18:20, 5] = (0, crossing)
+    if extra:
+        ad[20, [0, 4]] = (extra, 0)
+    idx = np.arange(8)
+    if interleaved:
+        idx = idx.reshape(2, 4).T.ravel()
+    ad = ad[:, idx].copy()
+    seen = ad[:, :, 0] >= 0
+    gl = cell_log_likelihood(ad)
+    block = LocalBlock(gl, cohort(gl, seen, leave_one_out=True)[1], seen, np.zeros(7),
+                       depth=np.where(seen, ad.sum(axis=2), -1))
+    h = np.repeat(np.arange(2, dtype=np.int8)[:, None], 8, axis=1)
+    fit = _release(block, None, .001, .01, starts=(h,), initial=True)
+    assert len(fit.calls) == 2
+    # One extra read on each end gives under 1.4 nats. Five on
+    # each end give over five nats, well beyond the release margin.
+    linked = (fit.calls[:, idx < 4] >= 0).any(axis=1) & (fit.calls[:, idx >= 4] >= 0).any(axis=1)
+    assert np.count_nonzero(linked) == (2 if extra == 5 else 0)
+
+
+@pytest.mark.parametrize("interleaved, recode", tuple(product([False, True], repeat=2)))
+@pytest.mark.parametrize("k, extra, skew, crossed", [
+    (2, 0, False, None), (2, 1, False, None), (2, 5, False, False),
+    (3, 0, False, None), (3, 1, False, None), (3, 5, False, False),
+    (4, 0, False, None), (4, 1, False, True),
+    (3, 0, True, True), (4, 0, True, None),
+])
+def test_heterozygote_needs_an_independent_partner(interleaved, recode, k, extra, skew, crossed):
+    from haploom.emissions import cell_log_likelihood
+    from haploom.local import _release
+
+    # Each side is well identified independently. Neither disputed
+    # connection in the two-row dictionary has priority before a fit.
+    rows = []
+    for side, bit, r in product(range(2), range(2), range(4)):
+        a = np.full((8, 2), -1)
+        a[4*side:4*side+4] = (0, 8+r) if bit else (8+r, 0)
+        rows.append(a)
+    h = np.array([[0]*8, [1]*8, [0, 1]*4, [0, 1]*2 + [1, 0]*2][:k], np.int8)
+    if k == 4 and extra:
+        h[3, 1] ^= 1
+    for partner in h[2:]:
+        rows.extend([np.stack([10*(1-partner), 10*partner], axis=1)] * (18 if k == 3 else 10))
+
+    a = np.full((8, 2), -1)
+    mate = h[2] if k > 2 else h[0]
+    a[:4, 0], a[:4, 1] = 10-5*mate[:4], 5*mate[:4]
+    if k == 2:
+        # The balanced right-hand marker supports neither phase.
+        a[4] = (2, 2)
+    elif k == 3:
+        # The identified partner carries REF. A heterozygote here
+        # therefore opposes three weak, concordant observations.
+        agree = a.copy()
+        agree[4] = (2, 0)
+        rows.extend([agree]*3)
+        a[6] = (1, 3 if skew else 1)
+    else:
+        # Two partners agree on the left unless one marker distinguishes
+        # them. The right markers cannot identify their own mate.
+        a[[4, 6]] = (2, 3 if skew else 2)
+    rows.append(a)
+    if k < 4 and extra:
+        support = np.full((8, 2), -1)
+        support[[0, 4]] = (extra, 0)
+        rows.append(support)
+    idx = np.arange(8).reshape(2, 4).T.ravel() if interleaved else np.arange(8)
+    rev = np.zeros(8, bool)
+    rev[[0, 2, 5, 7]] = recode
+    ad = np.stack(rows).astype(np.int32)[:, idx].copy()
+    ad[:, rev] = ad[:, rev, ::-1]
+    gl = cell_log_likelihood(ad)
+    seen = ad[:, :, 0] >= 0
+    block = LocalBlock(gl, cohort(gl, seen, leave_one_out=True)[1], seen, np.zeros(7),
+                       depth=np.where(seen, ad.sum(axis=2), -1))
+    start = h[:, idx] ^ rev
+    fit = _release(block, rev, .001, .01, starts=(start,), initial=True)
+    leader = fit.search.candidates[0].panel ^ rev
+    assert len(leader) == k
+    for bit in range(2):
+        i, = np.flatnonzero((leader[:, idx < 4] == bit).all(1))
+        if crossed is None:
+            assert not ((fit.calls[i, idx < 4] >= 0).any() and (fit.calls[i, idx >= 4] >= 0).any())
+        else:
+            assert (fit.calls[i] >= 0).all()
+            assert (leader[i, idx >= 4] == (bit ^ crossed)).all()
+
+
+@pytest.mark.parametrize("width, bridges, reads", [(8, 4, 1), (16, 8, 2)])
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_both_candidates_together_cannot_orient_a_phase(width, bridges, reads, interleaved):
+    from haploom.emissions import cell_log_likelihood
+
+    # A balanced observation at the sole B contact is unchanged
+    # under a simultaneous reversal of all the B sites. No library
+    # carries an independent partner that can orient that observation.
+    length = 2*width
+    ad = np.full((16+bridges, length, 2), -1, np.int32)
+    for side, bit, r in product(range(2), range(2), range(4)):
+        a = side*width
+        ad[8*side+4*bit+r, a:a+width] = (0, 8+r) if bit else (8+r, 0)
+    ad[16::2, :4] = (2, 0)
+    ad[17::2, :4] = (0, 2)
+    ad[16:, width] = (reads, reads)
+    if interleaved:
+        ad = ad[:, np.arange(length).reshape(2, width).T.ravel()].copy()
+    seen = ad[:, :, 0] >= 0
+    gl = cell_log_likelihood(ad)
+    bg = cohort(gl, seen, leave_one_out=True)[1]
+    result = discover(gl, bg, seen, np.zeros(length-1), np.ones(length, bool), np.ones(length),
+                      outlier=.001, depth=np.where(seen, ad.sum(axis=2), -1),
+                      bp=1+100*np.arange(length), swapped=np.zeros(length, bool))
+    block, = result.blocks
+    for fit in (block.initial, block.selected):
+        assert len(fit.calls) == 2 and fit.tied >= 2
+        assert (fit.calls < 0).all()
+
+
+@pytest.mark.parametrize("interleaved, recode", tuple(product([False, True], repeat=2)))
+@pytest.mark.parametrize("start", [0, 1, 2, 3])
+@pytest.mark.parametrize("left, right, bridges, extra, crossed", [
+    (10, 10, 1, 0, None), (40, 2, 1, 1, None), (40, 2, 1, 2, False),
+    (40, 2, 8, 4, True), (40, 2, 8, 5, None), (40, 2, 8, 6, False),
+])
+def test_the_same_partner_must_explain_all_contacts(
+        interleaved, recode, start, left, right, bridges, extra, crossed, monkeypatch):
+    from haploom.emissions import cell_log_likelihood
+    from haploom.local import _release
+
+    # Two partners coincide on A and differ throughout B. On the
+    # observed B sites either partner can supply the missing allele.
+    # An ALT-heavy marker cannot choose the partner, then reuse that
+    # choice as evidence at three balanced contacts.
+    h = np.array([[0]*16, [1]*16, [0, 1]*8, [0, 1]*4 + [1, 0]*4], np.int8)
+    ad = np.full((16+bridges+left+right, 16, 2), -1, np.int32)
+    for side, bit, r in product(range(2), range(2), range(4)):
+        a = 8*side
+        ad[a+4*bit+r, a:a+8] = (0, 8+r) if bit else (8+r, 0)
+    for j, a, n in ((2, 16, left), (3, 16+left, right)):
+        ad[a:a+n] = np.stack((10*(1-h[j]), 10*h[j]), axis=1)
+    ad[-bridges:, :8, 0] = 10-5*h[2, :8]
+    ad[-bridges:, :8, 1] = 5*h[2, :8]
+    ad[-bridges:, [8, 10, 12]] = (5, 5)
+    ad[-bridges:, 14] = (0, 3)
+    if extra:
+        if bridges == 1:
+            ad[-1, 9] = (extra, 0)
+        else:
+            ad[-extra:, 9] = (1, 0)
+    idx = np.arange(16)
+    if interleaved:
+        idx = idx.reshape(2, 8).T.ravel()
+    reverse = np.zeros(16, bool)
+    reverse[::3] = recode
+    ad = ad[:, idx].copy()
+    ad[:, reverse] = ad[:, reverse, ::-1]
+    other = h.copy()
+    other[:2, 8:] ^= 1
+    gl = cell_log_likelihood(ad)
+    seen = ad[:, :, 0] >= 0
+    b = LocalBlock(gl, cohort(gl, seen, leave_one_out=True)[1], seen, np.zeros(15),
+                   depth=np.where(seen, ad.sum(axis=2), -1))
+    starts = (h[:, idx] ^ reverse, other[:, idx] ^ reverse)
+    if start < 2:
+        starts = (starts[start],)
+    if start == 3:
+        # The two complete fits remain eligible even if neither
+        # partition is nominated by the approximate screen.
+        monkeypatch.setattr("haploom.local_search._phase_challenges", lambda *args: ())
+    fit = _release(b, reverse, .001, .01, starts=starts, initial=True)
+    panel = fit.search.candidates[0].panel ^ reverse
+    assert len(panel) == 4
+    for bit in range(2):
+        i, = np.flatnonzero((panel[:, idx < 8] == bit).all(axis=1))
+        # The rarer partner costs about 2.8 nats for one library.
+        # For eight changing together, refitting gives about −3.35,
+        # +0.48 or +4.31 nats with four, five or six REF contacts.
+        linked = (fit.calls[i, idx < 8] >= 0).any() and (fit.calls[i, idx >= 8] >= 0).any()
+        assert bool(linked) == (crossed is not None)
+        if linked:
+            assert (panel[i, idx >= 8] == (bit ^ crossed)).all()
+
+
+@pytest.mark.parametrize("major, minor, cross", [(20, 2, True), (6, 3, None)])
+@pytest.mark.parametrize("start", range(3))
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_phase_refits_both_founder_counts_from_either_start(major, minor, cross, start, interleaved):
+    from haploom.emissions import cell_log_likelihood
+    from haploom.local import _release
+
+    # Major on one flank, minor on the other. The single bridging
+    # library has one right-hand read supporting the straight join.
+    n = major + minor
+    ad = np.full((2*n+1, 16, 2), -1, np.int32)
+    ad[:major, :8] = 10, 0
+    ad[major:n, :8] = 0, 10
+    ad[n:n+minor, 8:] = 10, 0
+    ad[n+minor:-1, 8:] = 0, 10
+    ad[-1, :8] = 10, 0
+    ad[-1, 8] = 1, 0
+    idx = np.arange(16)
+    flip = np.zeros(16, bool)
+    if interleaved:
+        idx = idx.reshape(2, 8).T.ravel()
+        flip[::3] = True
+    ad = ad[:, idx].copy()
+    ad[:, flip] = ad[:, flip, ::-1]
+    gl = cell_log_likelihood(ad)
+    seen = ad[:, :, 0] >= 0
+    x = LocalBlock(gl, cohort(gl, seen, leave_one_out=True)[1], seen, np.zeros(15),
+                   depth=np.where(seen, ad.sum(2), -1))
+    straight = np.repeat(np.arange(2, dtype=np.int8)[:, None], 16, axis=1) ^ flip
+    choices = straight, straight ^ (idx >= 8)
+    fit = _release(x, flip, .001, .01, starts=choices if start == 2 else (choices[start],), initial=True)
+    # At 20 to 2 the complete fit supports the crossed phase by
+    # 30.69 nats. At 6 to 3 the 1.35-nat margin cannot orient it.
+    assert len(fit.calls) == 2
+    for row in fit.calls:
+        linked = (row[idx < 8] >= 0).any() and (row[idx >= 8] >= 0).any()
+        assert bool(linked) == (cross is not None)
+        if linked:
+            assert any(np.array_equal(row, expected) for expected in choices[int(cross)])
+
+
+def test_leave_two_out_sums_keeps_ties_and_extreme_survivors():
+    from scipy.special import logsumexp
+    from haploom.local_search import _phase_tables, _except_two
+
+    # Remove either or both dominant names. Direct subtraction from
+    # one would turn the tiny surviving likelihood into zero.
+    table = np.array([[0., -1., -900., -1100.], [0., 0., 0., -np.inf],
+                      [-np.inf, -np.inf, -np.inf, -np.inf]])[:, :, None]
+    outside, _ = _phase_tables(np.zeros((len(table), 1, 7)), table)
+    for n, weights in enumerate(table[:, :, 0]):
+        for i, j in combinations(range(4), 2):
+            actual = _except_two(outside, n, 0, weights[i], weights[j])
+            # This is far below a decision margin on the log scale.
+            np.testing.assert_allclose(actual, logsumexp(np.delete(weights, [i, j])), rtol=1.e-9, atol=1.e-9)
+
+
+def test_one_direction_contacts_connect_before_unobserved_edges():
+    from haploom.local_search import _contact_tree
+
+    # Both observed groups have only one carrier direction.
+    contacts = np.array([[10., 0.], [0., 10.], [10., 0.], [0., 10.]])
+    for direction in (1., -1.):
+        tree = _contact_tree(-np.expm1(-contacts), np.full(2, direction), np.arange(len(contacts)))
+        assert {tuple(sorted(e)) for e in tree[:2]} == {(0, 2), (1, 3)}
+
+
+@pytest.mark.parametrize("frequency", [[1/3]*3, [.55, .2, .25]])
+@pytest.mark.parametrize("repeated", [False, True])
+@pytest.mark.parametrize("uninvolved", [False, True])
+def test_phase_screen_matches_explicit_pair_likelihoods(frequency, repeated, uninvolved):
+    from scipy.special import logsumexp
+    from haploom.local_search import _phase_support, _phase_weights, _phase_tables
+
+    h = np.array([[0, 0, 0, 0], [1, 1, 1, 1], [0, 1, 0, 1]], np.int8)
+    b = _block(np.array([[0, 0, 0, 0], [1, 0, 1, 0], [1, 2, 1, 2], [1, 1, 1, 1]]))
+    gl = np.require(b.copying[0][:, :, :7], requirements="C")
+    share = .5*(frequency[0]+frequency[1])
+    groups = np.array([0, 1, 2, 0, 2]) if repeated else np.arange(3)
+    forms = h[groups].copy()
+    if repeated:
+        forms[-1] ^= 1
+    if uninvolved:
+        # An extra library excludes both focal names on a shared
+        # marker. Its external copy counts must still enter the update.
+        h = np.column_stack((h, np.array([0, 0, 1], np.int8)))
+        forms = np.column_stack((forms, (groups == 2).astype(np.int8)))
+        gl = np.pad(gl, ((0, 1), (0, 1), (0, 0)))
+        gl[-1, -1] = [-100., -100., 0., -100., -np.log(2.), 0., -np.log(4.)]
+    k = len(groups)
+    split = np.array([.4, 1., .3, .6, .7]) if repeated else np.ones(3)
+    start = np.array([share, share, frequency[2]])[groups] * split
+    frequency = np.asarray(frequency)[groups] * split
+    prior = np.r_[.96*start, .04]
+    weights, _, correction = _phase_weights(gl, forms, groups, .04, frequency)
+    children = np.array([[0, 2], [1, 3], [4, 5]])
+    outside, _ = _phase_tables(gl, weights)
+    tree, cuts = _phase_support(0, 1, np.arange(4), children, h, gl, forms, groups, weights,
+                                outside, correction, frequency)
+
+    def direct(panel):
+        # Order both draws explicitly, including either unknown slot.
+        rows = np.vstack((panel, np.full(panel.shape[1], 2)))
+        key = np.array([[0, 1, 3], [1, 2, 4], [3, 4, 6]])
+        summands = []
+        for i, j in product(range(k+1), repeat=2):
+            cells = gl[:, np.arange(panel.shape[1]), key[rows[i], rows[j]]].sum(1)
+            summands.append(cells + math.log(prior[i]*prior[j]))
+        joint = np.asarray(summands).reshape(k+1, k+1, len(gl))
+        norm = logsumexp(joint, axis=(0, 1))
+        # Forms belonging to a disputed name share its update.
+        # All other forms have separate expected copy counts.
+        count = 2.*np.exp(joint - norm).sum(axis=(1, 2))[:k] + .5
+        slot = np.array([0, 1, 2, 0, 3]) if repeated else np.arange(3)
+        c = np.bincount(slot, weights=count)
+        f = np.bincount(slot, weights=start)
+        return norm.sum() + c @ np.log(c/c.sum()/f)
+
+    initial = direct(forms)
+    parts = [[0], [1], [2], [3], [0, 2], [1, 3], [0], [0, 1], [0, 1, 2]]
+    for margin, sites in zip(np.r_[tree, cuts], parts, strict=True):
+        other = forms.copy()
+        other[np.ix_(groups < 2, sites)] ^= 1
+        # Accuracy far inside the call threshold, including near ties.
+        np.testing.assert_allclose(margin, initial-direct(other), rtol=1e-8, atol=1e-8)
+
+
+def test_joint_work_allowance_covers_whole_tied_layers_only():
+    # Complementary pairs give identical evidence on a fully
+    # heterozygous block. Present the entire tied set in either order.
+    block = _block(np.ones((12, 4), np.int8))
+    panels = []
+    for tail in product(range(2), repeat=3):
+        a = np.asarray((0, *tail), np.int8)
+        panels.append(np.stack([a, 1-a]))
+    for order in (panels, panels[::-1]):
+        search = _Search(block, .01, 2, None)
+        for h in order:
+            search._profile(h, "seed")
+        ranked, unresolved = search._challenge()
+        assert len(ranked) == 8
+        assert search.omitted.get("unexamined phase leaders") == 8
+        assert np.isposinf(unresolved)
+
+
+@pytest.mark.parametrize("k, weak", [(2, [23, 47, 81]), (8, [51]), (20, [51])])
+@pytest.mark.parametrize("alt_library", [1, 6])
+def test_phase_evidence_and_unpriced_joins_protect_the_anchor(k, weak, alt_library):
+    from haploom.local import _release
+    from haploom.emissions import cell_log_likelihood
+
+    # A single REF from 0+0 plus an ALT from 1+1 favours one
+    # orientation. The same ALT from another 0+0 opposes it.
+    # Observations on 0+1 do not distinguish the two orientations.
+    h = np.random.default_rng(820463).integers(2, size=(k, 100), dtype=np.int8)
+    h[:2] = np.arange(2)[:, None]
+    h[:, weak] = (np.arange(k) % 2)[:, None]
+    ids = np.array([[i, i] for i in range(k) for _ in range(6)]+[[0, 1]]*3)
+    dose = h[ids].sum(axis=1)
+    ad = np.stack((5*(2-dose), 5*dose), axis=2).astype(np.int32)
+    ad[:, weak] = -1
+    ad[0, weak] = (1, 0)
+    ad[alt_library, weak] = (0, 1)
+    ad[-3:, weak] = (1, 0)
+    seen = ad[:, :, 0] >= 0
+    gl = cell_log_likelihood(ad)
+    b = LocalBlock(gl, cohort(gl, seen, leave_one_out=True)[1], seen, np.zeros(99),
+                   depth=np.where(seen, ad.sum(axis=2), -1))
+    fit = _release(b, None, .001, .01, starts=(h,), initial=True)
+    rest = np.ones(100, bool)
+    rest[weak] = False
+    assert sorted(map(bytes, fit.calls[:, rest])) == sorted(map(bytes, h[:, rest]))
+    omitted = dict(fit.search.omitted).get("untested phase exchanges", 0)
+    if k == 2 and alt_library == 6:
+        # Explicit ordered-pair marginalization gives 7.74 nats for
+        # each exchange. With no further rival both margins are known.
+        assert not omitted
+        assert np.isfinite(fit.margin) and np.isfinite(fit.count_margin)
+        ref, = np.flatnonzero((fit.calls[:, rest] == 0).all(1))
+        assert (fit.calls[ref, weak] == 0).all()
+        assert (fit.calls[1-ref, weak] == -1).all()
+    else:
+        # The two 0+0 witnesses nearly cancel. With more founders,
+        # unresolved alternative pairs can also exhaust the allowance.
+        assert omitted > 0
+        assert np.isinf(fit.margin) and np.isinf(fit.count_margin)
+        if alt_library == 1:
+            assert (fit.calls[:, weak] < 0).all()
+
+
+def test_only_a_real_cycle_can_supply_its_representative():
+    from haploom.local_search import _erasures
+
+    # The rare last node claims the first but cannot explain any
+    # other node. Choosing it as a cycle pivot would preserve a duplicate.
+    edges = np.zeros((4, 4), bool)
+    edges[:3, :3] = ~np.eye(3, dtype=bool)
+    edges[3, 0] = True
+    assert _erasures(edges, np.array([.33, .33, .33, .01])) == (1, 2, 3)
+
+
+@pytest.mark.parametrize("left_depth, bridge, resolves", [(1, 0, False), (10, 0, False), (10, 8, True)])
+def test_low_individual_contrast_does_not_hide_a_phase_gap(left_depth, bridge, resolves):
+    from haploom.emissions import cell_log_likelihood
+    from haploom.local import _release
+
+    # All libraries separately support two blocks. Unequal frequencies
+    # provide some information, insufficient here without a real bridge.
+    ad = np.full((32+bool(bridge), 4, 2), -1, np.int32)
+    for side in range(2):
+        rows = ad[16*side:16*side+16, 2*side:2*side+2]
+        rows[:10] = left_depth, 0
+        rows[10:] = 0, left_depth
+    if bridge:
+        ad[-1] = bridge, 0
+    seen = ad[:, :, 0] >= 0
+    gl = cell_log_likelihood(ad)
+    b = LocalBlock(gl, cohort(gl, seen, leave_one_out=True)[1], seen, np.zeros(3),
+                   depth=np.where(seen, ad.sum(axis=2), -1))
+    start = np.repeat(np.array([[0], [1]], np.int8), 4, axis=1)
+    fit = _release(b, None, .001, None, starts=(start,))
+    assert len(fit.calls) == 2
+    assert np.all((fit.calls >= 0).all(axis=1) == resolves)
+
+
+def test_two_weakly_connected_groups_must_compete_as_whole_phases():
+    from haploom.emissions import cell_log_likelihood
+    from haploom.local import _release
+
+    # Within each half two weak links anchor each row. Exchanging one
+    # quarter loses those links. Exchanging a half preserves every one.
+    x = np.arange(32) % 8
+    h = np.array([x < 0, x >= 0, x % 4 == 1, x % 4 == 3], dtype=np.int8)
+    cells = []
+    for a in range(0, 32, 8):
+        for bit in range(2):
+            ad = np.full((32, 2), -1)
+            ad[a:a+8] = (0, 10) if bit else (10, 0)
+            cells.extend([ad]*10)
+    for word in h[2:]:
+        cells.extend([np.stack((10*(1-word), 10*word), axis=1)]*20)
+    for a in (0, 16):
+        for bit in range(2):
+            ad = np.full((32, 2), -1)
+            ad[[a, a+8]] = (0, 1) if bit else (1, 0)
+            cells.extend([ad]*2)
+    ad = np.asarray(cells, np.int32)
+    gl = cell_log_likelihood(ad)
+    seen = ad[:, :, 0] >= 0
+    b = LocalBlock(gl, cohort(gl, seen, leave_one_out=True)[1], seen, np.zeros(31),
+                   depth=np.where(seen, ad.sum(axis=2), -1))
+    fit = _release(b, None, .001, None, starts=(h,))
+    assert len(fit.calls) == 4
+    assert np.count_nonzero((fit.calls >= 0).all(axis=1)) == 2
+    for word in h[2:]:
+        assert np.any((fit.calls == word).all(axis=1))
+
+
+@pytest.mark.parametrize("bridge", [False, True])
+def test_loss_modes_cannot_orient_flanks_stitched_through_other_parents(bridge):
+    from haploom.local import _release
+
+    # Two apparent forms of row zero. Its two partners each supply
+    # their own sequence where the first copy is absent. Only the two
+    # additional spanning observations can link the outer flanks.
+    h = np.random.default_rng(304917).integers(2, size=(4, 120), dtype=np.int8)
+    h[1, 40:80] = h[2, 40:80] = 0
+    h[2, 40:60] = 1
+    family = [[0, 1]]*20 + [[0, 2]]*20 + [[3, 3]]*20
+    ids = np.array(family*2 + [[1, 1], [2, 2]]*12)
+    counts = np.full((*ids.shape, 120), 10, dtype=np.int32)
+    counts[ids == 0, 40:80] = 0
+    counts[2 if bridge else 0:60, :, 80:] = 0
+    counts[60:120, :, :80] = 0
+    depth = counts.sum(axis=1)
+    alt = (counts*h[ids]).sum(axis=1)
+    p = np.array([.01, .5, .99])
+    gl = alt[..., None]*np.log(p) + (depth-alt)[..., None]*np.log1p(-p)
+    gl -= gl.max(axis=2, keepdims=True)
+    block = LocalBlock(gl, np.broadcast_to([.25, .5, .25], gl.shape), depth > 0, np.zeros(119), depth=depth)
+    modes = h[[0, 0, 1, 2, 3]].copy()
+    modes[:2, 40:80] = h[1:3, 40:80]
+    fit = _release(block, None, .002, None, starts=(modes,))
+    winner = fit.search.candidates[0]
+    assert len(fit.calls) == 4 and winner.profiled_rows == 5
+    parent = fit.search.candidates[winner.mode_source]
+    np.testing.assert_allclose(winner.frequency, np.bincount(winner.labels, parent.frequency),
+                               rtol=1.e-9, atol=1.e-10)  # same masses, independent summation
+    assert any(np.array_equal(x, parent.panel) for x in _frontier(fit.search))
+    assert fit.exposure.unexplained < .01
+    for word in h[1:3]:
+        assert (fit.calls == word).all(axis=1).any()
+    # A common base is correct in either phase. Only differing
+    # markers identify the matching of the two ends.
+    differs = h[0] != h[3]
+    for row in (0, 3):
+        i, = np.flatnonzero(np.all(winner.panel[:, :40] == h[row, :40], axis=1))
+        left = fit.calls[i, :40][differs[:40]]
+        right = fit.calls[i, 80:][differs[80:]]
+        if bridge:
+            np.testing.assert_array_equal(left, h[row, :40][differs[:40]])
+            np.testing.assert_array_equal(right, h[row, 80:][differs[80:]])
+        else:
+            assert (left < 0).all() or (right < 0).all()
+            shared = ~differs[80:]
+            np.testing.assert_array_equal(fit.calls[i, 80:][shared], h[row, 80:][shared])
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_balanced_or_opposing_contacts_leave_the_phase_uncertain(interleaved, conflicting):
+    from haploom.emissions import cell_log_likelihood
+    from haploom.local import _release
+
+    # The inserted balanced library is compatible with either phase.
+    # In the second design two weak libraries favour opposite phases.
+    size = 16 if conflicting else 4
+    split = size-2
+    copies = 10 if conflicting else 6
+    cells = []
+    for section in (slice(0, split), slice(split, size)):
+        for bit, n in enumerate((10, copies)):
+            a = np.full((size, 2), -1, np.int32)
+            a[section] = (0, 10) if bit else (10, 0)
+            cells.extend([a]*n)
+    if conflicting:
+        for right in ((0, 1), (1, 0)):
+            a = np.empty((size, 2), np.int32)
+            a[:split] = (10, 0)
+            a[split:] = right
+            cells.append(a)
+    else:
+        cells.append(np.full((size, 2), 5, np.int32))
+    idx = np.arange(size)
+    if interleaved:
+        idx[[1, split]] = idx[[split, 1]]
+    ad = np.array(cells)[:, idx].copy()
+    gl = cell_log_likelihood(ad)
+    seen = ad[:, :, 0] >= 0
+    block = LocalBlock(gl, cohort(gl, seen, leave_one_out=True)[1], seen, np.zeros(size-1),
+                       depth=np.where(seen, ad.sum(axis=2), -1))
+    h = np.broadcast_to(np.arange(2, dtype=np.int8)[:, None], (2, size)).copy()
+    # A single compulsory proposal must itself be challenged before it
+    # can set the initial copy mass.
+    fit = _release(block, None, .001, .01, starts=(h,), initial=True)
+    assert len(fit.calls) == 2
+    assert not np.any((fit.calls[:, idx < split]>=0).any(axis=1) &
+                      (fit.calls[:, idx >= split]>=0).any(axis=1))
+
+
+def test_suppression_uses_terminal_components_under_relabelling():
+    from haploom.local_search import _erasures
+    from itertools import permutations
+
+    clique = np.zeros((4, 4), bool)
+    clique[:3, :3] = ~np.eye(3, dtype=bool)
+    clique[3, 2] = True
+    feeder = np.array([[0, 1, 1, 0], [1, 0, 1, 0], [0, 0, 0, 1], [0, 0, 1, 0]], bool)
+    for graph, masses in [(clique, [.3, .3, .39, .01]), (clique, [.1, .1, .1, .7]),
+                          (feeder, [.4, .4, .1, .1])]:
+        for permutation in permutations(range(4)):
+            order = np.array(permutation)
+            gone = _erasures(graph[order][:, order], np.array(masses)[order])
+            assert set(order[list(gone)]) == {0, 1, 3}
+
+
+def test_every_discarded_form_has_a_direct_surviving_explanation():
+    from haploom.local_search import _erasures
+
+    for k in (3, 5, 20, 30):
+        # Mutual contradictions require just one actual representative.
+        # In a directed chain, transitivity alone cannot suppress a row.
+        f = np.full(k, 1./k)
+        all_pairs = ~np.eye(k, dtype=bool)
+        assert len(_erasures(all_pairs, f)) == k-1
+        chain = np.eye(k, dtype=bool, k=1)
+        assert len(_erasures(chain, f)) == k//2
+        rng = np.random.default_rng([981127, k])
+        for graph in (all_pairs, chain, rng.random((k, k)) < .2):
+            np.fill_diagonal(graph, False)
+            removed = np.array(_erasures(graph, f), int)
+            keep = np.ones(k, bool)
+            keep[removed] = False
+            assert keep.any()
+            assert np.all(graph[removed][:, keep].any(axis=1))
+
+
+def test_three_equally_common_loss_patterns_do_not_remove_unrelated_rows():
+    from haploom.local import _release
+
+    # Each of three partners contributes the entire apparent dosage
+    # on the middle tract. Two unrelated founders are also present.
+    rng = np.random.default_rng([28579, 0, 3])
+    h = rng.integers(2, size=(6, 120), dtype=np.int8)
+    ids = np.array([[0, i] for i in (1, 2, 3) for _ in range(20)]
+                   + [[i, i] for i in (1, 2, 3) for _ in range(12)]
+                   + [[4, 4], [5, 5]]*4)
+    counts = np.full((*ids.shape, 120), 4)
+    counts[ids == 0, 30:90] = 0
+    depth = counts.sum(axis=1)
+    alt = (counts*h[ids]).sum(axis=1)
+    p = np.array([.01, .5, .99])
+    gl = alt[..., None]*np.log(p) + (depth-alt)[..., None]*np.log1p(-p)
+    gl -= gl.max(axis=2, keepdims=True)
+    b = LocalBlock(gl, np.broadcast_to([.25, .5, .25], gl.shape), depth > 0, np.zeros(119), depth=depth)
+    result = _release(b, np.zeros(120, bool), .002, None)
+    assert len(result.calls) == 6
+    assert result.search.unresolved_bound < result.search.candidates[0].objective-1.e-5
+    for word in h[1:]:
+        assert np.any((word == result.calls).all(axis=1))
+    flank = np.r_[:30, 90:120]
+    assert np.any((h[0, flank] == result.calls[:, flank]).all(axis=1))
+
+
+def test_empty_feedback_frontier_keeps_the_pooled_start():
+    gl = np.zeros((4, 5, 3))
+    gl[:, :, 1:] = -8.
+    b = LocalBlock(gl, np.broadcast_to([.25, .5, .25], gl.shape), np.ones((4, 5), bool), np.zeros(4))
+    for starts in ((), (np.array([[0]*5, [1]*5], dtype=np.int8),)):
+        result = search_panel(b, max_founders=1, mass=.01, feedback=True, starts=starts)
+        assert result.candidates[0].distinguishable
+        np.testing.assert_array_equal(result.candidates[0].panel, np.zeros((1, 5), np.int8))
+
+
+def test_growth_stop_prices_the_observed_part_of_rare_rows():
+    from haploom.observation_law import starting_copy_mass
+
+    rng = np.random.default_rng(np.random.SeedSequence([12516, 0, 600, 50, 4]))
+    common = rng.integers(0, 2, 600, dtype=np.int8)
+    words = np.vstack((common, 1-common, rng.integers(0, 2, (5, 600), dtype=np.int8)))
+    ids = np.repeat(np.arange(7), [20, 20, 4, 4, 4, 4, 4])
+    seen = np.ones((len(ids), 600), bool)
+    seen[40:, 50:] = False
+    gl = np.where(2*words[ids, :, None] == np.arange(3), 0., -20.)
+    gl[~seen] = 0.
+    block = LocalBlock(gl, np.broadcast_to([.25, .5, .25], gl.shape), seen, np.zeros(599))
+    fit = search_panel(block, max_founders=2*len(ids), mass=starting_copy_mass(len(ids)))
+    # Counting the 550 unobserved bases as known used to stop growth at
+    # four and retain only five after repair. The seven are separated at 50.
+    panel = fit.candidates[0].panel
+    assert len(panel) == len(words)
+    assert set(map(bytes, panel[:, :50])) == set(map(bytes, words[:, :50]))
+    assert fit.by_count[7] > fit.by_count[5] + 100.
 
 
 def _check(observed, expected):
@@ -256,39 +1078,58 @@ def _intact(candidate):
             + candidate.sequence_prior + candidate.frequency_prior)
 
 
-def test_erasure_compares_only_discriminating_markers_in_each_direction():
+def test_impossible_loss_in_shared_middle_rules_out_the_longer_span_only():
     rows = np.array([[0, 0, 0], [1, 0, 0], [1, 0, 1]], np.int8)
-    # An impossible loss in the common middle must contribute nothing.
     contrasts = np.array([[3., -np.inf, -4.], [-2., -np.inf, 5.], [7., -np.inf, -np.inf]])
-    expected = [[-np.inf, 3., -1.], [-2., -np.inf, 5.], [-np.inf, -np.inf, -np.inf]]
-    _check(_erasure_gains(rows, contrasts), expected)
+    # The technical explanation and the narrower physical event
+    # retain 3/4 of prior mass for (0,2). A contiguous difference
+    # gets all its mass because its two physical supports coincide.
+    expected = [[-np.inf, 3., -1. + math.log(.75)], [-2., -np.inf, 5.], [-np.inf, -np.inf, -np.inf]]
+    empty = np.empty((0, 3))
+    margins = np.empty(0), np.zeros(3), np.zeros(3)
+    _check(_loss_odds(rows, contrasts, empty, empty, np.empty((3, 0, 3)), margins)[0], expected)
 
 
-def _interval_oracle(ratios):
-    # Give the intact explanation as much mass as all altered ones.
-    changes = [(row, i, j, float(np.prod(ratios[row, i:j])))
-               for row in range(len(ratios)) for i in range(ratios.shape[1])
-               for j in range(i+1, ratios.shape[1]+1)]
-    weight = len(changes) + sum(x[3] for x in changes)
+def _interval_oracle(ratios, units):
+    rows, width = ratios.shape
     occupied = np.zeros_like(ratios)
-    for row, i, j, value in changes:
-        occupied[row, i:j] += value/weight
+    for row in range(rows):
+        events = [(i, j, float(np.prod(ratios[row, i:j])))
+                  for i in range(width) for j in range(i+1, width+1)]
+        weight = units * len(events) + sum(x[2] for x in events)
+        for i, j, value in events:
+            occupied[row, i:j] += value/weight
     return occupied
 
 
-def test_interval_score_competes_across_units_and_spans():
+def test_interval_score_allows_independent_damage_in_distinct_sources():
     cases = [np.ones((2, 1)), np.array([[0., 4., .125, 7.], [6., 3., 0., 9.], [.1, .25, 18., .2]])]
     for ratios in cases:
-        cover = _interval_oracle(ratios)
         with np.errstate(divide="ignore"):
             log = np.log(ratios)
-        for stop in range(len(log)+1):
-            support = _intervals(log, stop)
-            _check(np.exp(support), cover[:stop])
-    # In log space an extreme interval may have essentially all the
-    # weight. Two competing rows cannot each take that same weight.
-    support = _intervals(np.tile([800., 900.], (2, 1)), 2)
-    _check(np.exp(support), .5)
+        for units in (len(log), len(log)+10):
+            _check(np.exp(_intervals(log, units, np.zeros_like(log))), _interval_oracle(ratios, units))
+    support = _intervals(np.tile([800., 900.], (2, 1)), 2, np.zeros((2, 2)))
+    _check(np.exp(support), 1.)
+    # One source's overwhelming loss evidence cannot release another
+    # source's disputed allele. The unchanged prior odds are 1/2.
+    for other in (0., 50.):
+        score = _intervals(np.array([[3.], [other]]), 2, np.zeros((2, 1)))
+        _check(np.exp(score[0, 0]), math.exp(3.) / (2. + math.exp(3.)))
+
+
+def test_conditional_and_joint_risk_agree_with_enumerated_intervals():
+    tech = np.array([[.3, .5, 2., 4.], [.1, 5., .2, .4]])
+    depth = np.array([[80., .2, 1., .1], [1., 2., 3., .1]])
+    risk = _interval_oracle(tech, 3)
+    for i, values in enumerate(tech):
+        terms = [(a, b, np.prod(values[a:b])*(1+np.prod(depth[i, a:b]))/2)
+                 for a in range(4) for b in range(a+1, 5)]
+        norm = 3*len(terms) + sum(x for a, b, x in terms)
+        for t in range(4):
+            joint = sum(x for a, b, x in terms if a <= t < b)/norm
+            risk[i, t] = max(risk[i, t], joint)
+    _check(np.exp(_intervals(np.log(tech), 3, np.log(depth))), risk)
 
 
 def _enumerate(block, panel, absent, fitted=None):
@@ -342,15 +1183,36 @@ def _enumerate(block, panel, absent, fitted=None):
     post /= post.sum(axis=(1, 2), keepdims=True)
     contrast = (alternative*post).sum(axis=(-2, -1))
     events = np.prod(contrast, axis=-1)
-    # Compare erasing each row with every alternate word by direct
-    # probability products. A one-word dictionary has no split.
-    odds = max((np.prod(events[i, panel[i] != panel[j]])
-                for i, j in product(range(k), repeat=2) if i != j), default=0.)
+    # No depths are supplied in this GL-only control. Average the two
+    # directional probability products for each unordered pair.
+    odds = max((sum(np.prod(events[row, panel[i] != panel[j]]) for row in (i, j)) / 2
+                for i, j in combinations(range(k), 2)), default=0.)
     margin = -math.log(odds) if odds > 0. else math.inf
     if fitted is not None:
         _check(fitted.separation, margin)
         assert fitted.distinguishable == (margin >= -math.sqrt(np.finfo(float).eps))
-    return objective(opt) if margin >= -math.sqrt(np.finfo(float).eps) else -math.inf
+    # Independently integrate the two states of each bit, holding
+    # every other bit and the intact frequencies fixed. A repeated row
+    # is toggled on both homologues at once. The prior here is uniform.
+    credits = np.zeros(k)
+    for row, site in np.ndindex(panel.shape):
+        changed = panel.copy()
+        changed[row, site] ^= 1
+        weighted = np.zeros(len(lookup))
+        for i, j in product(range(k+1), repeat=2):
+            def cell(words):
+                a = (0, 1) if i == k else (words[i, site],)
+                b = (0, 1) if j == k else (words[j, site],)
+                return np.mean([lookup[:, site, x+y] for x, y in product(a, b)], axis=0)
+            weighted += post[:, i, j] * cell(changed)/cell(panel)
+        credits[row] += math.log1p(math.exp(-abs(np.log(weighted).sum())))
+    masses = credits - length*math.log(2.)
+    score = min(math.lgamma(n+1) + sum(masses[i] for i in indices)
+                for n in range(k+1) for indices in combinations(range(k), n))
+    adjustment = score-code
+    if fitted is not None:
+        _check(fitted.sequence_adjustment, adjustment)
+    return objective(opt) + adjustment if margin >= -math.sqrt(np.finfo(float).eps) else -math.inf
 
 
 def test_blind_optimum_against_every_panel_on_two_sites():
@@ -706,6 +1568,21 @@ def test_phase_changes_compete_on_evidence_even_for_the_least_common_pair():
         np.testing.assert_array_equal(recovered.panel, np.unique(truth, axis=0))
 
 
+def test_repeated_nominated_row_has_one_shared_bit():
+    from haploom.local_search import _birth_cells, _soft_birth_em
+
+    # Heterozygous data, uniform REF and ALT mates and a neutral seed.
+    # The two different labels have likelihood .505. A repeated new
+    # label is homozygous so has likelihood .01 and weight 1/(2N).
+    table = np.zeros((1, 1, 12))
+    table[..., 8] = 1
+    table[..., 9:12] = [.01, 1., .01]
+    table[..., :3] = np.log(table[..., 9:12])
+    _, gain = _soft_birth_em(_birth_cells(table), np.array([[0, 1]], np.int8), np.array([0]),
+                             np.array([.5, .5]), np.array([-4.]), np.array([.5]), np.zeros(1))
+    _check(gain, 4. + math.log(.505 + .5*.01))
+
+
 def test_repeated_columns_retain_each_sites_emission_and_soft_birth():
     from haploom.local_search import _birth_cells, _soft_birth_em
 
@@ -765,6 +1642,71 @@ def test_binary_row_order_and_residuals_computed_only_in_growth(monkeypatch):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("mass", [0., 1.e-60, .01, .3, 1.])
+def test_removal_ceiling_covers_every_fixed_and_refitted_frequency(mass):
+    from dataclasses import replace
+    from haploom.local_copy import copying
+    from haploom.local_search import _removal_ceiling
+
+    rng = np.random.default_rng(3281)
+    panel = rng.integers(2, size=(5, 40), dtype=np.int8)
+    sample = rng.integers(len(panel), size=(17, 2))
+    block = _block(panel[sample].sum(axis=1))
+    gl = block.log_gl.copy()
+    gl[0] = 0.
+    gl[1:3] *= 20.
+    gaps = np.zeros(39)
+    gaps[::8] = .00015
+    skew = rng.uniform(-.6, .6, (17, 40))
+    skew[0] = 0.
+    block = replace(block, log_gl=gl, gaps=gaps, heterozygote_skew=skew,
+                    persistence=rng.uniform(.1, .9, (17, 40)))
+    assert not block.copying[6][0]
+    bound = _removal_ceiling(block, panel, mass)
+    assert math.isfinite(bound)
+    for f in ([.01, .3, .3, .09, .3], [.2]*5, [.996, .001, .001, .001, .001]):
+        fit = copying(block, panel, f, mass)
+        assert fit.log_likelihood - math.log(30) <= bound
+    c = _score(block, panel, mass, _CohortPrior(block), "direct")
+    assert c.intact <= bound
+    # A caller supplying unnormalized weights must still be rejected.
+    with pytest.raises(ValueError, match="probabilities"):
+        copying(block, panel, np.ones(5), mass, summaries=True)
+
+
+def test_removal_bound_preserves_the_whole_retained_frontier(monkeypatch):
+    from haploom import local_search as engine
+
+    h = np.random.default_rng(24518).integers(2, size=(5, 38), dtype=np.int8)
+    block = _block(2*np.repeat(h, [21, 18, 14, 8, 2], axis=0))
+    calls = []
+    score = engine._score
+
+    def count(*args, **kwargs):
+        if args[4] == "death":
+            calls.append(1)
+        return score(*args, **kwargs)
+
+    def run():
+        return search_panel(block, max_founders=7, mass=.01, starts=(h,))
+
+    monkeypatch.setattr(engine, "_score", count)
+    screened = run()
+    work = len(calls)
+    calls.clear()
+    monkeypatch.setattr(engine, "_removal_ceiling", lambda *args: math.inf)
+    monkeypatch.setattr(engine, "_score", lambda *args, **kwargs: count(*args))
+    direct = run()
+    assert work < len(calls)
+    assert (screened.tied, screened.omitted, screened.stop) == (direct.tied, direct.omitted, direct.stop)
+    _check(screened.by_count, direct.by_count)
+    for a, b in zip(screened.candidates, direct.candidates, strict=True):
+        np.testing.assert_array_equal(a.panel, b.panel)
+        _check(a.frequency, b.frequency)
+        _check(a.intact, b.intact)
+        assert (a.unsupported, a.origin) == (b.unsupported, b.origin)
+
+
 def test_tied_removals_keep_the_uncertainty_of_both_supported_panels():
     a = np.zeros(12, np.int8)
     b = 1 - a
@@ -798,7 +1740,9 @@ def test_margin_includes_the_next_best_removal_when_both_beat_the_parent():
     leaders = {frozenset(map(tuple, c.panel)) for c in fit.candidates[:2]}
     assert leaders == {frozenset(map(tuple, (a, b, r))) for r in (x, y)}
     assert fit.tied == 1 and .4 < out.margin < .5
-    assert out.count_margin > 8.
+    other = max(c.objective for c in fit.candidates if len(c.panel) != 3)
+    _check(out.count_margin, fit.candidates[0].objective - other)
+    assert out.count_margin > out.margin
 
 
 def test_profiled_replacement_allows_the_displaced_row_to_remain():
@@ -825,9 +1769,20 @@ def test_profiled_replacement_allows_the_displaced_row_to_remain():
             match, = [x for x in fit.candidates if np.array_equal(x.panel, target)]
             assert math.isfinite(match.intact) and match.converged
             if len(target) == 3:
-                # The third sequence should fail the loss check when
-                # the four carriers have been removed from the data.
-                assert match.distinguishable == retain
+                if retain:
+                    # Independent carriers oppose both deletion directions.
+                    assert match.separation > 50.
+                else:
+                    # The unobserved row is neutral in one direction, the
+                    # other is untenable. Its average gives only log(2)
+                    # support. The full sequence cost must still beat it.
+                    assert abs(match.separation - math.log(2.)) < .01
+                    # The raw full-word gap exceeds five nats.
+                    # Marginalizing the uncertain row narrows that gap
+                    # without making it competitive with both witnesses.
+                    best = fit.candidates[0]
+                    assert _intact(best) - _intact(match) > 5.
+                    assert best.objective - match.objective > _tie(best.objective)
         assert fit.candidates[0].distinguishable
         assert any(np.array_equal(row, b) for row in fit.candidates[0].panel) == retain
         np.testing.assert_array_equal(fit.candidates[0].panel, np.unique(dose//2, axis=0))
@@ -1272,8 +2227,8 @@ def test_real_selection_reuses_one_blind_training_fit_and_handles_unsplittable_d
     # Simulate a discovery frontier missing the true count. No supplied
     # discovery panel can give a two-row solution by re-profiling alone.
     first = release(block, search_panel(block, max_founders=1, mass=.03), .03)
-    data = local.Projected(block, np.arange(1, dosage.size+1).reshape(dosage.shape),
-                           np.array([3, 8]), np.zeros(2, bool))
+    block = replace(block, depth=np.arange(1, dosage.size+1).reshape(dosage.shape))
+    data = local.Projected(block, np.array([3, 8]), np.zeros(2, bool))
     original = local._release
     calls = []
 
@@ -1302,7 +2257,8 @@ def test_real_selection_reuses_one_blind_training_fit_and_handles_unsplittable_d
     np.testing.assert_array_equal(np.unique(selected.calls, axis=0), [[0, 0], [1, 1]])
     calls.clear()
     # One repeated coverage profile cannot supply an independent fold.
-    repeated = replace(data, depth=np.ones_like(data.depth))
+    block = replace(block, depth=np.ones_like(data.depth))
+    repeated = replace(data, block=block)
     start, terms = local._discover(repeated, 0.)
     assert not terms and len(calls) == 1 and not calls[0][1]["starts"]
     assert calls[0][0] is block and len(start.calls) == 2

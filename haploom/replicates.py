@@ -16,7 +16,7 @@ from .cohorts import _plan
 from .drawing import _draw_rows, _reservation
 from .experiment import Experiment
 from .kernels import _small_control, control_tasks, prepare, seed_cache, simulation_tasks
-from .resources import _positive, _workload
+from .resources import LargerDraw, _positive, _workload
 from .simulation import simulate_cross
 
 
@@ -57,7 +57,13 @@ def _contig(plan, name, worker_bytes, analyze, score):
     size, _ = _reservation(plan, name)
     if size > worker_bytes:
         raise MemoryError(f"{name} needs an estimated {size} bytes in this replicate")
-    state = plan._prepare(name, worker_bytes)
+    try:
+        state = plan._prepare(name, worker_bytes)
+    except LargerDraw as error:
+        # This draw already has the caller's entire per-worker allowance.
+        error.add_note(f"replicate {plan.replicate}, {name} exceeded worker_bytes={worker_bytes}. "
+                       "Increase the grant and repeat unreported IDs with the same seed.")
+        raise
     _draw_rows(state, 0, len(plan.samples))
     obs, truth = state.finish()
     summary = score(analyze(obs), truth)
@@ -269,7 +275,9 @@ def run_replicates(design, replicates, *, analyze, score, emit, cpus, memory_byt
     Grant one CPU and worker_bytes of the available memory_bytes per slot.
     Include runtime, inputs, scratch, variable events and batched summaries
     in this estimate. For Experiment include the new plan and the largest
-    chromosome, as each worker streams one chromosome at a time. One slot
+    chromosome, as each worker streams one chromosome at a time. A draw
+    that exceeds the full per-worker allowance interrupts delivery. To
+    resume, increase worker_bytes and submit only IDs still to emit. One slot
     runs inline. Multiple slots use forkserver workers. timeout_s bounds
     waiting for silent batches and worker
     shutdown, excluding setup and time in caller or transfer code.

@@ -14,9 +14,10 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack, closing
 from time import monotonic, sleep
 
+from ._arrays import largest_first
 from .kernels import prepare, seed_cache, variant_tasks
-from .records import estimated_index_bytes, observation_reader, observation_writer, pack_block, publication_bytes
-from .resources import _workers, _workload
+from .records import _team, estimated_index_bytes, observation_reader, observation_writer, pack_block, publication_bytes
+from .resources import _Replies, _workers, _workload
 from .variant_input import indexed_layout
 from .variants import Exclusions, _blocks, _check_end, _csi, _open, _window
 
@@ -24,12 +25,13 @@ _READER_BYTES = 4 << 20  # About one second of serial input before process start
 
 
 class _Reader:
-    def __init__(self, path, genetic_map, width):
+    def __init__(self, path, genetic_map, width, ahead=0):
         self.stack = ExitStack()
         self.source = self.stack.enter_context(_open(path, indexed=True))
         self.samples = tuple(self.source.samples)
         self.genetic_map = genetic_map
         self.width = width
+        self.ahead = ahead
         self.blocks = None
 
     def read(self, name, first, end):
@@ -46,6 +48,24 @@ class _Reader:
             self.blocks = None
         return packet, drops
 
+    def batch(self, name, first, end):
+        """Read ahead on this cursor within one decoded packet's extra space."""
+        room = self.ahead
+        packets = []
+        while True:
+            packet, dropped = self.read(name, first, end)
+            through = _through(packet, self.width, end)
+            packets.append((packet, dropped, through))
+            if through == end:
+                break
+            # The existing reservation covers the final packet. Only
+            # completed packets before it use the read-ahead allowance.
+            room -= packet.nbytes + 128 * (len(packet.chunks)+1) + 8 * len(self.samples)
+            if room <= 0:
+                break
+            first = through + 1
+        return packets
+
     def close(self):
         self.blocks = None
         self.stack.close()
@@ -59,24 +79,57 @@ def _through(packet, width, end):
     return end
 
 
-def _start(path, genetic_map, width, affinity, tasks, directory):
+def _start(path, genetic_map, width, ahead, affinity, tasks, directory):
     global _local
     os.sched_setaffinity(0, affinity)
     seed_cache(tasks, directory=directory)
-    _local = _Reader(path, genetic_map, width)
+    _local = _Reader(path, genetic_map, width, ahead)
 
 
 def _fetch(*args):
-    return os.getpid(), _local.read(*args)
+    return os.getpid(), _local.batch(*args)
 
 
-def _pieces(contigs, lengths, weights, total, anchors, parts, active):
+def _layout(path, lengths, products, maximum, width):
+    """Size ranges for both compressed input and decoded replies.
+
+    CSI supplies record counts as well as physical landmarks. A sparse
+    library can compress into few bytes while still taking many packets.
+    Aim for one reply per range at the smaller of the two packet sizes.
+    Allow enough readers to serve those ranges under the seek bound.
+    """
+    size = path.stat().st_size
+    slots = min(maximum, size // _READER_BYTES)
+    # Three cuts per two compressed MiB covered ordinary inputs without
+    # excessive rereads of dense HTS bins.
+    parts = max(4, 4 * slots, (3 * size) >> 21)
+    weights, anchors, counts = lengths, {}, {}
+    if maximum > 1 and _csi(path):
+        cuts = min(parts, max(1, slots) * int(max(lengths.values())).bit_length())
+        weights, anchors, counts = indexed_layout(path, lengths, size, cuts)
+        # Virtual offsets jump at BGZF boundaries. A final tiny contig
+        # can look larger than every earlier one in the same compressed
+        # block. Use actual record counts for relative work when present.
+        weights = counts or weights
+    total = max(1, sum(weights.values()))
+    selected = sum(weights.get(name, 0) for name in products)
+    readers = size * selected // total // _READER_BYTES
+    ranges = {}
+    for name in products:
+        packed = (weights.get(name, 0) * parts + total - 1) // total
+        decoded = (counts.get(name, 0) + width - 1) // width
+        ranges[name] = max(1, packed, decoded)
+        bound = int(lengths[name]).bit_length()
+        readers = max(readers, (decoded + bound - 1) // bound)
+    return ranges, anchors, readers
+
+
+def _pieces(contigs, lengths, ranges, anchors, active):
     for name, left in contigs:
         end = lengths[name]
         # A spanning record can intersect every region. Bound seeks
         # independently of the number of packets, including on resume.
-        desired = (weights.get(name, 0) * parts + total - 1) // total
-        count = max(1, min(end, active * int(end).bit_length(), desired))
+        count = min(end, active * int(end).bit_length(), ranges[name])
         # Interpolate between landmarks. Empty bins, outliers or a short
         # header can change balance but never remove a start from the scan.
         points = [0, *anchors.get(name, ()), end]
@@ -92,39 +145,52 @@ def _pieces(contigs, lengths, weights, total, anchors, parts, active):
 
 def _packets(readers, ranges, width, client, transient):
     """Each slot owns one ordered region, one open cursor and one pending reply."""
+    replies = _Replies(client, timed=True)
+
     def submit(reader, job):
-        return reader.submit(_fetch, *job[:3]) if len(readers) > 1 else None
+        return replies.submit(reader, _fetch, *job[:3]) if len(readers) > 1 else None
 
     ranges = iter(ranges)
     next_job = next(ranges, None)
     free, pending = deque(readers), deque()
     deadline = monotonic() + client.timeout
-    while next_job or pending:
-        while next_job and free and client.take(transient):
-            reader = free.popleft()
-            future = submit(reader, next_job)
-            pending.append((reader, next_job, future, monotonic() + client.timeout))
-            next_job = next(ranges, None)
-        if not pending:
-            client.wait(deadline)
-            continue
-        reader, (name, begin, end, last), future, until = pending.popleft()
-        if future is None:
-            packet, dropped = reader.read(name, begin, end)
-        else:
-            pid, (packet, dropped) = future.result(timeout=max(0, until - monotonic()))
-            client.worker_ready(pid)
-        through = _through(packet, width, end)
-        yield name, packet, dropped, through, last and through == end
-        del packet, future
-        deadline = monotonic() + client.timeout
-        if through < end:
-            # Keep the existing reservation and the original iterator.
-            job = name, through + 1, end, last
-            pending.appendleft((reader, job, submit(reader, job), deadline))
-        else:
-            client.release(transient)
-            free.append(reader)
+    try:
+        while next_job or pending:
+            while next_job and free and client.take(transient):
+                reader = free.popleft()
+                future = submit(reader, next_job)
+                pending.append((reader, next_job, future))
+                next_job = next(ranges, None)
+            if not pending:
+                client.wait_for_slot(deadline)
+                continue
+            client.clear_request()
+            reader, (name, begin, end, last), future = pending[0]
+            if future is None:
+                packets = reader.batch(name, begin, end)
+            else:
+                pid, packets = replies.result(future)
+                client.worker_ready(pid)
+            for packet, dropped, through in packets:
+                yield name, packet, dropped, through, last and through == end
+            del packet, packets, future
+            deadline = monotonic() + client.timeout
+            if through < end:
+                # Keep the existing reservation and the original iterator.
+                job = name, through + 1, end, last
+                client.progress()
+                pending[0] = reader, job, submit(reader, job)
+            else:
+                pending.popleft()
+                client.release(transient)
+                free.append(reader)
+    except BaseException as error:
+        client.clear_request()
+        replies.drain((future for _, _, future in pending if future is not None), error)
+        held = len(readers) - len(free)
+        if held:
+            client.release(held * transient, slots=held)
+        raise
 
 
 def _deliver(source, ranges, width, client, transient, writers, previous, genetic_map,
@@ -179,13 +245,11 @@ def _product_order(products, *, weights=None, lengths=None, saved=None):
     w = weights or {}
     ln = lengths or {}
     done = saved or set()
-    return tuple(sorted(
-        products,
-        key=lambda name: (name in done, -w.get(name, 0), -ln.get(name, 0)),
-    ))
+    return largest_first(products, lambda name: name not in done,
+                         lambda name: w.get(name, 0), lambda name: ln.get(name, 0))
 
 
-def _groups(products, lanes, samples, client, transient, *, weights=None, lengths=None, saved=None):
+def _groups(products, lanes, samples, client, reader_plan, *, weights=None, lengths=None, saved=None):
     """Limit open indexes and skip live writers without blocking other work."""
     with client.setup():
         scratch = publication_bytes(samples)
@@ -195,24 +259,31 @@ def _groups(products, lanes, samples, client, transient, *, weights=None, length
     # new preflight. Never read a growing index under a stale reservation.
     deadline = monotonic() + client.timeout
     remaining = deque(_product_order(products, weights=weights, lengths=lengths, saved=saved))
-    width = parked = 0
+    stamps = {}
     while remaining:
-        if not parked:
-            per_file = scratch + largest
-            available = client.limit - client.held - transient
-            if per_file > available:
-                raise MemoryError(f"need {per_file + transient} bytes for writer, index and one packet")
-            width = min(lanes, len(remaining), available // per_file)
-            while not client.reserve(per_file * width, transient):
-                if width > 1:
-                    width //= 2
-                else:
-                    client.wait(deadline)
-            parked = per_file * width
+        # Reader setup can enlarge its packet. Re-price every new group
+        # after opening those readers or seeing a larger checkpoint index.
+        minimum, requested, price = reader_plan()
+        per_file = scratch + largest
+        room = client.limit - client.held
+        if per_file + minimum > room:
+            raise MemoryError(f"need {per_file + minimum} bytes for writer, index and one packet")
+        # A single writer can already take a whole team of independent
+        # ranges. Leave room for those lanes before opening more files.
+        lanes_ready = min(requested, (room - per_file) // price)
+        target = lanes_ready * price if lanes_ready > 1 else minimum
+        width = min(lanes, len(remaining), (room - target) // per_file)
+        while not client.reserve(per_file * width, minimum):
+            if width > 1:
+                width //= 2
+            else:
+                client.wait_for_slot(deadline)
         writers = {}
         grew = False
         with ExitStack() as stack:
-            with client.setup(), client.file_capacity(writer=True) as free:
+            stack.callback(client.retired, per_file * width)
+            stack.callback(writers.clear)
+            with client.setup(), client.file_capacity(writers=writers) as free:
                 for _ in range(len(remaining)):
                     if len(writers) == min(width, free):
                         break
@@ -222,6 +293,12 @@ def _groups(products, lanes, samples, client, transient, *, weights=None, length
                         writers[name] = stack.enter_context(
                             observation_writer(path, identity, index_bytes=largest))
                     except BlockingIOError:
+                        # The observation file is itself the writer's
+                        # lock. Committed packets renew the peer wait.
+                        stamp = os.stat(path).st_mtime_ns
+                        if stamp != stamps.get(name):
+                            stamps[name] = stamp
+                            deadline = monotonic() + client.timeout
                         remaining.append(name)
                     except MemoryError:
                         current = estimated_index_bytes(path)
@@ -236,11 +313,7 @@ def _groups(products, lanes, samples, client, transient, *, weights=None, length
             elif monotonic() >= deadline:
                 raise TimeoutError(f"waiting for observation publishers on {list(remaining)}")
             elif not grew:
-                sleep(.05)
-        writers.clear()
-        if grew:
-            client.retired(parked)
-            parked = 0
+                sleep(min(.05, client.timeout/4))
 
 
 def _packet(samples, mib):
@@ -256,33 +329,33 @@ def first_reader_bytes(products, samples):
     return publication_bytes(samples) + index + _packet(samples, 4)[1]
 
 
-def _readers(stack, client, path, genetic_map, lengths, samples, width, transient, size):
+def _buffered(genetic_map, lengths, samples):
+    """Price one pinned cursor together with its complete in-flight reply."""
+    worker = (192 << 20) + 2 * genetic_map.storage_bytes + 512 * (len(samples) + len(lengths))
+    width, cost = _packet(samples, 8)
+    ahead = width * (8 * len(samples) + 64)
+    # The same extra packet can be in the worker, pipe and parent.
+    return worker, width, ahead, cost + 3 * ahead
+
+
+def _readers(stack, client, path, genetic_map, width, transient, requested, buffered):
     with client.setup():
         tasks = variant_tasks(path, mapped=bool(genetic_map._curves))
     report = prepare(tasks, client.node, memory_bytes=client.limit, timeout_s=client.timeout)
-    with client.setup():
-        maps = genetic_map.storage_bytes
-        worker = (192 << 20) + 2 * maps + 512 * (len(samples) + len(lengths))
-    # A 269k-site, 224-sample scan occupied 1.26 of four threads versus
-    # 3.35 processes. A cold process team cost about one second.
-    active = min(client.maximum, size // _READER_BYTES, (client.limit - client.held) // (worker + transient))
-    # Each pinned executor opens three pipes and subsequently retains
-    # two more handles for its child. Allow another two for the first
-    # forkserver and tracker so the next writer group can still open.
+    worker, wide, ahead, cost = buffered
+    # Do not park idle interpreters at the expense of their packets.
+    # Every reader may own a continuation at the same time.
+    active = min(client.maximum, requested, (client.limit - client.held) // (worker + cost))
+    # Eight file descriptors per executor plus forkserver and tracker.
     with client.file_capacity() as free:
-        active = min(8 * active, max(0, free - 2)) // 8
-        # At the same cuts, 8 MiB packets avoided the remaining continuation
-        # waits. Widen only when every reader and its reply fit together.
-        wide, cost = _packet(samples, 8)
-        if active > 1 and wide > width and client.reserve_pool(active, worker, active * cost):
-            width, transient = wide, cost
-        else:
-            while active > 1 and not client.reserve_pool(active, worker, transient):
-                active //= 2
+        active = min(active, max(0, free - 2) // 8)
+        while active > 1 and not client.reserve_pool(active, worker, active * cost):
+            active //= 2
         if active > 1:
+            width, transient = wide, cost
             # Pin each cursor to its own process. Every lane still draws
             # its CPU, interpreter and packet from the one caller budget.
-            args = path, genetic_map, width, os.sched_getaffinity(0), tasks, report["directory"]
+            args = path, genetic_map, width, ahead, os.sched_getaffinity(0), tasks, report["directory"]
             context = mp.get_context("forkserver")
             readers = [ProcessPoolExecutor(1, mp_context=context, initializer=_start, initargs=args)
                        for _ in range(active)]
@@ -309,30 +382,31 @@ def materialize(path, genetic_map, products, lengths, samples, budget, *, progre
     with _workload(budget, budget.cpus, limit, timeout_s) as client, ExitStack() as stack:
         with client.setup():
             _check_end(path)
-            size = path.stat().st_size
             saved = _completed_products(products)
-            # Three cuts per two compressed MiB. Finer cuts reread
-            # prefixes of dense HTS bins. A lone reader and direct
-            # TBI access need only the initial physical endpoints.
-            slots = min(client.maximum, size // _READER_BYTES)
-            parts = max(4, 4 * slots, (3 * size) >> 21)
-            weights, anchors = lengths, {}
-            layout_loaded = False
-            if len(saved) < len(products) and slots > 1 and _csi(path):
-                cuts = min(parts, slots * int(max(lengths.values())).bit_length())
-                weights, anchors = indexed_layout(path, lengths, size, cuts)
-                layout_loaded = True
-            total = max(1, sum(weights.values()))
-            selected = sum(weights.get(name, 0) for name in products)
+            # The map footprint is fixed even on a many-group replay.
+            buffered = _buffered(genetic_map, lengths, samples)
+            plan = None
+            if len(saved) < len(products):
+                plan = _layout(path, lengths, products, client.maximum, width)
 
-        groups = _groups(products, lanes or budget.cpus, samples, client, transient,
-                         weights=weights, lengths=lengths, saved=saved)
+        def reader_plan():
+            if source is not None:
+                return transient, len(source), transient
+            worker, _, _, cost = buffered
+            return transient, min(client.maximum, plan[2]) if plan else 1, worker + cost
+
+        groups = _groups(products, lanes or budget.cpus, samples, client, reader_plan,
+                         weights=plan[0] if plan else None, lengths=lengths, saved=saved)
         with closing(groups):
             for writers in groups:
                 previous, todo = {}, []
-                with client.setup():
+                # Shared ordered verification can use the whole available
+                # grant on the last prefix. No extra slots for fresh files.
+                lanes_needed = client.maximum if any(w.committed for w in writers.values()) else 1
+                with (client.setup(), client.expand(lanes_needed, 2 << 20) as slots,
+                      _team(slots) as distribute):
                     for name, writer in writers.items():
-                        previous[name] = writer.resume()
+                        previous[name] = writer.resume(distribute=distribute)
                         if writer.complete or writer.scanned_bp >= lengths[name]:
                             writer.finish(contig=name, samples=samples)
                             progress(name, writer.sites, True)
@@ -342,17 +416,15 @@ def materialize(path, genetic_map, products, lengths, samples, budget, *, progre
                 if not todo:
                     continue
                 if source is None:
-                    if not layout_loaded and slots > 1 and _csi(path):
+                    if plan is None:
                         with client.setup():
-                            cuts = min(parts, slots * int(max(lengths.values())).bit_length())
-                            weights, anchors = indexed_layout(path, lengths, size, cuts)
-                            total = max(1, sum(weights.values()))
-                            selected = sum(weights.get(name, 0) for name in products)
-                            layout_loaded = True
+                            plan = _layout(path, lengths, products, client.maximum, width)
+                    counts, anchors, requested = plan
                     source, active, width, transient = _readers(
-                        stack, client, path, genetic_map, lengths, samples, width, transient, size * selected // total)
-                todo.sort(key=lambda item: (-weights.get(item[0], 0), -lengths[item[0]]))
-                ranges = _pieces(todo, lengths, weights, total, anchors, parts, active)
+                        stack, client, path, genetic_map, width, transient, requested, buffered)
+                # Already in product priority order. A deferred writer
+                # yields its place to the next available chromosome.
+                ranges = _pieces(todo, lengths, counts, anchors, active)
                 written.update(_deliver(source, ranges, width, client, transient, writers, previous,
                                         genetic_map, samples, progress_minutes * 60, progress))
     return {name: written[name] for name in products if name in written}

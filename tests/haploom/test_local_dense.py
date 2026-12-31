@@ -1,5 +1,6 @@
 """Dense carrier and phase controls for the local row calibration law."""
 
+from scipy.special import logit
 from itertools import product
 
 import numpy as np
@@ -33,8 +34,8 @@ def _dense(i, j, gl, p, keep, groups):
     alt = np.column_stack((p, panel[:, 1:]))
     signs = np.column_stack((keep, np.ones((k, k))))
     labels = np.column_stack((groups, np.broadcast_to(np.arange(k)[:, None], (k, k))))
-    fit = copying(test, panel, np.full(k, 1/k), 0., details=True, probability=alt,
-                  orientation=signs, groups=labels, calibration=True)
+    fit = copying(test, panel, np.full(k, 1/k), 0., details=True, bit_log_odds=logit(alt),
+                  orientation_log_odds=logit(signs), groups=labels, calibration=True)
     return fit.row_log_likelihood[0]
 
 
@@ -101,7 +102,7 @@ def test_complete_conflict_is_neutral_for_a_fair_training_bit():
     logs = _dense(i, j, gl, p, m, np.arange(k))
     # Each focal choice still has a fair nonfocal partner on every edge.
     _check(logs, len(i)*np.log(.5005))
-    null, redraw = _row_models(logs[None], p[:, None], m[:, None])
+    null, redraw = _row_models(logs[None], logit(p[:, None]), logit(m[:, None]))
     _check(null, redraw)
 
 
@@ -114,11 +115,23 @@ def test_deterministic_signs_and_neutral_validation_retain_the_prior():
     _check(_dense(i, j, np.ones((len(i), 3)), p, m, groups), 0.)
     flip = m == 0.
     gl = np.tile([.99, 1., .973], (len(i), 1))
-    old = _row_models(_dense(i, j, gl, p, m, groups)[None], p[:, None], m[:, None])
+    old = _row_models(_dense(i, j, gl, p, m, groups)[None], logit(p[:, None]), logit(m[:, None]))
     p, m = np.where(flip, 1.-p, p), np.where(flip, 1., m)
-    new = _row_models(_dense(i, j, gl, p, m, groups)[None], p[:, None], m[:, None])
+    new = _row_models(_dense(i, j, gl, p, m, groups)[None], logit(p[:, None]), logit(m[:, None]))
     _check(old, new)
     assert len(i)*np.log(.973) <= old[0][0] <= 1.e-8
+
+
+def test_held_carriers_can_overcome_extreme_finite_bit_or_orientation_odds():
+    # One row, with a 1200-nat observation opposing 900 nats of
+    # training evidence. Neither odds ratio fits in ordinary coordinates.
+    cells = np.array([[[[0., -1200.], [0., -1200.]]]])
+    for bit, sign in ((900., np.inf), (np.inf, 900.)):
+        null, fair = _row_models(cells, np.array([[bit]]), np.array([[sign]]))
+        _check(null, [-900.])
+        _check(fair, [-np.log(2.)])
+        recoded = _row_models(cells[..., ::-1], np.array([[-bit]]), np.array([[sign]]))
+        _check(recoded, (null, fair))
 
 
 def test_k30_complete_pair_support_and_structural_zeros():
@@ -131,7 +144,7 @@ def test_k30_complete_pair_support_and_structural_zeros():
     assert np.isneginf(logs[np.arange(k), 0, 1-truth]).all()
     # The chosen bit is shared across all 29 of its carriers. A single
     # fair replacement retains the correct bit with probability one half.
-    null, fair = _row_models(logs[None], truth[:, None], np.ones((k, 1)))
+    null, fair = _row_models(logs[None], logit(truth[:, None]), logit(np.ones((k, 1))))
     _check(null, 0.)
     _check(fair, -np.log(2.))
 

@@ -9,7 +9,7 @@ import pytest
 from haploom.genetic_map import load_map
 from haploom.observations import join_parts, read_inference, write_inference, write_observations, write_part
 from haploom.simulation import Observations
-from haploom.variants import Writer, read_variants
+from haploom.variants import Writer, _label_ids, _SNP_PAIRS, read_variants, write_variants
 
 LIMIT = 2**31 - 1
 SAMPLES = ("z", "a.1", "b")
@@ -42,7 +42,7 @@ def test_sequential_and_csi_access_agree_across_unequal_and_empty_contigs(tmp_pa
         assert record.pos == LIMIT and record.samples["z"]["AD"] == (1, LIMIT)
         assert not list(reader.fetch("empty"))
         (record,) = reader.fetch("z.1", 6, 7)
-        assert record.alleles == ("A", "C") and not record.info and record.id is None
+        assert record.alleles in _SNP_PAIRS and not record.info and record.id is None
         assert record.samples["b"]["AD"] == (0, 8)
     public = list(read_variants(path, genetic_map=load_map(None, fallback_cm_per_mb=2)))
     assert [record.contig for record in public] == ["z.1", "a"]
@@ -51,6 +51,32 @@ def test_sequential_and_csi_access_agree_across_unequal_and_empty_contigs(tmp_pa
         np.testing.assert_array_equal(restored.positions_bp, source.positions_bp)
         np.testing.assert_array_equal(restored.ad, source.ad)
         np.testing.assert_array_equal(restored.ad.sum(axis=0), source.ad.sum(axis=0))
+
+
+def test_synthetic_labels_ignore_depths_and_chromosome_piece_boundaries(tmp_path):
+    from haploom.observations import _append_bodies
+
+    bp = np.arange(1, 1210)
+    lengths = {"grp": len(bp)}
+    whole = _block("grp", bp)
+    bcf, _ = write_observations(tmp_path/"complete.bcf", SAMPLES, lengths, [whole])
+    vcf = tmp_path/"complete.vcf"
+    write_variants(vcf, whole)
+    parts = []
+    for i, start in enumerate(range(0, len(bp), 175)):
+        piece = _block("grp", bp[start:start+175])
+        piece.ad[:] = [1, 4]
+        parts.append(write_part(tmp_path/f"part{i}", SAMPLES, 0, len(bp), piece, first=start))
+    _append_bodies(tmp_path/"body", parts)
+    merged, _ = join_parts(tmp_path/"parts.bcf", SAMPLES, lengths, [tmp_path/"body"])
+
+    def labels(path):
+        with pysam.VariantFile(path) as source:
+            return [r.alleles for r in source]
+
+    expected = labels(bcf)
+    assert set(expected) == set(_SNP_PAIRS)
+    assert expected == labels(vcf) == labels(merged)
 
 
 def test_single_sample_tile_boundary_and_all_empty_header(tmp_path):
@@ -116,7 +142,8 @@ def test_uncompressed_body_matches_htslib_at_each_signed_width(tmp_path, peak):
     writer = Writer.from_string(str(reference), header, mode="wb")
     try:
         writer.write_header()
-        row = writer.variant_from_string("a\t7\t.\tA\tC\t.\tPASS\t.\tAD" + "\t.,." * len(SAMPLES))
+        ref, alt = _SNP_PAIRS[_label_ids("a", 0, 1)[0]]
+        row = writer.variant_from_string(f"a\t7\t.\t{ref}\t{alt}\t.\tPASS\t.\tAD" + "\t.,." * len(SAMPLES))
         row.set_format("AD", counts)
         assert writer.write_record(row) == 0
     finally:
@@ -130,7 +157,7 @@ def test_uncompressed_body_matches_htslib_at_each_signed_width(tmp_path, peak):
     with pysam.VariantFile(path) as source:
         record, = source.fetch("a", 6, 7)
         assert record.rid == 1 and record.pos == record.stop == 7
-        assert record.id is None and record.qual is None and record.alleles == ("A", "C")
+        assert record.id is None and record.qual is None and record.alleles == (ref, alt)
         assert list(record.filter) == ["PASS"] and not record.info and list(record.format) == ["AD"]
         np.testing.assert_array_equal([record.samples[s]["AD"] for s in SAMPLES], counts)
 
