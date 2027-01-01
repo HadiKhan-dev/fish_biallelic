@@ -298,7 +298,7 @@ def _polarity(block, candidate, mass, log_odds, exposed, context, model):
                 expanded[:, j-1] = (more+j-2, j)
             tree = expanded
         gain = _component_gains(anchor, modes, frequency, mass, tree, aliases)[:, :, :k-1]
-        odds = component_odds(h, members, context) - gain.sum(axis=0)
+        odds = component_odds(h, members, context) - np.einsum("n,nlk->lk", block.weights, gain)
         for i in range(len(h)-1):
             rows = members[:, i].T
             score = np.maximum(odds[:, i], 0.)
@@ -481,7 +481,7 @@ def release(block: LocalBlock, search: PanelSearch, mass, *, context=None, unori
     groups, size, unmatched = _classes(ties)
     shape = size, length
     lower, upper = np.full(shape, np.inf), np.full(shape, -np.inf)
-    votes, carrier_mass = np.full(shape, n, np.int32), np.full(shape, float(n))
+    votes, carrier_mass = np.full(shape, float(n)), np.full(shape, float(n))
     minimum, maximum = np.ones(shape, np.int8), np.zeros(shape, np.int8)
     unseen, witness = np.zeros(shape, bool), np.ones(shape, bool)
     orientation = np.full(shape, np.inf)
@@ -512,9 +512,10 @@ def release(block: LocalBlock, search: PanelSearch, mass, *, context=None, unori
         # frequency as a witness can release an allele on nearly flat AD.
         bit = fit.bit_odds[:k] + prior_odds(h, context)
         bit[unobserved & ~external] = 0.
-        exposed.append(copy_support(fit.copies[..., -1], block.observed))
+        exposed.append(copy_support(fit.copies[..., -1], block.observed, weights=block.weights))
         u = fit.unknown_probability
         log_odds = np.ascontiguousarray(fit.log_odds[:, :, :k])
+        log_odds *= block.weights[:, None, None]
         del fit  # Release the depth planes before building the phase evidence.
         keep, components = _polarity(block, candidate, mass, log_odds,
                                      np.any(~unobserved | external, axis=0), context, (modes, frequency, aliases))
@@ -558,7 +559,7 @@ def release(block: LocalBlock, search: PanelSearch, mass, *, context=None, unori
     bit = np.where(lower > 0., lower, np.where(upper < 0., upper, 0.))
     bit[~agreement] = 0.
     witness &= agreement
-    supported = (votes >= 2) | (carrier_mass >= 2 - _ROUNDING) | witness
+    supported = (votes >= 2 - _ROUNDING) | (carrier_mass >= 2 - _ROUNDING) | witness
     # Approximate the within-orientation uncertainty by the same bit
     # error on either orientation. A better supported reversal is a
     # challenge to the printed assignment, never a second vote for it.

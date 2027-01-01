@@ -205,8 +205,10 @@ def test_high_depth_fails_before_histogram_under_small_grant_then_resumes(tmp_pa
         out.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\tc\td\n")
         for name in ("x", "y"):
             for i in range(1, 2301):
-                # Every row adds a distinct high-depth folded pair per library.
-                out.write(f"{name}\t{i}\t.\tC\tT\t.\tPASS\t.\tAD" + f"\t{i+50},10"*4 + "\n")
+                # The four library profiles must be distinct. Repeating one
+                # profile now needs only one high-depth histogram.
+                counts = "".join(f"\t{i+50+j},10" for j in range(4))
+                out.write(f"{name}\t{i}\t.\tC\tT\t.\tPASS\t.\tAD{counts}\n")
     config = tmp_path / "input.toml"
     config.write_text('[input]\nkind="vcf"\nvcf="counts.vcf"\n[quality]\nsite_filter="off"\n')
     run = tmp_path / "run"

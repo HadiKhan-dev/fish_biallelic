@@ -225,6 +225,12 @@ def test_selected_sites_gather_from_filtered_checkpoint_matches_whole_tile(tmp_p
     ad = np.empty((n, length, 2), np.int32)
     ad[:4], ad[4:8], ad[8:] = (6, 0), (0, 6), (3, 3)
     ad[:, 1::3] = ad[:, 1::3, ::-1].copy()
+    # Distinct measurements of the same genotypes. Literal repetitions
+    # of three profiles would now supply only three units for site QC.
+    rng = np.random.default_rng(9373)
+    depth = np.maximum(1, rng.poisson(6., ad.shape[:2]))
+    ad[..., 1] = rng.binomial(depth, ad[..., 1]/6.)
+    ad[..., 0] = depth-ad[..., 1]
     ad[:, 7] = (6, 0)
     ad[0], ad[1] = (1, -1), (0, 0)
     samples = tuple(str(i) for i in range(n))

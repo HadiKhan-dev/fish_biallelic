@@ -10,7 +10,8 @@ from dataclasses import dataclass, replace
 import numpy as np
 from scipy.special import expit, logit, logsumexp, xlogy
 
-from .dosages import cohort
+from .dosages import cohort, exclusion_groups
+from .library_overlap import LibraryEvidence
 from .emissions import ReadFit, emissions
 from .observation_law import _integrate, _project, _redraw
 from .read_dependence import ReadDependence
@@ -56,6 +57,7 @@ class _TileReads:
     fit: ReadFit
     clean: np.ndarray
     extra: np.ndarray | None
+    precision: LibraryEvidence | None = None
 
     def compact(self):
         # Each direction table is indexed by omitted genomic window and
@@ -78,7 +80,8 @@ class _TileReads:
         """Keep the calibration inputs only while discovery can resplit the rows."""
         skew = np.empty(self.ad.shape[:2]) if ordered else None
         gl, seen, founder, _, loo, basis = _laws(self.ad, self.fit, self.clean, exclude=True,
-                                                coding=self.coding, skew_out=skew, extra_weight=self.extra)
+                                                coding=self.coding, skew_out=skew, extra_weight=self.extra,
+                                                precision=self.precision)
         return EvidenceTile(self.original, self.ad, seen, gl, founder, loo, self.coding, skew), basis
 
 
@@ -92,6 +95,7 @@ class _MarkerBasis:
     scale: np.ndarray
     clean: np.ndarray
     incidence: float
+    precision: LibraryEvidence | None = None
 
     def comparisons(self, frequencies):
         # One fitted genotype distribution for both marker hypotheses.
@@ -112,7 +116,8 @@ class _MarkerBasis:
         # A held library can use its own counts, but cannot influence
         # the marker response of a training row or another held library.
         votes[:, held] = 0.
-        _integrate(votes, np.empty(0), self.incidence)
+        weight, components = _weights(self.precision, len(self.clean))
+        _integrate(votes, np.empty(0), self.incidence, weight, *exclusion_groups(len(weight), components))
         # After observing this library's counts the uninformative share
         # is e U / ((1-e) M + e U). Keep the sign on the informative part.
         # Only the recipient's prediction uses that library's exclusion.
@@ -128,7 +133,7 @@ class Assessment:
 
     positions_bp, site decisions and export totals use the original axis.
     kept contains increasing zero-based indices into that axis. discovery,
-    depth, observed_samples, information (nats per active sample), frequencies and physical
+    effective depth, observed sample mass, information (nats per active sample), frequencies and physical
     positions selected by kept align with the retained markers. Gaps in
     Morgans and fallback bp have one fewer element. A common allele is
     available only for r5-only strict majorities, with -1 otherwise.
@@ -153,6 +158,8 @@ class Assessment:
     ref_total: np.ndarray
     alt_total: np.ndarray
     source: np.ndarray
+    precision: LibraryEvidence | None = None
+    input_totals: np.ndarray | None = None  # [depth, samples] before measurement weighting
 
     @property
     def clean(self):
@@ -186,7 +193,7 @@ class Assessment:
         ad = reader.read("ad", sites=original)
         coding = self.fit.coding(reader.read("ref", sites=original), reader.read("alt", sites=original),
                                  self.positions_bp[original])
-        return _TileReads(original, ad, coding, self.fit, self.clean, self.sites.weights(original))
+        return _TileReads(original, ad, coding, self.fit, self.clean, self.sites.weights(original), self.precision)
 
     def predict(self, ad, *, coding=None, original=None):
         """Log probabilities of ALT dosage for each individual at supplied sites.
@@ -200,8 +207,9 @@ class Assessment:
         be multiplied to fit a joint genotype or founder configuration.
         """
         weight = self.sites.weights(original) if original is not None else None
-        _, _, _, _, prior, _ = _laws(ad, self.fit, self.clean, exclude=True, coding=coding, extra_weight=weight)
-        conditional, _ = emissions(ad, self.fit, coding=coding, extra_weight=weight)
+        _, _, _, _, prior, _ = _laws(ad, self.fit, self.clean, exclude=True, coding=coding,
+                                    extra_weight=weight, precision=self.precision)
+        conditional, _ = emissions(ad, self.fit, coding=coding, extra_weight=weight, precision=self.precision)
         conditional += np.log(prior)
         return conditional - logsumexp(conditional, axis=2, keepdims=True)
 
@@ -220,7 +228,14 @@ def clean_weights(libraries, samples):
     return np.ones(samples) if libraries is None else libraries.clean_weight
 
 
-def _laws(ad, fit, clean, *, exclude, coding=None, skew_out=None, extra_weight=None, factors=None):
+def _weights(precision, n):
+    if precision is None:
+        return np.ones(n), None
+    return np.require(precision.weight, requirements=("C", "W")), precision.component
+
+
+def _laws(ad, fit, clean, *, exclude, coding=None, skew_out=None, extra_weight=None, factors=None,
+          precision=None):
     # An estimated sign from other libraries is useful for a single-cell
     # prediction. Multiplying those conditional scores reuses the same AD,
     # and an estimated background can contain the omitted row indirectly.
@@ -244,14 +259,16 @@ def _laws(ad, fit, clean, *, exclude, coding=None, skew_out=None, extra_weight=N
                 # Only the clean part carries information about the first copy.
                 skew_out[down] *= np.exp(own[..., 1] - mixed[..., 1])
         founder[down] = mixed - mixed.max(axis=2, keepdims=True)
-    frequencies, loo = cohort(founder, seen, leave_one_out=exclude)
+    weight, components = _weights(precision, len(clean))
+    frequencies, loo = cohort(founder, seen, weight, leave_one_out=exclude, components=components)
     basis = None
     if scale is not None:
         scale[~seen] = 0.
         basis = _MarkerBasis(log_gl, founder, None if skew_out is None else skew_out.copy(),
-                             scale, clean, incidence)
+                             scale, clean, incidence, precision)
         if factors is not None:
-            _integrate(basis.comparisons(frequencies), factors, 0.)
+            _integrate(basis.comparisons(frequencies), factors, 0., weight,
+                       *exclusion_groups(len(weight), components))
         else:
             founder, adjusted = basis.apply(frequencies, loo)
             if skew_out is not None:
@@ -259,7 +276,7 @@ def _laws(ad, fit, clean, *, exclude, coding=None, skew_out=None, extra_weight=N
     return log_gl, seen, founder, frequencies, loo, basis
 
 
-def site_support(ad, fit, clean, active_weight, *, coding=None, extra_weight=None, factors=None):
+def site_support(ad, fit, clean, active_weight, *, coding=None, extra_weight=None, factors=None, precision=None):
     """Return depth, repeatable information, cohort frequencies and coverage.
 
     Draw one active person by clean weight, then two independent dosages
@@ -269,9 +286,11 @@ def site_support(ad, fit, clean, active_weight, *, coding=None, extra_weight=Non
     full genotype entropy. Identical posteriors give zero information.
     """
     gl, seen, _, q, _, _ = _laws(ad, fit, clean, exclude=False, coding=coding,
-                              extra_weight=extra_weight, factors=factors)
-    depth = np.sum(ad, axis=(0, 2), dtype=np.int64, where=seen[:, :, None])
-    w = seen*clean[:, None] / (active_weight or 1.)
+                              extra_weight=extra_weight, factors=factors, precision=precision)
+    weight, _ = _weights(precision, len(clean))
+    coverage = seen*weight[:, None]
+    depth = np.einsum("ij,ijk->j", coverage, ad)
+    w = coverage*clean[:, None] / (active_weight or 1.)
     with np.errstate(under="ignore"):
         np.exp(gl, out=gl)
         gl *= q
@@ -285,7 +304,7 @@ def site_support(ad, fit, clean, active_weight, *, coding=None, extra_weight=Non
         info = xlogy(joint, joint).sum(axis=(1,2)) - 2*xlogy(mean, mean).sum(axis=1)
     # Entropy cancellation near zero has absolute error below this scale.
     info[(info < 1e-12) | (np.count_nonzero(w, axis=0) < 2)] = 0.
-    return depth, info, q, seen.sum(axis=0, dtype=np.int64)
+    return depth, info, q, coverage.sum(axis=0)
 
 
 def discovery_support(depth, information):

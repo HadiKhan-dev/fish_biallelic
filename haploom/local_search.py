@@ -190,7 +190,7 @@ def _propose(block, panel, mass, context, origin):
     """
     k = len(panel)
     scores, end = _endpoint(block, panel, mass)
-    likelihood = math.fsum(scores)
+    likelihood = math.fsum(scores*block.weights)
     w = end + PSEUDOCOUNT
     f = w / w.sum()
     value = likelihood + float(w @ np.log(k*f)) + sum(_priors(panel, context))
@@ -995,7 +995,8 @@ class _CohortPrior:
         active = block.observed.any(axis=1)
         # A completely unobserved block has no informative library.
         peers = bg[active] if active.any() else bg
-        p = (peers[..., 2] + .5*peers[..., 1]).mean(axis=0)
+        w = block.weights[active] if active.any() else block.weights
+        p = np.average(peers[..., 2] + .5*peers[..., 1], weights=w, axis=0)
         eps = np.spacing(.5)
         p = np.clip(p, eps, 1.-eps)
         ref = np.log1p(-p)
@@ -2432,12 +2433,12 @@ def _removal_ceiling(block, panel, mass):
     """
     k, width = panel.shape
     scores, copies = _endpoint(block, panel, mass, ceiling=True)
-    total = 2*len(scores)
+    total = 2*block.weights.sum()
     if not total or not np.isfinite(scores).all() or not np.isfinite(copies).all():
         return math.inf
     unnamed = max(0., total-copies.sum())
     factor = min(1., (unnamed + copies.max()) / total)
-    return (math.fsum(scores) + len(scores)*math.log(factor) - math.log(k*(k+1))
+    return (math.fsum(scores*block.weights) + .5*total*math.log(factor) - math.log(k*(k+1))
             + _ROUNDING*len(scores)*width)
 
 
@@ -2467,7 +2468,7 @@ class _Search:
         self.omitted = {}
         # Every search can compete at K=1, including feedback starting
         # from a larger panel with no local proof of distinctness.
-        self.evaluate((self.contrast.sum(axis=0) > 0)[None], "pooled")
+        self.evaluate(((self.block.weights @ self.contrast) > 0)[None], "pooled")
 
     @cached_property
     def contrast(self):
@@ -2531,7 +2532,7 @@ class _Search:
         for _ in range(_MAX_REFINE):
             panel = candidate.panel
             detail = self.inspect(candidate)
-            odds = detail.log_odds.sum(axis=0).T + prior_odds(panel, self.prior)
+            odds = np.einsum("n,nlk->kl", self.block.weights, detail.log_odds) + prior_odds(panel, self.prior)
             gain = (1 - 2 * panel) * odds
             improve = gain > _ROUNDING
             changed = None
@@ -2680,7 +2681,7 @@ class _Search:
         if len(panel) == 1:
             return
         detail = self.inspect(best)
-        odds = detail.log_odds.sum(axis=0).T
+        odds = np.einsum("n,nlk->kl", self.block.weights, detail.log_odds)
         mosaic, omitted = _pooled_change(panel, detail.copies)
         del detail
         self.omit("tied endpoint changes", omitted)

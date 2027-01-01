@@ -19,6 +19,7 @@ from numba import njit
 from scipy.special import expit, logit
 
 from ._arrays import real_array
+from .dosages import exclusion_groups
 
 UNCALLED = -1
 UNEXPLAINED = -2
@@ -109,11 +110,11 @@ _WEIGHTS = .5*_WEIGHTS
 
 
 @njit
-def _density(a, b, keep, redraw):
+def _density(a, b, keep, redraw, weight):
     """Compensate for long products close to the mode."""
     value = error = 0.
     for i in range(len(a)):
-        term = log(keep*a[i] + redraw*b[i]) - error
+        term = weight[i]*log(keep*a[i] + redraw*b[i]) - error
         updated = value + term
         error = (updated-value) - term
         value = updated
@@ -121,15 +122,15 @@ def _density(a, b, keep, redraw):
 
 
 @njit
-def _limits(a, b):
-    """Bracket all one-library deletions with one concave log likelihood.
+def _limits(a, b, weight, heaviest):
+    """Bracket all measurement-group deletions with one concave log likelihood.
 
     At distance at least d=1/(N+1) from both endpoints, eliminating
-    any one factor can increase the scaled product at most 1/d times.
+    a group of mass h increases the scaled product by at most d**(-h).
     On the omitted tail the remaining product is at most another
     factor exp(1) larger than at the cut, by concavity (or the
     corresponding endpoint product bound). The integral has at least
-    order d times the peak mass. Cutting 32-2 log d nats below a
+    order d times the peak mass. Cutting 32-(h+1) log d nats below a
     lower bound to the peak loses less than 2e-13 relatively.
     """
     left, right = 0., 1.
@@ -142,7 +143,7 @@ def _limits(a, b):
             break
         slope = 0.
         for i in range(len(a)):
-            slope += (b[i]-a[i])/((1.-t)*a[i]+t*b[i])
+            slope += weight[i]*(b[i]-a[i])/((1.-t)*a[i]+t*b[i])
         if slope > 0.:
             if (1.-t)*slope <= 1.:
                 break
@@ -153,7 +154,7 @@ def _limits(a, b):
             right = t
 
     d = 1./(len(a)+1.)
-    floor = _density(a, b, 1.-t, t) - 32. + 2.*log(d)
+    floor = _density(a, b, 1.-t, t, weight) - 32. + (heaviest+1.)*log(d)
     lower, upper = 0., 1.
     for side in range(2):
         outside, inside = float(side), t
@@ -161,7 +162,7 @@ def _limits(a, b):
             u = .5*(outside+inside)
             if not 0. < u < 1.:
                 break
-            if _density(a, b, 1.-u, u) < floor:
+            if _density(a, b, 1.-u, u, weight) < floor:
                 outside = u
             else:
                 inside = u
@@ -177,12 +178,14 @@ def _limits(a, b):
 
 
 @njit(cache=True, nogil=True)
-def _integrate(values, factors, incidence):
+def _integrate(values, factors, incidence, weight, order, cuts):
     """One shared arcsine nuisance fraction per marker when discordant.
 
-    Each entry is log(clean/alternative). With a nonempty factors output
+    Each entry is log(clean/alternative). Raise the complete conditional
+    library term to its precision, after mixing the two count laws.
+    With a nonempty factors output
     integrate the per-marker likelihood against the clean atom. Otherwise
-    overwrite each cell with the mean fraction given every other library.
+    overwrite each cell with the mean fraction outside its measurement group.
 
     Both passes stream the same scaled quadrature. Extra storage is
     linear in libraries per worker, with no node axis per library.
@@ -191,16 +194,24 @@ def _integrate(values, factors, incidence):
     a, b, prefix = np.empty(n), np.empty(n), np.empty(n)
     keep, redraw, mass = np.empty_like(_NODES), np.empty_like(_NODES), np.empty_like(_NODES)
     prior = log(incidence)-log1p(-incidence) if 0. < incidence < 1. else 0.
+    heaviest = 1.
+    for k in range(len(cuts)-1):
+        total = 0.
+        for r in range(cuts[k], cuts[k+1]):
+            total += weight[order[r]]
+        heaviest = max(heaviest, total)
+    exclusive, density = np.empty_like(mass), np.empty_like(mass)
     for s in range(len(values)):
         total = 0.
-        for i in range(n):
+        for r in range(n):
+            i = order[r]
             # Divide each factor by max(x,1). The positive quadrature
             # factors remain finite even if one clean prediction is zero.
-            x = values[s, i]
+            x = values[s, i] if weight[i] else 0.
             a[i], b[i] = exp(min(x, 0.)), exp(min(-x, 0.))
             prefix[i] = total
-            total += min(x, 0.)
-        lo, hi = _limits(a, b)
+            total += weight[i]*min(x, 0.)
+        lo, hi = _limits(a, b, weight, heaviest)
         peak = -np.inf
         for j in range(len(mass)):
             theta = lo + _NODES[j]*(hi-lo)
@@ -210,11 +221,12 @@ def _integrate(values, factors, incidence):
             else:
                 u = 1.-v
             keep[j], redraw[j] = v, u
-            mass[j] = _density(a, b, v, u)
+            mass[j] = _density(a, b, v, u, weight)
             peak = max(peak, mass[j])
         scale = 0.
         for j in range(len(mass)):
-            mass[j] = _WEIGHTS[j]*exp(mass[j]-peak)
+            density[j] = mass[j]-peak
+            mass[j] = _WEIGHTS[j]*exp(density[j])
             scale += mass[j]
         offset = peak + log(2.*(hi-lo)/pi)
         if factors.size:
@@ -224,20 +236,43 @@ def _integrate(values, factors, incidence):
         # Interior nodes have positive denominators. The clean atom
         # uses exclusive sums, including when one term is -infinity.
         suffix = 0.
-        for i in range(n-1, -1, -1):
-            z = first = 0.
-            for j in range(len(mass)):
-                w = mass[j]/(keep[j]*a[i]+redraw[j]*b[i])
-                z += w
-                first += redraw[j]*w
-            odds = log(z) + offset - (prefix[i]+suffix)
-            suffix += min(values[s, i], 0.)
+        for k in range(len(cuts)-2, -1, -1):
+            start, stop = cuts[k], cuts[k+1]
+            i = order[start]
+            z = first = delta = 0.
+            if stop-start == 1:
+                # The single reciprocal always fits at an interior node.
+                for j in range(len(mass)):
+                    factor = keep[j]*a[i]+redraw[j]*b[i]
+                    w = mass[j]/(factor if weight[i] == 1. else factor**weight[i])
+                    z += w
+                    first += redraw[j]*w
+            else:
+                # Remove the entire group from the same node products.
+                # Several reciprocals can overflow, so recenter in logs.
+                delta = -np.inf
+                for j in range(len(mass)):
+                    val = density[j]
+                    for row in range(start, stop):
+                        p = order[row]
+                        val -= weight[p]*log(keep[j]*a[p]+redraw[j]*b[p])
+                    exclusive[j] = val
+                    delta = max(delta, val)
+                for j in range(len(mass)):
+                    w = _WEIGHTS[j]*exp(exclusive[j]-delta)
+                    z += w
+                    first += redraw[j]*w
+            odds = log(z) + offset + delta - (prefix[i]+suffix)
             post = incidence
             if 0. < incidence < 1.:
                 t = odds + prior
                 u = exp(-abs(t))
                 post = (1. if t >= 0. else u)/(1.+u)
-            values[s, i] = post*(first/z)
+            for row in range(start, stop):
+                p = order[row]
+                if weight[p]:
+                    suffix += weight[p]*min(values[s, p], 0.)
+                values[s, p] = post*(first/z)
 
 
 def marker_incidence(factors):
@@ -252,6 +287,8 @@ def marker_incidence(factors):
 def _rates(log_ratio, map_work=map):
     """Consume a site × library working matrix. Return incidence and cell means."""
     rows, n = log_ratio.shape
+    weight = np.ones(n)
+    groups = exclusion_groups(n)
     # Work in marker tiles of roughly 8,192 cells. Keep all libraries
     # for a marker on one worker for both sides of the reduction.
     step = max(1, 8192//max(1, n))
@@ -261,10 +298,10 @@ def _rates(log_ratio, map_work=map):
 
     def estimate(start):
         part = slice(start, start+step)
-        _integrate(log_ratio[part], factors[part], 0.)
+        _integrate(log_ratio[part], factors[part], 0., weight, *groups)
 
     def omit(start):
-        _integrate(log_ratio[start:start+step], empty, incidence)
+        _integrate(log_ratio[start:start+step], empty, incidence, weight, *groups)
 
     for _ in map_work(estimate, starts):
         pass
@@ -358,10 +395,12 @@ def copy_dosage(first, second, background, *, same_row=False):
 
 def starting_copy_mass(samples):
     """Prior mass for one unseen copy among 2N before any block supplies support."""
-    n = index(samples)
-    if n <= 0:
-        raise ValueError("need at least one sample to initialize a copy process")
-    return .5 / n
+    n = float(samples)
+    if not math.isfinite(n) or n <= 0:
+        raise ValueError("need positive sample exposure to initialize a copy process")
+    # A partially observed measurement group need not deliver one full
+    # unit on this block. Keep at least the original single diploid prior.
+    return .5 / max(1., n)
 
 
 @dataclass(frozen=True)
@@ -369,7 +408,7 @@ class CopySupport:
     """Fractional unexplained count among exposed sample-block homologues."""
 
     unexplained: float
-    copies: int
+    copies: float
 
     @property
     def mass(self):
@@ -383,7 +422,7 @@ class CopySupport:
         return cls(math.fsum(b.unexplained for b in blocks), sum(b.copies for b in blocks))
 
 
-def copy_support(unexplained, observed) -> CopySupport:
+def copy_support(unexplained, observed, *, weights=None) -> CopySupport:
     """One block's unexplained counts [N,L] in [0,2] and boolean observation mask.
 
     Each sample with observations contributes two copies in total. Average
@@ -397,7 +436,8 @@ def copy_support(unexplained, observed) -> CopySupport:
     n = seen.sum(axis=1)
     active = n > 0
     count = x.sum(axis=1, where=seen)[active] / n[active]
-    return CopySupport(math.fsum(count), 2 * len(count))
+    weight = np.ones(len(count)) if weights is None else weights[active]
+    return CopySupport(math.fsum(weight*count), 2*math.fsum(weight))
 
 
 def pilot_blocks(midpoints_bp_by_contig, *, budget, minimum=1):
@@ -455,15 +495,16 @@ class PilotScores:
 
     profile: np.ndarray
     slope: np.ndarray
-    observed: int
-    informative: int
+    observed: float
+    informative: float
     known_mass: float
     units: np.ndarray
     unit_mass: float
-    unit_cells: int
+    unit_cells: float
+    weight: np.ndarray
 
 
-def pilot_scores(log_gl, cohort, observed, known, unexplained) -> PilotScores:
+def pilot_scores(log_gl, cohort, observed, known, unexplained, *, weights=None) -> PilotScores:
     """Score a block or sample slice using strict held-out predictions [N,L,3].
 
     known and unexplained are nonnegative *joint* masses by dosage,
@@ -517,6 +558,7 @@ def pilot_scores(log_gl, cohort, observed, known, unexplained) -> PilotScores:
     a[~active], difference[~active] = 1., 0.
     background = np.where(active, right - scale, 0.).sum(axis=1)
     finite = np.isfinite(background)
+    power = np.ones(len(raw)) if weights is None else np.asarray(weights, dtype=float)
     scores = np.empty((len(raw), len(_GRID)))
     slope = np.empty_like(_GRID)
     for i, rate in enumerate(_GRID):
@@ -528,13 +570,14 @@ def pilot_scores(log_gl, cohort, observed, known, unexplained) -> PilotScores:
         scores[:, i] = np.where(informative > 0, np.where(finite, np.logaddexp(delta, 0.), panel), 0.)
         # The score derivative is weighted by the probability that
         # this stretch is represented at the proposed rate.
-        slope[i] = expit(panel - background) @ (difference / values).sum(axis=1)
+        slope[i] = (power*expit(panel - background)) @ (difference / values).sum(axis=1)
     # For one informative cell a two-rate mixture is exactly the
     # one-rate model at its mean, regardless of the two component rates.
     eligible = informative >= 2
-    return PilotScores(scores.sum(axis=0), slope, int(seen.sum()), int(informative.sum()),
+    mass *= power
+    return PilotScores((scores*power[:, None]).sum(0), slope, float(power @ seen.sum(1)), float(power @ informative),
                        math.fsum(mass), scores[eligible], math.fsum(mass[eligible]),
-                       int(informative[eligible].sum()))
+                       float(power[eligible] @ informative[eligible]), power[eligible])
 
 
 @dataclass(frozen=True)
@@ -556,8 +599,8 @@ class OutlierEstimate:
 
     rate: float
     estimated: bool
-    observed: int
-    informative: int
+    observed: float
+    informative: float
     known_mass: float
     grid: tuple[float, ...]
     relative_log_likelihood: tuple[float, ...]
@@ -579,7 +622,7 @@ def _floor(cells):
 
 
 @njit(cache=True, nogil=True)
-def _pair_scores(units, pairs, single):
+def _pair_scores(units, pairs, single, power):
     """Optimize grid-pair shares. Input [rate,unit], scratch linear in units."""
     start = units[single]
     out = np.empty((len(pairs), 2))
@@ -596,9 +639,9 @@ def _pair_scores(units, pairs, single):
             w = math.exp(-abs(delta))
             x[j], y[j] = (w, 1.) if delta > 0. else (1., w)
             diff = y[j] - x[j]
-            shift += max(a[j], b[j]) - start[j]
-            left += diff if diff <= 0. else (diff / w if w else math.inf)
-            right += diff if diff >= 0. else (diff / w if w else -math.inf)
+            shift += power[j]*(max(a[j], b[j]) - start[j])
+            left += power[j]*(diff if diff <= 0. else (diff / w if w else math.inf))
+            right += power[j]*(diff if diff >= 0. else (diff / w if w else -math.inf))
         out[t, 0], out[t, 1] = 0., 0.
         if left <= 0. or right >= 0.:
             continue  # An endpoint cannot improve on the best single rate.
@@ -609,8 +652,8 @@ def _pair_scores(units, pairs, single):
             gradient, information = 0., 0.
             for j in range(len(start)):
                 value = (y[j] - x[j]) / ((1 - share) * x[j] + share * y[j])
-                gradient += value
-                information += value * value
+                gradient += power[j]*value
+                information += power[j]*value*value
             step = gradient / information
             if abs(step) <= 1.e-13 or hi - lo <= 1.e-13:
                 break
@@ -624,7 +667,7 @@ def _pair_scores(units, pairs, single):
             raise ArithmeticError("two-rate share failed to converge")
         score = shift
         for j in range(len(start)):
-            score += math.log((1 - share) * x[j] + share * y[j])
+            score += power[j]*math.log((1 - share) * x[j] + share * y[j])
         out[t, 0], out[t, 1] = score, share
     return out
 
@@ -636,12 +679,13 @@ def _mixture(parts, map_work):
         return None
     units = np.empty((len(_GRID), n))
     np.concatenate([p.units.T for p in parts], axis=1, out=units)
-    single = len(_GRID) - 1 if not np.any(units) else int(units.sum(axis=1).argmax())
+    power = np.concatenate([p.weight for p in parts])
+    single = len(_GRID) - 1 if not np.any(units) else int((units @ power).argmax())
     pairs = np.column_stack(np.triu_indices(len(_GRID), 1))
     scores = np.empty((len(pairs), 2))
 
     def price(i):
-        scores[i:i+1] = _pair_scores(units, pairs[i:i+1], single)
+        scores[i:i+1] = _pair_scores(units, pairs[i:i+1], single, power)
 
     # The unit profiles are shared. A simultaneous pair owns two
     # scratch vectors and a private score, in canonical grid order.

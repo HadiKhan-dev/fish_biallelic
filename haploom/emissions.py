@@ -221,7 +221,8 @@ def _observed(ad):
     return (first >= 0) & (second >= 0) & ((first > 0) | (second > 0))
 
 
-def _emit(ad, models, weights, shared_sign, coding=None, skew_out=None, extra_weight=None, count_scale=None):
+def _emit(ad, models, weights, shared_sign, coding=None, skew_out=None, extra_weight=None, count_scale=None,
+          precision=None):
     seen = _observed(ad)
     # 64-bit arithmetic before summing the counts. When even one component
     # is unavailable the total depth is unknown. Preserve that in the mask.
@@ -246,7 +247,7 @@ def _emit(ad, models, weights, shared_sign, coding=None, skew_out=None, extra_we
             if law.error.shape != (len(ad),):
                 raise ValueError("read fit and AD sample axes differ")
             prior = law.odds(coding, ad.shape[1])
-            h0, folded, common, h2, skew = _sign_laws(r, a, law, shared, prior, contrast, extra)
+            h0, folded, common, h2, skew = _sign_laws(r, a, law, shared, prior, contrast, extra, precision)
             het = common if shared == 1 else folded
             if 0 < shared < 1:
                 het = np.logaddexp(common + np.log(shared), folded + np.log1p(-shared))
@@ -299,7 +300,8 @@ def _fixed(n):
     return ReadLaw("fixed", np.full(n, .02), np.full(n, .5), 0., np.zeros(n))
 
 
-def emissions(ad, fit=None, *, independent=False, coding=None, skew_out=None, extra_weight=None, count_scale=None):
+def emissions(ad, fit=None, *, independent=False, coding=None, skew_out=None, extra_weight=None, count_scale=None,
+              precision=None):
     """Return maximum-zero log GLs and the complete positive-depth mask.
 
     Pass a ReadFit for the same ordered samples. Omit it for the fixed
@@ -324,7 +326,7 @@ def emissions(ad, fit=None, *, independent=False, coding=None, skew_out=None, ex
         return _emit(ad, (_fixed(len(ad)),), (1.,), (0.,), skew_out=skew_out,
                      extra_weight=extra_weight, count_scale=count_scale)
     shared = np.zeros_like(fit.shared_sign) if independent else fit.shared_sign
-    return _emit(ad, fit.models, fit.weights, shared, coding, skew_out, extra_weight, count_scale)
+    return _emit(ad, fit.models, fit.weights, shared, coding, skew_out, extra_weight, count_scale, precision)
 
 
 # A row of triangular counts through 32 reads needs 289 int64 counters,
@@ -625,7 +627,31 @@ def _oriented(plus, minus, odds):
     return np.logaddexp(plus - np.logaddexp(0., -odds), minus - np.logaddexp(0., odds))
 
 
-def _sign_laws(r, a, law, shared, prior, contrast, extra=None):
+def _peer_sign(log_ratio, precision):
+    """Weighted sign evidence outside the entire recipient measurement.
+
+    Sum disjoint prefixes and suffixes so a large private term cannot
+    swamp a much smaller contribution after subtraction.
+    """
+    from .dosages import exclusion_groups
+
+    n = len(log_ratio)
+    if not n:
+        return log_ratio
+    labels = None
+    if precision is not None:
+        log_ratio *= precision.weight[:, None]
+        labels = precision.component
+    order, cuts = exclusion_groups(n, labels)
+    totals = np.add.reduceat(log_ratio[order], cuts[:-1], axis=0)
+    other = np.zeros_like(totals)
+    other[1:] = np.cumsum(totals[:-1], axis=0)
+    other[:-1] += np.cumsum(totals[:0:-1], axis=0)[::-1]
+    log_ratio[order] = np.repeat(other, np.diff(cuts), axis=0)
+    return log_ratio
+
+
+def _sign_laws(r, a, law, shared, prior, contrast, extra=None, precision=None):
     """Integrate extra-copy uncertainty before learning orientation from peers."""
     ends = np.arange(1, len(r)+1, dtype=np.int64)*r.shape[1]
     terms = _components(r, a, ends, law.error, law.balance, law.dispersion, False)
@@ -664,12 +690,12 @@ def _sign_laws(r, a, law, shared, prior, contrast, extra=None):
     if not shared:
         return h0, folded, folded, h2, skew
     # Each person supplies sign odds under the fitted nuisance mixture.
-    # Remove the focal person's odds before orienting their observation.
+    # No views of the same reads can vote on their own orientation.
     h = law.heterozygosity[:, None]
     hom = np.logaddexp(h0, h2) - np.log(2.) + np.log1p(-h)
     ln_h = np.log(h)
     log_ratio = np.logaddexp(hom, plus+ln_h) - np.logaddexp(hom, minus+ln_h)
-    other = log_ratio.sum(axis=0) - log_ratio
+    other = _peer_sign(log_ratio, precision)
     return h0, folded, _oriented(plus, minus, prior + other), h2, skew
 
 

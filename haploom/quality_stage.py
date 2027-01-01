@@ -19,7 +19,7 @@ from .resources import NodeBudget, _delegate, _formatters, _Replies, _workers, _
 from .variants import export_counter
 
 _MODULES = ("quality", "quality_stage", "quality_store", "site_quality", "sample_quality",
-            "read_dependence", "emissions", "dosages", "evidence", "variants", "records", "observation_law")
+            "read_dependence", "library_overlap", "emissions", "dosages", "evidence", "variants", "records", "observation_law")
 
 
 def _locations(home, state, name, options, code):

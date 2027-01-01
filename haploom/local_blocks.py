@@ -242,7 +242,7 @@ class Presentation:
         return self.sites(np.where(self.flipped & (a >= 0), 1-a, a))
 
 
-def _net_dosage(gl):
+def _net_dosage(gl, weights):
     """Expected ALT dosage minus one under a uniform dosage prior.
 
     Integer ordering keys make exchanging alleles and reordering samples
@@ -251,7 +251,7 @@ def _net_dosage(gl):
     with np.errstate(under="ignore"):
         ref, het, alt = np.exp(gl).transpose(2, 0, 1)
         lean = (alt-ref) / ((ref+alt)+het)
-    return np.rint(lean/_ROUNDING).astype(np.int64).sum(axis=0)
+    return np.rint(lean*weights[:, None]/_ROUNDING).astype(np.int64).sum(axis=0)
 
 
 def _rank(keys):
@@ -311,7 +311,7 @@ def prepare_block(block: LocalBlock, *, swapped=None):
     gl = np.array(block.log_gl, dtype=float, order="C", copy=True)
     gl[~observed] = 0.
     gl -= np.maximum(np.maximum(gl[..., 0], gl[..., 2]), gl[..., 1])[..., None]
-    net = _net_dosage(gl)
+    net = _net_dosage(gl, block.weights)
     balanced = net == 0
     # At high depth both homozygote probabilities can underflow while their
     # log odds are distinct. Withhold only on symmetry of the likelihoods.
@@ -344,7 +344,10 @@ def prepare_block(block: LocalBlock, *, swapped=None):
             linked = _linked_marks(np.abs(skew) > _ROUNDING, rho)
             unoriented[linked.any(axis=0)] = False
 
-    direction = _direction(block.gaps, observed.sum(axis=0), np.abs(net))
+    if block.precision is not None and block.precision.supported_pairs:
+        roles += (np.broadcast_to(block.weights[:, None], observed.shape),)
+    exposure = np.rint(block.weights/_ROUNDING).astype(np.int64) @ observed
+    direction = _direction(block.gaps, exposure, np.abs(net))
     rows, step = _order(gl, bg, observed, direction, roles)
     sites = np.arange(observed.shape[1])[::step]
     if rho is not None:
@@ -356,6 +359,7 @@ def prepare_block(block: LocalBlock, *, swapped=None):
                     observed=observed[rows, ::step], gaps=np.ascontiguousarray(block.gaps[::step]),
                     heterozygote_skew=None if skew is None else skew[rows, ::step], persistence=rho,
                     depth=None if block.depth is None else block.depth[rows, ::step],
+                    precision=block.precision_for(rows),
                     depth_weight=None if block.depth_weight is None else
                     np.ascontiguousarray(block.depth_weight[rows, ::step]),
                     molecules=None if block.molecules is None else block.molecules.subset(rows, step))

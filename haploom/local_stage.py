@@ -32,7 +32,8 @@ from .resources import NodeBudget, _formatters, _ordered, _workers, _workload
 from .scenario import discovery_morgans, discovery_target
 
 _SCIENCE = ("local", "local_blocks", "local_copy", "local_sweep", "local_search", "local_release",
-            "local_stage", "observation_law", "ancestry", "read_overlap", "read_dependence", "dosages")
+            "local_stage", "observation_law", "ancestry", "read_overlap", "read_dependence", "dosages",
+            "library_overlap")
 _MODULES = _SCIENCE + ("local_store",)
 _REPORT = ("local_store", "quality_report")
 
@@ -487,7 +488,8 @@ class _BlockReads:
         observed = tile.observed & (self.reads.clean[:, None] > 0.)
         room = local.PanelRoom.limits(self.rows)
         block = local.LocalBlock(tile.founder, tile.background, observed, self.gaps, self.map_work,
-                                 room.rows, tile.heterozygote_skew, archive_room=room.archive)
+                                 room.rows, tile.heterozygote_skew, archive_room=room.archive,
+                                 precision=self.reads.precision)
         projected = local._projected(block, cell_depth(tile.ad), self.bp, tile.coding < 0, self.sharing)
         return replace(projected, measurement=basis)
 

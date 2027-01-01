@@ -60,6 +60,10 @@ def test_selected_decisions_reopen_mirror_and_repair_without_ad(tmp_path, monkey
     ad[:, 0] = 0
     ad[:, 1] = [50, 50]
     ad[:3, 2:4] = [0, 100]
+    # Retain the same depth, genotype decisions and ties. Give each
+    # measurement its own profile instead of cloning entire libraries.
+    ad[:2, 4:] = np.array([[49, 51], [51, 49]])[:, None]
+    ad[3:, 4:, 0] = np.array([96, 101, 103])[:, None]
     blocks = [Observations("run", samples, bp, ad), Observations("short", samples, bp[:5], ad[:, :5]),
               Observations("mirror", samples, bp, ad[::-1, :, ::-1]), Observations("omitted", samples, bp, ad)]
     lengths = {b.contig: int(b.positions_bp[-1]) for b in blocks}

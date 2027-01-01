@@ -11,7 +11,7 @@ from itertools import islice
 
 import numpy as np
 
-from . import records
+from . import library_overlap as overlap, records
 from .emissions import fit_read_tiles, sparse_bound, sparse_workspace
 from .evidence import Assessment, clean_weights, discovery_support, export_counts, site_support
 from .read_dependence import _edges, finish_dependence, read_margins, read_moments
@@ -132,7 +132,8 @@ def switches(quality):
 
 def kernel_tasks():
     """One single-threaded kernel per active worker."""
-    return ("read-margins", "read-moments", "neighbor-weights", "dosage-frequencies", "marker-mixture",
+    return ("library-pairs", "library-balance",
+            "read-margins", "read-moments", "neighbor-weights", "dosage-frequencies", "marker-mixture",
             "read-emissions", "read-gradient", "read-index", "read-predict", "sample-em")
 
 
@@ -323,7 +324,7 @@ def _sign_windows(length, span):
 def resident(samples, length, span):
     """Charge the saved summaries and assay metadata, excluding fit workspace."""
     # Eight laws × six signed pairs, plus the physical window index.
-    return 208 * length + 512 * _sign_windows(length, span) + samples * (8192 + 512 * len(_edges(span)))
+    return 224 * length + 512 * _sign_windows(length, span) + samples * (8192 + 512 * len(_edges(span)))
 
 
 def workspace(samples, length, span, room, options, deep_cells):
@@ -332,7 +333,7 @@ def workspace(samples, length, span, room, options, deep_cells):
     if options is None:
         return retained, (2 << 20) + 384 * samples * min(1, length), 0
     # Row moments, deleted estimates and the dense read histogram.
-    retained += 192 * length + samples * (24576 + 1088 * len(_edges(span)))
+    retained += 192 * length + samples * (24576 + 1088 * len(_edges(span)) + 8*min(length, overlap._PROBES))
     room -= retained
     sample = options["sample_filter"] and options["site_filter"] and length >= _CALIBRATION_SITES
     width = _width(samples, room)
@@ -342,7 +343,7 @@ def workspace(samples, length, span, room, options, deep_cells):
     # distinct pairs after filtering, so this is an admission bound.
     peak = ((2 << 20) + sparse_bound(deep_cells) + 384 * samples
             + _SIGN_SCRATCH * _sign_windows(length, span)) if options["read_calibration"] else 0
-    return retained, max(marker, row), peak
+    return retained, max(marker, row, _precision_space(samples, length)), peak
 
 
 def _gaps(reader, kept):
@@ -375,13 +376,113 @@ def _export(site, bp, reader, clean, tiles, count, client):
     return export_counts(site, bp, totals)
 
 
+class _Distinct:
+    """View the same checkpoint on one row per complete AD profile."""
+
+    def __init__(self, reader, rows):
+        self.reader = reader
+        self.rows = rows
+        self.samples = tuple(reader.samples[i] for i in rows)
+        self.contig = reader.contig
+        self.input_id = reader.input_id
+
+    def read(self, field, *, samples=None, sites=None):
+        if field != "ad":
+            return self.reader.read(field, sites=sites)
+        rows = self.rows if samples is None else self.rows[samples]
+        return self.reader.read(field, samples=rows, sites=sites)
+
+
+def _profiles(reader, bp, pool, client):
+    """Disperse the depth probe. Verify any possible aliases column by column."""
+    n = len(reader.samples)
+    indices = overlap.anchors(len(bp))
+    tiles, _, width = _work(reader, bp, pool, client)
+    ad = np.empty((n, len(indices), 2), np.int32)
+
+    def fill(span, counts):
+        ad[:, span] = counts
+
+    for _ in tiles(fill, indices):
+        pass
+
+    def remaining():
+        if len(indices) < len(bp):
+            for part in _slices(len(bp), width):
+                yield lambda group: reader.read("ad", samples=group, sites=part)
+                client.progress()
+
+    # A read tile and the dictionary of exact byte rows may coexist.
+    with client.setup(workspace=(2 << 20) + n*(1024+24*len(indices))):
+        source = overlap.representatives(ad, remaining())
+        rows = np.unique(source)
+        if len(rows) < n:
+            reader, ad = _Distinct(reader, rows), ad[rows]
+        return reader, source, ad, bp[indices]
+
+
+def _precision_space(samples, length):
+    # Only depth-supported pairs survive. Bound the adversarial dense
+    # graph while the per-row arrays and concatenated graph coexist.
+    width = min(length, overlap._PROBES)
+    return (2 << 20) + 32*samples*(samples-1) + samples*(1024+48*width)
+
+
+def _precision(probe, positions, sharing, pool, client):
+    n = len(probe)
+    scratch = _precision_space(n, len(positions))
+    with client.setup(min(client.maximum, max(1, n-1)), workspace=scratch,
+                      extra_slot_bytes=64*n) as slots:
+        def distribute(fn, items):
+            # Bound unconsumed row envelopes. Start the largest
+            # remaining row first to reduce waits on the triangle.
+            for start in range(0, len(items), 4*slots):
+                wave = items[start:start+4*slots]
+                yield from _map_bounded(pool, fn, wave, slots, client)
+        return overlap.measure(probe, positions, sharing, distribute)
+
+
+def _restore(assessment, reader, source):
+    """Return per-library products on their input IDs after one shared fit."""
+    if len(assessment.samples) == len(source):
+        return assessment
+    chosen = np.unique(source)
+    index = np.searchsorted(chosen, source)
+    libraries, sharing, fit = assessment.libraries, assessment.sharing, assessment.fit
+    if sharing is not None:
+        # The lag grid and the two pooled arrays have no sample axis.
+        sharing = replace(sharing, **{k: v[index] for k, v in vars(sharing).items()
+                                      if k not in ("upper_bp", "pooled", "pooled_se")})
+    if libraries is not None:
+        reports = []
+        for i, old in enumerate(index):
+            row = libraries.libraries[old]
+            segments = tuple(replace(s, sample=i, partner=None if s.partner is None else int(chosen[s.partner]))
+                             for s in row.segments)
+            reports.append(replace(row, row=i, segments=segments))
+        libraries = replace(libraries, libraries=tuple(reports), clean_weight=libraries.clean_weight[index],
+                            flagged=libraries.flagged[index], segments=tuple(s for r in reports for s in r.segments))
+    models = tuple(replace(m, error=m.error[index], balance=m.balance[index],
+                           heterozygosity=m.heterozygosity[index]) for m in fit.models)
+    details = fit.diagnostics.copy()
+    details["covered_samples"] = np.asarray(details["covered_samples"])[index].tolist()
+    if "untrained" in details:
+        details["untrained"] = np.flatnonzero(np.isin(index, details["untrained"])).tolist()
+    return replace(assessment, samples=reader.samples, fit=replace(fit, models=models, diagnostics=details),
+                   libraries=libraries, sharing=sharing, precision=overlap.expand(assessment.precision, source))
+
+
 def analyze(reader, client, options, count, *, pool=None):
     """Assess one admitted reader. The caller retains its index and result."""
-    n = len(reader.samples)
+    original = reader
     with client.setup():
         bp = reader.read("positions_bp")
+    reader, source, probe, positions = _profiles(reader, bp, pool, client)
+    n = len(reader.samples)
     tiles, rows, width = _work(reader, bp, pool, client)
     site, libraries, sharing, extra = _screen(reader, bp, tiles, rows, options, client)
+    precision = _precision(probe, positions, sharing, pool, client)
+    del probe
     with client.setup():
         clean = clean_weights(libraries, n)
         kept = np.flatnonzero(site.kept)
@@ -430,21 +531,32 @@ def analyze(reader, client, options, count, *, pool=None):
                              fold_bp=fold, span=span, map_fits=map_fits, alleles=bases,
                              map_tiles=map_tiles)
         coding = fit.coding(*bases, selected)
-        active_weight = clean[np.asarray(fit.diagnostics["covered_samples"], bool)].sum()
-        depth = np.empty(len(kept), np.int64)
-        observed_samples = np.empty(len(kept), np.int64)
+        active_weight = (clean*precision.weight)[np.asarray(fit.diagnostics["covered_samples"], bool)].sum()
+        depth = np.empty(len(kept))
+        observed_samples = np.empty(len(kept))
+        input_totals = np.empty((2, len(kept)), np.int64)
+        multiplicity = np.bincount(source, minlength=len(source))[np.unique(source)]
         information = np.empty(len(kept))
         frequencies = np.empty((len(kept), 3))
         factors = np.empty(len(kept)) if options["read_calibration"] else None
 
     def support(span, ad):
-        return site_support(ad, fit, clean, active_weight, coding=coding[span],
+        # Report the physical input and effective evidence separately.
+        # Use integer counts even for unequal precision in discovery.
+        seen = (ad >= 0).all(2)
+        total = np.where(seen, ad.sum(axis=2, dtype=np.int64), 0)
+        input_totals[0, span] = multiplicity @ total
+        input_totals[1, span] = multiplicity @ (total > 0)
+        return site_support(ad, fit, clean, active_weight, coding=coding[span], precision=precision,
                             extra_weight=site.weights(kept[span]),
                             factors=None if factors is None else factors[span])
 
     for where, result in tiles(support, kept):
         depth[where], information[where], frequencies[where], observed_samples[where] = result
-    export = _export(site, bp, reader, clean, tiles, count, client)
+    # Export reports the supplied sample totals, including GT-only calls.
+    raw_tiles = _work(original, bp, pool, client)[0]
+    raw_clean = clean[np.searchsorted(np.unique(source), source)]
+    export = _export(site, bp, original, raw_clean, raw_tiles, count, client)
     with client.setup():
         if factors is not None:
             # The incidence belongs to the complete retained chromosome.
@@ -452,5 +564,7 @@ def analyze(reader, client, options, count, *, pool=None):
             fit = replace(fit, marker_incidence=marker_incidence(factors))
         discovery, information = discovery_support(depth, information)
         gaps, uncovered = _gaps(reader, kept)
-        return Assessment(reader.input_id, reader.contig, reader.samples, bp, site, libraries, sharing, fit, kept,
-                          gaps, uncovered, discovery, depth, observed_samples, information, frequencies, *export)
+        result = Assessment(reader.input_id, reader.contig, reader.samples, bp, site, libraries, sharing, fit, kept,
+                            gaps, uncovered, discovery, depth, observed_samples, information, frequencies, *export,
+                            precision, input_totals)
+        return _restore(result, original, source)

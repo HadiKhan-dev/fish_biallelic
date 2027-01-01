@@ -274,7 +274,7 @@ def _moments(gl, store, lanes, linear):
 
 
 @njit(nogil=True)
-def _details(bits, gl, seen, bg, output, n, t, partners, outside, ends, starts, sums, linear):
+def _details(bits, gl, seen, bg, output, n, t, partners, outside, ends, starts, sums, weight, linear):
     """Integrate the held-out dosage and compare both settings of every bit."""
     linear = literally(linear)
     counts, carriers, missing, odds, known, absent, loss, _, _, _, _, retained, totals, exposure = output
@@ -330,7 +330,7 @@ def _details(bits, gl, seen, bg, output, n, t, partners, outside, ends, starts, 
             if totals.size:
                 # A single fragment can support the same deletion at
                 # several sites. Depth dispersion applies only to yield.
-                term = gain
+                term = weight*gain
                 if exposure.size:
                     term *= exposure[n, t, 0]
                     retained[k+i, n, t] = term
@@ -345,7 +345,7 @@ def _details(bits, gl, seen, bg, output, n, t, partners, outside, ends, starts, 
         if not counts.size:
             # Profile only. The row and site are fixed while library
             # slices accumulate the single-bit evidence independently.
-            totals[n//_LANES, t, k+i] += delta
+            totals[n//_LANES, t, k+i] += weight*delta
             continue
         carrier = _add(partners[i, 7], partners[i, 8], linear)
         probability = min(1., _prob(carrier, total, linear))
@@ -358,12 +358,12 @@ def _details(bits, gl, seen, bg, output, n, t, partners, outside, ends, starts, 
             # Only one sample vector writes to this slab. Keep row
             # support at the time of the marginal, before rounding it.
             row = totals[n//_LANES, t]
-            row[k+i] += delta
-            row[4*k+i] = max(row[4*k+i], abs(delta))
+            row[k+i] += weight*delta
+            row[4*k+i] = max(row[4*k+i], weight*abs(delta))
             if (abs(delta) > VOTE_TOLERANCE and probability > VOTE_TOLERANCE
                     and (delta > 0.) == bits[i]):
-                row[2*k+i] += int(probability > .5 + VOTE_TOLERANCE)
-                row[3*k+i] += probability
+                row[2*k+i] += weight*int(probability > .5 + VOTE_TOLERANCE)
+                row[3*k+i] += weight*probability
 
 
 @njit(inline="always")
@@ -455,7 +455,7 @@ def _exclusive(matrix, group, within, result, scratch, linear):
 
 
 @njit(nogil=True)
-def _row_scores(weights, cavity, gl, prob, group, matrices, work, result, linear):
+def _row_scores(weights, cavity, gl, prob, group, matrices, work, result, precision, linear):
     """One conditional likelihood for each focal row, sign and final bit.
 
     Split the support into pairs outside its group, pairs touching its
@@ -532,14 +532,14 @@ def _row_scores(weights, cavity, gl, prob, group, matrices, work, result, linear
             for bit in range(2):
                 slot = 2*sign+bit
                 value = _add(other, incident[slot, i], linear)
-                result[4*i+slot] += _log(value, linear) - normal
+                result[4*i+slot] += precision*(_log(value, linear) - normal)
 
 
 @njit(nogil=True)
 def _emit_details(packet, linear):
     linear = literally(linear)
     (pairs, pi, bits, emission, table, bg, output, first, lanes, t, store,
-     probability, groups, work, matrices, row_work, aliases) = packet
+     probability, groups, work, matrices, row_work, aliases, precision) = packet
     inspect = output[0].size != 0 or output[12].size != 0
     diagnostic = output[2].size != 0 or probability.size != 0
     data = pairs, pi, bits, emission, lanes, store, inspect, diagnostic, aliases
@@ -559,14 +559,14 @@ def _emit_details(packet, linear):
             _components(weights[b], bits, gl, groups[t], output[9][n, t], work, linear)
         if inspect:
             _details(bits, gl, table[n, t, 8] > 0., bg[n, t], output, n, t,
-                     partners[:, :, b], outside[:, b], ends[:, b], starts[:, b], sums[:, b], linear)
+                     partners[:, :, b], outside[:, b], ends[:, b], starts[:, b], sums[:, b], precision[n], linear)
         cavity = sums[1, b]
         if output[7].size:
             _predict(weights[b], cavity, probability[t], groups[t], bg[n, t],
                      output[7][n, t], output[8][n, t], linear)
         if output[10].size and table[n, t, 8]:
             _row_scores(weights[b], cavity, gl, probability[t], groups[t], matrices, row_work,
-                        output[10][n//_LANES, t], linear)
+                        output[10][n//_LANES, t], precision[n], linear)
 
 
 # The batch caller owns the compiled cache for all literal combinations.
@@ -760,9 +760,9 @@ def _sweep(data, forward, linear, record, ordered, context):
 
         if context is not None:
             (table, bg, output, start, lanes, packed, probability, groups,
-             work, matrices, row_work, aliases) = context
+             work, matrices, row_work, aliases, precision) = context
             packet = (cavity, pi, rows[t], gl[t], table, bg, output, start, lanes,
-                      t, packed, probability, groups, work, matrices, row_work, aliases)
+                      t, packed, probability, groups, work, matrices, row_work, aliases, precision)
             _emit_details(packet, linear)
 
     if forward and not record and not tally:
@@ -780,7 +780,7 @@ def _sweep(data, forward, linear, record, ordered, context):
 def _copy_batch(rows, prepared, prior, first, stop, scores, draws, output,
                 probability, groups, endpoint, memo, aliases):
     """One sample vector using one ordered recurrence in either numeric range."""
-    table, bg, edges, single, base, ordered, active, room = prepared
+    table, bg, edges, single, (base, precision), ordered, active, room = prepared
     g = first // _LANES
     length, s = rows.shape
     details = output[0].size > 0 or output[12].size > 0 or output[9].size > 0 or probability.size > 0
@@ -832,7 +832,7 @@ def _copy_batch(rows, prepared, prior, first, stop, scores, draws, output,
         matrices = np.empty((3, width, width))
         row_work = np.empty((11, width))
         context = (table, bg, output, first, stop-first, packed, probability, groups,
-                   work, matrices, row_work, aliases)
+                   work, matrices, row_work, aliases, precision)
         if linear:
             _pass(data, True, True, True, None)
             _pass(data, False, True, True, context)
@@ -852,4 +852,4 @@ def _copy_batch(rows, prepared, prior, first, stop, scores, draws, output,
         scores[n] = evidence[b]
         if draws.size:
             for i in range(s-1):
-                draws[n, i] = result[i, b] if active[n] else 0.
+                draws[n, i] = precision[n]*result[i, b] if active[n] else 0.

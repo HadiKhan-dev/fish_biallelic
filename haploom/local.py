@@ -29,6 +29,7 @@ from .scenario import DEFAULT_DISCOVERY_CM, discovery_morgans
 
 if TYPE_CHECKING:
     from .evidence import _MarkerBasis
+    from .library_overlap import LibraryEvidence
     from .local_release import Calibration, LocalRelease
 
 
@@ -89,6 +90,15 @@ class LocalBlock:
     archive_room: int | None = None             # independent retained array capacity
     depth_weight: np.ndarray | None = None       # effective observations per depth measurement
     molecules: _Molecules | None = None
+    precision: LibraryEvidence | None = None
+
+    @cached_property
+    def weights(self):
+        """Outer composite likelihood powers. Cell probabilities stay intact."""
+        return np.ones(len(self.observed)) if self.precision is None else self.precision.weight
+
+    def precision_for(self, rows):
+        return None if self.precision is None else self.precision.subset(rows)
 
     @cached_property
     def loss_geometry(self):
@@ -124,6 +134,7 @@ class LocalBlock:
         valid = _measured(d, self.observed)
         counts = np.ascontiguousarray(np.where(valid, d, 0.), dtype=float)
         expected = np.empty_like(counts)
+        counts *= self.weights[:, None]
         np.multiply(valid, counts.sum(axis=0), out=expected)
         if self.depth_weight is not None:
             counts *= self.depth_weight
@@ -226,7 +237,7 @@ class LocalResult:
 class ContigPanels:
     blocks: tuple[LocalResult, ...]
     unknown: float
-    exposure: int
+    exposure: float
     mass: float
     calibration: Calibration
 
@@ -241,17 +252,19 @@ def kernel_tasks():
     )
 
 
-def _holdout(depth, observed):
-    """A sample split conditional on coverage, independent of labels and allele counts.
+def _holdout(depth, observed, precision=None):
+    """Split by depth profile conditional on the fitted measurement groups.
 
-    Randomize the depth profiles. Keep identical and reflected profiles in
+    Group membership can depend on allele evidence from the chromosome.
+    The holdout is independent of sample labels. Randomize the depth profiles. Keep identical and reflected profiles in
     one group. Choose the nearest nonempty split to the validation target.
     One profile alone cannot support this kind of independent check.
     """
     # Missing calls, zero depth and excluded cells all contribute no GL.
     # Use their mask here so every entry point assigns the same folds.
     depth = np.where(observed, np.asarray(depth, dtype="<i8"), -1)
-    active = np.flatnonzero(observed.any(axis=1))
+    weight = np.ones(len(depth)) if precision is None else precision.weight
+    active = np.flatnonzero(observed.any(axis=1) & (weight > 0.))
     if len(active) < 2:
         return None
 
@@ -260,15 +273,22 @@ def _holdout(depth, observed):
 
     # Digest bytes are compared in big-endian order. Two stable
     # integer passes retain the original order of identical profiles.
-    data = b"".join(key(depth[i]) for i in active)
+    keys = [key(depth[i]) for i in active]
+    if precision is not None and precision.supported_pairs:
+        # Keep both indistinguishable profiles and connected measurements
+        # together. Choose the first digest in a group without ordering IDs.
+        from .library_overlap import fold_keys
+        keys = fold_keys(keys, precision.component[active])
+    data = b"".join(keys)
     tags = np.frombuffer(data, dtype=">u8").reshape(-1, 2).astype(np.uint64)
     order = integer_order(*tags.T)
     ordered = tags[order]
     cuts = 1 + np.flatnonzero(np.any(ordered[:-1] != ordered[1:], axis=1))
     if not len(cuts):
         return None
-    stop = cuts[np.argmin(np.abs(cuts - len(active)*_VALIDATION_SHARE))]
     rows = active[order]
+    total = np.cumsum(weight[rows])
+    stop = cuts[np.argmin(np.abs(total[cuts-1] - total[-1]*_VALIDATION_SHARE))]
     return rows[stop:], rows[:stop]
 
 
@@ -280,7 +300,7 @@ def _libraries(block, rows):
     return replace(block, log_gl=block.log_gl[rows], observed=block.observed[rows],
                    background=np.broadcast_to(block.background, block.log_gl.shape)[rows],
                    heterozygote_skew=take(block.heterozygote_skew), persistence=take(block.persistence),
-                   depth=take(block.depth), depth_weight=take(block.depth_weight),
+                   depth=take(block.depth), depth_weight=take(block.depth_weight), precision=block.precision_for(rows),
                    molecules=None if block.molecules is None else block.molecules.subset(rows))
 
 
@@ -291,14 +311,16 @@ def _split(data):
     samples' leave-one-out laws. Upstream QC axes and read law are fixed.
     """
     raw = data.block
-    rows = _holdout(data.depth, raw.observed)
+    rows = _holdout(data.depth, raw.observed, raw.precision)
     if rows is None:
         return None
     train, test = rows
 
     basis = data.measurement
     prior = raw.log_gl if basis is None else basis.founder
-    full, background = cohort(prior[train], raw.observed[train], leave_one_out=True)
+    labels = None if raw.precision is None else raw.precision.component[train]
+    full, background = cohort(prior[train], raw.observed[train], raw.weights[train],
+                              leave_one_out=True, components=labels)
     if basis is not None:
         # The chromosome incidence and read parameters are fixed QC
         # estimates. Recompute the marker votes on the training fold.
@@ -366,14 +388,15 @@ def _release(block, swapped, outlier, mass, *, starts=(), context=None, initial=
     # A library with no observations contributes probability one for
     # every panel. Exclude it before pricing the absent copy, ordering
     # the evidence and nominating rows. Restore only the public axes.
-    active = block.observed.any(axis=1)
+    precision = block.precision
+    active = block.observed.any(axis=1) & (block.weights > 0.)
     n = int(active.sum())
     if not n:
         return None
     if n < len(active):
         block = _libraries(block, active)
     if mass is None:
-        mass = starting_copy_mass(n)
+        mass = starting_copy_mass(block.weights.sum())
     search, unoriented = _fit_panel(block, swapped, outlier, mass, starts=starts, context=context,
                                     initial=initial, feedback=feedback)
     result = release(_mixed(block, outlier), search, mass, context=context, unoriented=unoriented)
@@ -381,6 +404,9 @@ def _release(block, swapped, outlier, mass, *, starts=(), context=None, initial=
         return result
     slots = np.full(len(active), 2, result.unknown_slots.dtype)
     slots[active] = result.unknown_slots
+    if precision is not None:
+        slots = slots[precision.source]
+        active = active[precision.source]
     return replace(result, has_depth=active, unknown_slots=slots)
 
 
@@ -400,7 +426,7 @@ class _Validation:
 
     @cached_property
     def mass(self):
-        return starting_copy_mass(len(self.split[0].observed))
+        return starting_copy_mass(self.split[0].weights.sum())
 
     @cached_property
     def training(self):
@@ -539,7 +565,7 @@ def _projected(block, depth, bp, swapped, sharing, reach_bp=None):
 
 
 def _inputs(log_gl, background, observed, gaps, discovery, information, depth, bp, swapped,
-            heterozygote_skew=None, sharing=None, reach_bp=None, *, target_cm=DEFAULT_DISCOVERY_CM):
+            heterozygote_skew=None, sharing=None, reach_bp=None, *, target_cm=DEFAULT_DISCOVERY_CM, precision=None):
     """In-memory numerical interface. The managed reader supplies one tile at a time."""
     from .local_blocks import partition, project
 
@@ -549,7 +575,8 @@ def _inputs(log_gl, background, observed, gaps, discovery, information, depth, b
         start, stop = spans[i]
         at, delta = project(gaps, discovery, start, stop)
         skew = None if heterozygote_skew is None else heterozygote_skew[:, at]
-        block = LocalBlock(log_gl[:, at], background[:, at], observed[:, at], delta, heterozygote_skew=skew)
+        block = LocalBlock(log_gl[:, at], background[:, at], observed[:, at], delta,
+                           heterozygote_skew=skew, precision=precision)
         return at, _projected(block, depth[:, at], bp[at], None if swapped is None else swapped[at],
                               sharing, reach_bp)
 
@@ -558,7 +585,7 @@ def _inputs(log_gl, background, observed, gaps, discovery, information, depth, b
 
 def discover(log_gl, background, observed, gaps, discovery, information, *, outlier,
              depth, bp, swapped=None, contexts=None, map_blocks=map, heterozygote_skew=None,
-             sharing=None, target_cm=DEFAULT_DISCOVERY_CM) -> ContigPanels:
+             sharing=None, target_cm=DEFAULT_DISCOVERY_CM, precision=None) -> ContigPanels:
     """Infer one bounded chromosome on fixed upstream evidence, with no truth inputs.
 
     Axes are QC-retained positions. Contexts, if supplied, are external
@@ -568,7 +595,7 @@ def discover(log_gl, background, observed, gaps, discovery, information, *, outl
     The managed runner reads one bounded tile.
     """
     spans, load = _inputs(log_gl, background, observed, gaps, discovery, information, depth, bp, swapped,
-                          heterozygote_skew, sharing, target_cm=target_cm)
+                          heterozygote_skew, sharing, target_cm=target_cm, precision=precision)
 
     return _contig(spans, load, outlier, contexts, map_blocks)
 
@@ -674,7 +701,7 @@ def _strict_fit(fold):
     if prediction is None:
         return None
     test, support, known, absent, _ = prediction
-    return pilot_scores(test.log_gl, test.background, support, known, absent)
+    return pilot_scores(test.log_gl, test.background, support, known, absent, weights=test.weights)
 
 
 def _pilot_selection(midpoints):
@@ -704,10 +731,10 @@ def _single_pilot(spans, bp, contig=""):
 
 def pilot(log_gl, background, observed, gaps, discovery, information, *,
           depth, bp, swapped=None, contig="", reach_bp=None, map_blocks=map,
-          heterozygote_skew=None, sharing=None, target_cm=DEFAULT_DISCOVERY_CM):
+          heterozygote_skew=None, sharing=None, target_cm=DEFAULT_DISCOVERY_CM, precision=None):
     """Use the same contig key and physical read reach as a managed single-contig fit."""
     spans, load = _inputs(log_gl, background, observed, gaps, discovery, information, depth, bp, swapped,
-                          heterozygote_skew, sharing, reach_bp, target_cm=target_cm)
+                          heterozygote_skew, sharing, reach_bp, target_cm=target_cm, precision=precision)
     selected = _single_pilot(spans, bp, contig)
     results = map_blocks(lambda i: _strict_fit(_Validation(load(i)[1])), selected)
     return estimate_outliers(x for x in results if x is not None)

@@ -83,6 +83,102 @@ keeps this choice. To change it, use a new run directory. The direct
 Python functions `haploom.local.pilot` and `haploom.local.discover`
 accept the same `target_cm` keyword.
 
+## Repeated observations across libraries
+
+Names identify input columns. They do not establish independence.
+Haploom looks for identical REF and ALT count profiles across the
+**entire input chromosome**, including the missingness mask. It checks
+every raw marker before representing such a group once in calibration
+and discovery. All original IDs and their read data remain available.
+The first matching index is just an address. Equality within one block
+is insufficient. On short or deterministic inputs, truly independent
+measurements can coincide everywhere. AD alone cannot distinguish that
+case from an exact copy.
+
+### Estimating overlap
+
+Use up to 2,048 evenly spaced markers before site selection. Keep measured
+zero depth and omit incomplete observations. For the common markers of
+two depth profiles x and y with totals n and m, let H be the mean of the
+two within-library collision probabilities. For x, divide the sum of
+x(x−1) by n(n−1). If c draws were shared and the remaining draws were
+independent with common marker probabilities p,
+
+    E[sum(x y) − n m H] = c (1 − sum(p²)).
+
+H estimates the collision probability on the right. Different capture
+distributions shift the numerator downwards. Suppress weak coincidences
+using a working residual-variance deviance and a charge of log(1 + number
+of profile pairs) nats. The measured lag curve reduces the effective
+number of observations in both checks. A short probe has limited power.
+
+Matching depths alone can occur by design. Condition on the two depths
+and pooled ALT count at each marker. At equal allele probabilities,
+the first ALT count has a central hypergeometric distribution. Favor
+small standardized deviations z from its mean using 1/(1 + odds z²/2).
+The odds come from the estimated fraction 2c/(n+m), resolved to one
+pooled read. This form averages an exponential penalty over an
+exponential distribution of precisions.
+
+Restore just enough of the more heavily affected tail to balance the
+first moments removed on the two sides of the mean. Normalize on the
+attainable tables. The resulting distribution has the same mean and its
+ratio to the original is unimodal. Consequently, transferring probability
+from both tails towards the center can only lower the expectation of any
+convex function. Independent binomial observations with unequal allele
+probabilities tilt the original law by an exponential in the first ALT
+count. This exponential is convex, so the mean evidence ratio under
+independence is at most one even when the libraries have different error
+rates. With only one or two possible tables there is no evidence of
+sharing from that marker.
+
+Let E be the combined allele evidence ratio and Aᵢ the total overlap
+proposed by depth alone for library i, divided by its probe depth.
+Limit each overlap by the common REF and ALT counts. Multiply the
+proposal by max(0, 1 − B/E), where B is the largest of 1, Aᵢ/(4δ)
+and Aⱼ/(4δ). The target δ = 0.05 limits **mean weight loss** under
+the independent sampling model. The multiplier is bounded by E/(4B).
+Summing the resulting expected fractions for i gives the bound δ.
+This calculation assumes independent markers, conditional on depths.
+Fitted lag adjustments, selection and unmodelled artefacts make this a
+working bound. It gives no guarantee for a particular pair or library.
+
+### How overlap affects the fit
+
+The diagonal of C contains probe depths d. The off-diagonal terms are
+supported shared counts. Fit weights between zero and one by projected
+iteration on 2 dᵀw − wᵀCw. Scaling the update by the row sums of C
+bounds the curvature because the row-sum diagonal minus C is a graph
+Laplacian. No matrix inverse is needed. An equal-depth group of m
+profiles with common overlap fraction r contributes m/(1+(m−1)r) units.
+A smaller measurement fully contained in another can receive zero.
+The estimated pair matrix need not be positive semidefinite. The
+relative residual checks stationarity. At most 512 iterations are used,
+including for nearly singular arrangements.
+
+The copying model first sums over each library's possible histories.
+The cohort score uses the sum of wᵢ log Lᵢ for these marginal likelihoods.
+The same weights enter frequency updates, dosage frequencies, marker
+votes, depth evidence, carrier support, allele contrasts and calibration.
+Within-library posterior paths retain their original read likelihood.
+Libraries connected by supported overlap stay together in validation
+and leave the dosage background and bias prediction together. Read
+calibration, screening and the overlap estimate are fixed during that
+split. This is a composite likelihood. Separately sequenced libraries
+from one individual can supply new read information. Treating them as
+separate genotype draws can still overstate the biological evidence.
+The measurement groups make no pedigree claim.
+
+In `libraries.tsv`, `profile_index` identifies the representative and
+`measurement_group` identifies the joint exclusion. `evidence_weight`
+divides the profile weight equally among exact copies for display.
+`clean_weight` has a separate role in the informative read-count law.
+In `markers.tsv`, `depth` and `observed_samples` count the original
+observations. `effective_depth` and `effective_samples` give the support
+for inference. The chromosome summary records the number of profiles,
+effective total weight, probe size, credited pairs, iterations and
+residual. Only the per-library results and small summaries persist.
+
 ## How much to trust a marker
 
 A recurrent sequencing error can look like a new founder that differs
@@ -102,17 +198,17 @@ to assess the marker is (1 − w) + w M/U. A missing or excluded library
 supplies a factor of one.
 
 At an affected marker, the chance e of the alternative read process
-has a Beta(½,½) prior. Multiply the library likelihoods conditional
-on e and integrate over that single fraction. Fit the prevalence of
+has a Beta(½,½) prior. Raise each conditional library likelihood to
+its measurement weight, multiply and integrate over that fraction. Fit the prevalence of
 affected markers once per retained chromosome, with a Beta(1,2)
 prior that contributes one clean observation. The prevalence is
 independent of tile boundaries and the discovery target. Related
 libraries and linked markers can make the apparent support stronger
 than the independent likelihood suggests.
 
-Each library uses the predictive mean of e after omitting its own
-direct factor. For the recipient's count likelihood M, use dosage
-frequencies fitted without that recipient. If the predicted fraction
+Each library uses the predictive mean of e after omitting its measurement
+group's direct factors. For the recipient's count likelihood M, use dosage
+frequencies fitted without that group. If the predicted fraction
 is r, the background share is r U / ((1 − r) M + r U). Only the
 remaining share supports a particular read orientation. The relative
 support for candidate sequences changes continuously. With one read
@@ -145,9 +241,9 @@ redraws requires a well specified panel and observation model.
    four per chromosome subject to a 512-block ceiling. Physical block
    midpoints and chromosome names determine which blocks enter.
    Within each selected block, it aims to set aside a fifth of the
-   active samples.
-   Identical or reversed depth profiles stay together. With just one
-   profile there is no independent split.
+   active measurement weight. Identical or reversed depth profiles and
+   overlapping groups stay together. With only one group there is no
+   independent split.
 2. A strict fit on the remaining samples predicts the centre of a
    validation sample's block from its ends and the ends from its centre.
    This fit uses a working redraw rate of one in a million, so
@@ -441,8 +537,8 @@ the count prior is
 1 / (K (K + 1)). Going from nine to ten costs about 0.201 nats for
 the count itself. Specifying the added row usually costs much more.
 
-At each marker take the mean ALT frequency in the background laws of
-libraries with observations on the block. For a row of L alleles let C
+At each marker take the measurement-weighted mean ALT frequency in the
+background laws of libraries with observations on the block. For a row of L alleles let C
 be the product of their frequencies. With unequal founder transmission,
 this estimate can give a genuine rare sequence very little probability.
 Assign the entire row probability (C + 2⁻ᴸ) / 2. This adds at most log(2)

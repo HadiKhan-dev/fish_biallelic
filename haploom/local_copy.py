@@ -221,7 +221,8 @@ def prepare_copying(block):
     prepare.scratch = 192*_LANES*length + (64 << 10)
     for _ in block.map_work(prepare, range(groups)):
         pass
-    return table, bg, edges, packed, base, ordered, active, room
+    precision = np.require(block.weights, dtype=float, requirements=("C", "W"))
+    return table, bg, edges, packed, (base, precision), ordered, active, room
 
 
 def copy_workspace(length, founders):
@@ -332,6 +333,9 @@ def _evaluate(block, panel, mass, frequency, details, fit, bit_log_odds=None, or
     scores, draws = np.empty(n), np.empty((n if diagnostic or endpoint else 0, k))
     none = (np.empty((0, 0, 0)),) * 14
     prepared = block.copying
+    # A library's hypothesis spans the whole block. Weight its marginal
+    # likelihood and its posterior draws, never individual emissions.
+    precision = prepared[4][1]
     # With no redraw opportunity, the two terminal labels count every
     # initial draw exactly, even when the read order changes en route.
     # Only detailed requests need the backward sweep in that case.
@@ -377,7 +381,7 @@ def _evaluate(block, panel, mass, frequency, details, fit, bit_log_odds=None, or
         return weights / weights.sum()
 
     def objective(point):
-        return math.fsum(scores) + PSEUDOCOUNT * float(np.log(point).sum())
+        return math.fsum(precision*scores) + PSEUDOCOUNT * float(np.log(point).sum())
 
     size = 3 if p.size else 0
     component = k-1 if tree is not None else 0
@@ -491,11 +495,11 @@ def _evaluate(block, panel, mass, frequency, details, fit, bit_log_odds=None, or
         if release or not details:
             odds = sums[k:2*k]
         if release:
-            voters = sums[2*k:3*k].astype(np.int32)
+            voters = sums[2*k:3*k]
             support = sums[3*k:]
             peak = outputs[12][:, :, 4*k:].max(0).T
     keep = outputs[11]
-    return Copying(f, math.fsum(scores), scores, expected, iterations, bool(converged),
+    return Copying(f, math.fsum(precision*scores), scores, expected, iterations, bool(converged),
                    *arrays, rows_log, library, pooled, odds, keep[:k] if keep.size else None,
                    keep[k:] if len(keep) > k else None, voters, support, peak)
 

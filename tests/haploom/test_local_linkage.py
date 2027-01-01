@@ -103,7 +103,7 @@ def test_sparse_projection_between_observations_uses_bp_and_unequal_depth():
                                    heterozygote_skew=skew[:, at])
             return tile, None  # Fixed likelihoods, no marker calibration.
 
-        return SimpleNamespace(clean=clean, project=project)
+        return SimpleNamespace(clean=clean, project=project, precision=None)
 
     fit = SimpleNamespace(kept=keep, positions_bp=bp, discovery=discovery, sharing=sharing, _read=read)
     at, managed = local_stage._projection(fit, None, gaps, 0, 5, map, 16)

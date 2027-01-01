@@ -78,7 +78,7 @@ def _local(table, dx, dy):
 
 
 @njit(cache=True, nogil=True)
-def _fit(rows, mass, length, start, table, xscale, yscale, omitted, weight):
+def _fit(rows, mass, length, start, table, xscale, yscale, removed, single, power):
     """Maximize sum w log(L.q) + prior sum log q over an open simplex.
 
     Eliminate the largest coordinate when forming the two-dimensional
@@ -98,7 +98,7 @@ def _fit(rows, mass, length, start, table, xscale, yscale, omitted, weight):
         h00, h11 = h01 + _PRIOR / (u * u), h01 + _PRIOR / (v * v)
         dx, dy = u-start[i], v-start[j]
         near = False
-        if omitted >= 0:
+        if len(removed):
             # Every h is a weighted mean of fractional changes in q.
             # The per-axis extrema can give a tighter bound.
             fraction = max(abs(dx)/start[i], abs(dy)/start[j], abs(dx+dy)/start[k])
@@ -110,10 +110,11 @@ def _fit(rows, mass, length, start, table, xscale, yscale, omitted, weight):
             variance = max(0., diagonal+mixed) + 4.*np.finfo(np.float64).eps*(length+1)*diagonal
             # Cauchy-Schwarz bounds the squared score error by this
             # moment times rho**10. The removed row contributes at
-            # most 1/prior of the regularized curvature. Include the
+            # most its weight/prior of the regularized curvature. Sum
+            # that bound across the deleted measurement group. Include the
             # prior displacement so the series stays local even if
             # the data are nearly flat along this direction.
-            bound = (1.+1./_PRIOR) * (variance + _PRIOR*fraction*fraction)
+            bound = (1.+power/_PRIOR) * (variance + _PRIOR*fraction*fraction)
             near = bound * rho**(2*(_DEGREE-1)) <= (_TOL/4)**2
         if near:
             gx, gy, xx, xy, yy = _local(table, dx, dy)
@@ -122,12 +123,14 @@ def _fit(rows, mass, length, start, table, xscale, yscale, omitted, weight):
             h00 += xx
             h01 += xy
             h11 += yy
-        # For a local expansion only the removed row remains to adjust.
-        for r in range(omitted if near else 0, omitted+1 if near else length):
+        # The local expansion includes all rows. Subtract the omitted
+        # terms exactly. The direct sum already uses their reduced mass.
+        for z in range(len(removed) if near else length):
+            r = removed[z] if near else z
             a, b, c = rows[r, i], rows[r, j], rows[r, k]
             inv = 1. / (a*u + b*v + c*w)
             x, y = (a-c) * inv, (b-c) * inv
-            factor = -weight if near else mass[r] - (weight if r == omitted else 0.)
+            factor = -single[r] if near else mass[r]
             wx, wy = factor * x, factor * y
             g0 += wx
             g1 += wy
@@ -149,7 +152,7 @@ def _fit(rows, mass, length, start, table, xscale, yscale, omitted, weight):
 
 
 @njit(cache=True, nogil=True)
-def _cohort(log_gl, observed, weights, full, omitted):
+def _cohort(log_gl, observed, weights, full, omitted, order, cuts):
     n, sites = observed.shape
     uniform = np.full(3, 1/3)
     rows = np.empty((n, 3))
@@ -157,6 +160,9 @@ def _cohort(log_gl, observed, weights, full, omitted):
     single = np.empty(n)
     group = np.empty(n, np.int64)
     fits = np.empty((n, 3))
+    ready = np.empty(n, np.bool_)
+    copies = np.empty(n, np.int64)
+    deleted = np.empty(n, np.int64)
     table = np.empty((_DEGREE+1, _DEGREE+1))
     for site in range(sites):
         # Exactly equal likelihood ratios with equal weights have one
@@ -180,28 +186,66 @@ def _cohort(log_gl, observed, weights, full, omitted):
                 rows[slot, 1] = math.exp(key[1])
                 rows[slot, 2] = math.exp(key[2])
                 single[slot] = weights[r]
-                mass[slot] = 0.
+                copies[slot] = 0
+                ready[slot] = False
                 length += 1
-            mass[slot] += weights[r]
-        q = _fit(rows, mass, length, uniform, table, 0., 0., -1, 0.)
+            copies[slot] += 1
+            mass[slot] = single[slot]*copies[slot]
+        q = _fit(rows, mass, length, uniform, table, 0., 0., deleted[:0], single, 0.)
         full[site] = q
         if omitted.size:
             sx, sy = _moments(rows, mass, length, q, table)
-            for slot in range(length):
-                fits[slot] = _fit(rows, mass, length, q, table, sx, sy, slot, single[slot])
-            for r in range(n):
-                omitted[r, site] = q if group[r] < 0 else fits[group[r]]
+            # One set of likelihoods, moments and compressed multiplicities
+            # per marker. A group changes only the slots that it occupies.
+            for j in range(len(cuts)-1):
+                a, b = cuts[j], cuts[j+1]
+                count = 0
+                power = 0.
+                for p in range(a, b):
+                    s = group[order[p]]
+                    if s >= 0:
+                        deleted[count] = s
+                        count += 1
+                        power += single[s]
+                if not count:
+                    result = q
+                elif count == 1 and ready[deleted[0]]:
+                    result = fits[deleted[0]]
+                else:
+                    for s in deleted[:count]:
+                        copies[s] -= 1
+                        mass[s] = single[s]*copies[s]
+                    result = _fit(rows, mass, length, q, table, sx, sy, deleted[:count], single, power)
+                    for s in deleted[:count]:
+                        copies[s] += 1
+                        mass[s] = single[s]*copies[s]
+                    if count == 1:
+                        fits[deleted[0]] = result
+                        ready[deleted[0]] = True
+                for p in range(a, b):
+                    omitted[order[p], site] = result
 
 
-def cohort(log_gl, observed, weights=None, *, leave_one_out=False):
+def exclusion_groups(n, components=None):
+    """Sorted measurement units, with consecutive offsets for every deletion."""
+    if components is None or n < 2:
+        return np.arange(n), np.arange(n+1)
+    order = np.argsort(components, kind="stable")
+    group = components[order]
+    cuts = np.r_[0, 1+np.flatnonzero(group[1:] != group[:-1]), n]
+    return order, cuts
+
+
+def cohort(log_gl, observed, weights=None, *, leave_one_out=False, components=None):
     """Return [sites,3] dosage frequencies and optional [samples,sites,3] exclusions.
 
     Inputs are log likelihoods in ALT dosage order 0, 1, 2 (any common
     cell offset), a [samples,sites] observation mask, and optional sample
     weights in [0,1] multiplying each log term. A missing or zero-weight
     sample gets the full law when omitted. With no evidence return the
-    symmetric prior. Fresh arrays are independent of the supplied tile.
-    Solve at most one deletion per distinct observation. Working memory
+    symmetric prior. Grouped observations receive the law fitted without
+    their entire component. Solve one deletion per distinct singleton
+    observation and one per overlapping component. Working memory
     is linear in samples outside the input and requested tile results.
     """
     values = real_array(log_gl, "log likelihoods")
@@ -214,5 +258,6 @@ def cohort(log_gl, observed, weights=None, *, leave_one_out=False):
         raise ValueError("expected one weight in [0,1] per sample")
     full = np.empty((sites, 3))
     omitted = np.empty((n if leave_one_out else 0, sites, 3))
-    _cohort(readonly(values, float), readonly(seen, bool), readonly(w, float), full, omitted)
+    args = readonly(values, float), readonly(seen, bool)
+    _cohort(*args, readonly(w, float), full, omitted, *exclusion_groups(n, components))
     return full, omitted if leave_one_out else None

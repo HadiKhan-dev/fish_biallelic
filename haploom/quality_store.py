@@ -7,6 +7,7 @@ import numpy as np
 
 from .emissions import ReadFit, ReadLaw
 from .evidence import Assessment
+from .library_overlap import LibraryEvidence
 from .read_dependence import ReadDependence
 from .records import read_payload, write_payload
 from .sample_quality import LibraryQuality, PrivateSegment, SampleQuality
@@ -74,6 +75,8 @@ def read_assessment(path, identity, *, threads=1) -> Assessment:
         data["libraries"] = SampleQuality(**sample)
     if data["sharing"] is not None:
         data["sharing"] = ReadDependence(*data["sharing"])
+    if data["precision"] is not None:
+        data["precision"] = LibraryEvidence(*data["precision"])
     fit = _named(ReadFit, data["fit"])
     fit["models"] = tuple(ReadLaw(*law) for law in fit["models"])
     data["fit"] = ReadFit(**fit)

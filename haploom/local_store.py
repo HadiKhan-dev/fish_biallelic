@@ -428,7 +428,7 @@ def _summary(result, counts):
     return dict(blocks=len(result.blocks),
                 retained=result.blocks[-1].stop if result.blocks else 0,
                 projected=sum(len(b.indices) for b in result.blocks),
-                unexplained_copies=float(result.unknown), exposed_copies=int(result.exposure),
+                unexplained_copies=float(result.unknown), exposed_copies=float(result.exposure),
                 unexplained_mass=float(result.mass),
                 calibration=dict(failure_rate=float(calibration.failure_rate),
                                  observed=int(calibration.observed),

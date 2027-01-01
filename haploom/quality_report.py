@@ -129,12 +129,14 @@ def _marker_pages(a):
         raw = slice(start, stop)
         last = int(np.searchsorted(a.kept, stop))
         chosen = slice(kept, last)
+        counts = ((a.depth[chosen], a.observed_samples[chosen]) if a.input_totals is None
+                  else a.input_totals[:, chosen])
         edges = slice(max(0, kept-1), max(0, last-1))
         yield (a.contig, start, kept, discovery, removed,
                (a.positions_bp[raw], a.sites.rule_bits[raw], a.sites.carriers[raw],
                 a.source[raw], a.common[raw], a.ref_total[raw], a.alt_total[raw], a.sites.weights(raw)),
-               (a.kept[chosen], a.discovery[chosen], a.depth[chosen], a.observed_samples[chosen],
-                a.information[chosen], a.frequencies[chosen]),
+               (a.kept[chosen], a.discovery[chosen], *counts, a.information[chosen], a.frequencies[chosen],
+                a.depth[chosen], a.observed_samples[chosen]),
                (a.intervals_morgans[edges], a.fallback_bp[edges]))
         discovery += int(np.count_nonzero(a.discovery[chosen]))
         kept = last
@@ -147,7 +149,7 @@ def _put_markers(stream, page):
     # and formats a NumPy scalar at every column of every marker.
     bp, masks, carriers, sources, common, ref, alt, extra = (
         a.tolist() if a is not None else None for a in raw)
-    kept, use, depths, counts, scores, frequencies = (a.tolist() for a in selected)
+    kept, use, depths, counts, scores, frequencies, reads, power = (a.tolist() for a in selected)
     gaps, uncovered = (a.tolist() for a in distances)
     flags = tuple(",".join(labels) for labels in _FLAGS)
     histogram, totals = Counter(), Counter()
@@ -157,11 +159,12 @@ def _put_markers(stream, page):
         origin = start+i
         mask = int(masks[i])
         histogram[mask] += 1
-        k = d = x = info = depth = observed = gap = fallback = None
+        k = d = x = info = depth = observed = gap = fallback = effective = units = None
         freq = (None, None, None)
         if j < len(kept) and kept[j] == origin:
             k = first+j
             depth, observed, info, freq = depths[j], counts[j], scores[j], frequencies[j]
+            effective, units = reads[j], power[j]
             if k:
                 at = j if first else j-1
                 gap, fallback = gaps[at], uncovered[at]
@@ -178,7 +181,7 @@ def _put_markers(stream, page):
         write((name, origin, pos, k, d, x, mask, flags[mask], removed[mask], _cell(carriers[i]),
                _cell(info), *map(_cell, freq), source, ref[i] if source else None,
                alt[i] if source else None, allele, depth, observed, _cell(gap), fallback,
-               None if extra is None else _cell(extra[i])))
+               None if extra is None else _cell(extra[i]), effective, units))
     return histogram, totals
 
 
@@ -211,6 +214,8 @@ def _libraries(a, reason):
     qc, sharing, clean = a.libraries, a.sharing, a.clean
     details = a.fit.diagnostics
     fitted = details["status"] == "fitted"
+    precision = a.precision
+    weight = precision.allocation if precision is not None else np.ones(len(a.samples))
     # The fit records untrained rows in input order. Walk that sparse list once.
     untrained = iter(details.get("untrained", ()))
     pending = next(untrained, None)
@@ -230,7 +235,10 @@ def _libraries(a, reason):
                  if sharing is not None else ("not_run",) + (None,) * (len(_SHARING) - 1))
         parameters = (v for m in a.fit.models
                       for v in (m.error[i], m.balance[i], m.heterozygosity[i] if fitted else None))
-        yield (i, name, *sample, *curve, i == pending if "untrained" in details else None, *parameters)
+        row = i if precision is None else precision.source[i]
+        group = i if precision is None else precision.component[i]
+        yield (i, name, *sample, *curve, i == pending if "untrained" in details else None, *parameters,
+               int(row), int(group), weight[i])
         if i == pending:
             pending = next(untrained, None)
 
@@ -280,7 +288,8 @@ def _dependence(a):
     # cannot supply an across-sample standard error.
     lower = 1
     for j, upper in enumerate(s.upper_bp):
-        support = sum(map(math.isfinite, s.standard_error[:, j]))
+        unique = slice(None) if a.precision is None else a.precision.source == np.arange(len(a.samples))
+        support = sum(map(math.isfinite, s.standard_error[unique, j]))
         for i, sample in enumerate(a.samples):
             available = math.isfinite(s.standard_error[i, j])
             exposure = s.exposure[i, j]
@@ -320,7 +329,8 @@ def write_tables(directory, assessment, *, distribute=None, progress=None) -> li
     markers = "markers.tsv"
     columns = ("contig original_index position_bp kept_index discovery_index excluded_index rule_bits flags "
                "removed_by expected_carriers information q0 q1 q2 source ref_total alt_total common depth "
-               "observed_samples previous_kept_gap_morgans previous_kept_fallback_bp extra_copy_weight")
+               "observed_samples previous_kept_gap_morgans previous_kept_fallback_bp extra_copy_weight "
+               "effective_depth effective_samples")
     with (root / markers).open("x", encoding="utf-8", newline="") as stream:
         csv.writer(stream, dialect="excel-tab").writerow(columns.split())
         pages = _marker_pages(a)
@@ -336,6 +346,10 @@ def write_tables(directory, assessment, *, distribute=None, progress=None) -> li
     sites, qc, d = a.sites, a.libraries, a.fit.diagnostics
     reason = qc.reason if qc else ("sample filter off" if sites.applied else sites.reason)
     support = "missing partial zero observed fold_bp train held max_training_depth".split()
+    precision = a.precision
+    assay = ((len(a.samples), len(a.samples), 0, 0, 0, 0.) if precision is None else
+             (len(np.unique(precision.source)), precision.weight.sum(), precision.probes, precision.supported_pairs,
+              precision.iterations, precision.residual))
     summary = (len(a.samples), len(a.positions_bp), len(a.kept), np.count_nonzero(a.discovery),
                len(a.positions_bp) - len(a.kept), sites.enabled, sites.applied, sites.reason,
                sites.background_reason, sites.error, *(sites.balance or (None, None)),
@@ -346,7 +360,7 @@ def write_tables(directory, assessment, *, distribute=None, progress=None) -> li
                len(a.sharing.upper_bp) if a.sharing else None,
                totals["AD"], totals["GT"], totals[0], totals[1], totals[-1],
                qc.minor_sites if qc else None, qc.minor_ties if qc else None, sites.carrier_ties,
-               d["status"], d.get("reason"), a.fit.marker_incidence, *(d.get(key) for key in support))
+               d["status"], d.get("reason"), a.fit.marker_incidence, *(d.get(key) for key in support), *assay)
     parameters = " ".join(f"m{i}_{key}" for i in range(len(a.fit.models))
                           for key in ("error", "folded_balance", "heterozygosity"))
     return [
@@ -355,7 +369,8 @@ def write_tables(directory, assessment, *, distribute=None, progress=None) -> li
               "site_error balance_low balance_high classifier_error sample_applied sample_reason assessed flagged segments "
               "lag_bins source_ad source_gt common_ref common_alt common_tie "
               "minor_sites minor_ties r5_ties read_status read_reason marker_incidence "
-              + " ".join(support), (summary,)),
+              + " ".join(support) + " distinct_profiles effective_libraries overlap_probes overlap_pairs "
+              "overlap_iterations overlap_residual", (summary,)),
         markers,
         table("rules.tsv",
               "rule status reason flagged overlap removed_alone observations center scale cut expected_clean "
@@ -363,7 +378,8 @@ def write_tables(directory, assessment, *, distribute=None, progress=None) -> li
         table("libraries.tsv",
               "sample_index sample qc_status reason clean_weight flagged " + " ".join(_QC) +
               " converged amplitude_at_ceiling related_capped divergent_capped " +
-              " ".join("sharing_" + key for key in _SHARING) + " untrained " + parameters, _libraries(a, reason)),
+              " ".join("sharing_" + key for key in _SHARING) + " untrained " + parameters +
+              " profile_index measurement_group evidence_weight", _libraries(a, reason)),
         table("segments.tsv",
               "sample_index sample partner_index partner start_bp end_bp events cells minor_fraction partner_fraction",
               _segments(a)),

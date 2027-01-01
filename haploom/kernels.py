@@ -214,7 +214,7 @@ def _requirements():
         "path-refit": ("path_refit", "_refit", None, (
             cube.copy(readonly=True), cube.copy(readonly=True), cube.copy(readonly=True), flags,
             counts.copy(readonly=True), integer, integer, pair, matrix, matrix, t.boolean[:, ::1], t.boolean[:, ::1])),
-        "marker-mixture": ("observation_law", "_integrate", None, (matrix, vector, real)),
+        "marker-mixture": ("observation_law", "_integrate", None, (matrix, vector, real, vector, ids, ids)),
         "path-forecast": ("path_calibration", "_forecast", None, (
             cube.copy(readonly=True), cube.copy(readonly=True), flags, cube.copy(readonly=True),
             matrix.copy(readonly=True), bp, bp, cube.copy(readonly=True), counts.copy(readonly=True),
@@ -268,6 +268,9 @@ def _requirements():
         "map": ("genetic_map", "_kernel", None, mapping),
         "variants": ("variants", "_normalize", None, (t.int32[:, ::1],)),
         "variants-text": ("variants", "_text_ad", None, (t.uint8[::1].copy(readonly=True), integer, t.int32[:, ::1])),
+        "library-pairs": ("library_overlap", "_partners", None, (
+            integer, depths, matrix.copy(readonly=True), vector, real)),
+        "library-balance": ("library_overlap", "_balance", None, (vector, matrix, vector)),
         "read-margins": ("read_dependence", "_kernels", 0, (depths, keep)),
         "read-moments": ("read_dependence", "_kernels", 1, (
             bp, depths, keep, floats, bp, floats, bp, bp)),
@@ -285,7 +288,8 @@ def _requirements():
         "local-emissions": ("local_copy", "_emissions", None, (
             cube, t.boolean[:, ::1], cube, matrix, cube, t.boolean[::1])),
         "local-copy": ("local_sweep", "_copy_batch", None, (
-            pair, t.Tuple((cube, cube, matrix, real[:, :, :, ::1], vector, t.boolean[::1], t.boolean[::1], vector)),
+            pair, t.Tuple((cube, cube, matrix, real[:, :, :, ::1], t.UniTuple(vector, 2),
+                           t.boolean[::1], t.boolean[::1], vector)),
             vector, integer, integer, vector, matrix, t.UniTuple(cube, 14), matrix, counts, t.boolean,
             t.Tuple((real[:, :, :, ::1], t.int8[::1])), counts)),
         "local-radii": ("local_search", "_radius_bounds", None, (
@@ -313,9 +317,9 @@ def _requirements():
         "local-swap": ("local_search", "_swap_gains", None, (pair, cube, cube, cube, cube, counts)),
         "local-phase": ("local_release", "_phase_tree", None, (
             cube, pair, counts, prefix, present, t.boolean[:, ::1], integer, integer)),
-        "pilot-pairs": ("observation_law", "_pair_scores", None, (matrix, counts, integer)),
+        "pilot-pairs": ("observation_law", "_pair_scores", None, (matrix, counts, integer, vector)),
         "dosage-frequencies": ("dosages", "_cohort", None, (
-            likelihood, flags, vector.copy(readonly=True), matrix, cube)),
+            likelihood, flags, vector.copy(readonly=True), matrix, cube, ids, ids)),
         "observation-report": ("observation_report", "_kernel", None, (
             t.int32[:, :, ::1].copy(readonly=True), integer, counts, counts,
             t.uint8[::1].copy(readonly=True), t.uint8[::1])),
