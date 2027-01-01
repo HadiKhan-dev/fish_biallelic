@@ -290,8 +290,10 @@ def test_partial_copy_disk_and_memory_preflight_and_report_location(tmp_path, mo
     target = tmp_path / "new"
     with monkeypatch.context() as patch:
         patch.setattr(runs.shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
-        with pytest.raises(MemoryError, match="bytes"):
+        import errno
+        with pytest.raises(OSError, match="bytes") as caught:
             runs.copy_run(root, target)
+        assert caught.value.errno == errno.ENOSPC
     assert not target.exists()
     with pytest.raises(MemoryError):
         runs.copy_run(root, target, budget=NodeBudget(1, MIB, resident_bytes=0))

@@ -87,9 +87,10 @@ class _Attempt:
         row = dict(kind=kind, elapsed_seconds=monotonic() - self.start, **fields)
         self.stream.write(json.dumps(row, default=str, allow_nan=False, separators=(",", ":")) + "\n")
 
-    def _sample(self):
-        began = thread_time()
-        children, memory = _tree()
+    def _sample(self, reading=None):
+        if reading is None:
+            reading = thread_time(), _tree()
+        began, (children, memory) = reading
         claims = self.budget.snapshot()
         wall = monotonic() - self.start
         own = process_time() - self.cpu
@@ -154,9 +155,14 @@ class _Attempt:
         delay = _SAMPLE
         try:
             while not self.stop.wait(delay):
+                # Reading a large process tree can be slow. No report
+                # lock or publication stream is needed for that walk.
+                reading = thread_time(), _tree()
                 with self.lock:
+                    if self.stop.is_set():
+                        return
                     # Bound monitoring to about 2% of one CPU on large process trees.
-                    delay = max(_SAMPLE, 49 * self._sample())
+                    delay = max(_SAMPLE, 49 * self._sample(reading))
                     if monotonic() >= heartbeat:
                         self._publish("heartbeat")
                         heartbeat = monotonic() + _HEARTBEAT
@@ -169,14 +175,21 @@ class _Attempt:
         self.stop.set()
         observer.join(timeout=5)
         if observer.is_alive():
-            raise TimeoutError("invocation monitor did not finish")
+            if self.lock.locked():
+                # A writer still using the log cannot be detached safely.
+                raise TimeoutError("invocation log publication did not finish")
+            self.observer_error = TimeoutError("slow monitor, retained the last complete sample")
+        else:
+            try:
+                self._sample()
+            except Exception as error:
+                self.observer_error = error
         if failure is not None:
             self.state = "interrupted" if isinstance(failure, (KeyboardInterrupt, InterruptedError)) else "failed"
             self.summary["error"] = f"{type(failure).__name__}: {failure}"[:1024]
             self.result = {}
         if self.observer_error is not None:
             self.summary["monitor_warning"] = str(self.observer_error)[:1024]
-        self._sample()
         self.summary.update(state=self.state, finished=_utc())
         self._publish("finish", result=self.result)
 

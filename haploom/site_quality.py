@@ -10,10 +10,10 @@ pedigree information. Each scan receives one worker's bounded tile.
 from dataclasses import dataclass, replace
 
 import numpy as np
-from scipy.optimize import brentq
 from scipy.special import betaln, comb, logsumexp, ndtr, ndtri, rel_entr
 
 from .dosages import _TOL, cohort
+from .observation_law import mixture_fraction
 from .emissions import _ERROR_PRIOR, _counts, _observed, cell_log_likelihood
 
 # At 1,000 independent normal variates the relative sampling SD of the
@@ -500,17 +500,9 @@ def _copy_weights(signal, fit):
                  - betaln(.5, .5) - j*np.log(p))
         ratio = logsumexp(terms, axis=1)
         active = logsumexp(terms[:, 1:], axis=1)
-    # Scale the score by the sum of the two likelihoods, so even an
-    # overwhelming tail contributes a bounded contrast before division.
-    contrast = np.tanh(.5*ratio)
-
-    def score(fraction):
-        with np.errstate(divide="ignore"):
-            return (histogram[used]*contrast/(1. + (2*fraction-1.)*contrast)).sum()
-
-    if score(0.) <= 0.:
+    fraction = mixture_fraction(ratio, histogram[used])
+    if fraction <= 0.:
         return None
-    fraction = 1. if score(1.) >= 0. else brentq(score, 0., 1.)
     lookup = np.zeros(len(histogram))
     with np.errstate(divide="ignore", under="ignore"):
         denominator = np.logaddexp(np.log1p(-fraction), np.log(fraction)+ratio)

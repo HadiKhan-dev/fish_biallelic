@@ -650,7 +650,10 @@ allowing any disputed owner to challenge a connection.
 For feedback, the initial chromosome paths predict carriers from outside
 each held block. These predictions and the reads in the block propose
 rows for local selection. Original discovery candidates and the previous
-local leaders also compete. The local search refines the leading proposal
+local leaders also compete. The observation view gives a technical copy
+no additional witness. Local reselection keeps the chromosome's fractional
+library weights. The chromosome-wide model still needs separate validation
+for partially shared measurements. The local search refines the leading proposal
 and tests one generation of additional sequences from unexplained reads.
 These include single rows and pairs missed on both flanks. A new row
 can contribute uncertainty to the chromosome even when none of its sites
@@ -676,9 +679,11 @@ aliases predict an identical dosage distribution, this factor is one,
 even when the reads disagree with the dictionary.
 
 At a site e is zero or has an arcsine distribution on [0,1]. Fit the
-incidence of the latter across the component. Calculate the posterior
-mean u of e leaving out each recipient’s factor at the site. The pilot
-and fitted incidence still depend on that recipient. An uninformative
+incidence of the latter across the chromosome component. Each factor
+is raised to the library’s measurement weight. Calculate the posterior
+mean u of e leaving out the recipient’s entire measurement group at
+the site. The pilot and fitted incidence still depend on that group.
+An uninformative
 library can inherit a nonzero u from other observations. This conditional
 model measures discordance. It cannot identify the cause or distinguish
 a real rare allele absent from the pilot from a disrupted link.
@@ -710,7 +715,8 @@ not select different numbers of fitted classes in this build.
 marker calibration. One allows a single selection followed by calibration.
 The default and automatic settings allow a second selection under the
 fitted law. If neither selection nor the law changes, assembly can finish
-feedback early.
+feedback early. Checkpoint identity uses the effective setting. The linked
+spellings share one key, and automatic feedback binds to two rounds.
 The command-line option `--feedback-rounds` can set the choice on a fresh
 fit. A continuation keeps the committed choice. To change it, copy
 through discovery and start assembly on that copy.
@@ -734,7 +740,7 @@ not yield 76 continuously active cores.
 
 ## Checkpoint and recovery
 
-The [store](../haploom/path_store.py) writes one `HLPTH005` record stream
+The [store](../haploom/path_store.py) writes one `HLPTH006` record stream
 per chromosome under `checkpoints/assembly/<contig key>/assembled`.
 A single writer holds the publication claim. The first commit binds the
 upstream local result, assembly code identity and scientific settings.

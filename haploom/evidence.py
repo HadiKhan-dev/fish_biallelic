@@ -13,7 +13,7 @@ from scipy.special import expit, logit, logsumexp, xlogy
 from .dosages import cohort, exclusion_groups
 from .library_overlap import LibraryEvidence
 from .emissions import ReadFit, emissions
-from .observation_law import _integrate, _project, _redraw
+from .observation_law import _integrate, _project, _redraw, _weights
 from .read_dependence import ReadDependence
 from .sample_quality import SampleQuality
 from .site_quality import SiteQuality
@@ -76,12 +76,12 @@ class _TileReads:
     def emit(self, ordered):
         return self.project(ordered)[0]
 
-    def project(self, ordered):
-        """Keep the calibration inputs only while discovery can resplit the rows."""
+    def project(self, ordered, *, adjust=True):
+        """Apply the optional founder adjustment only for consumers of that view."""
         skew = np.empty(self.ad.shape[:2]) if ordered else None
         gl, seen, founder, _, loo, basis = _laws(self.ad, self.fit, self.clean, exclude=True,
                                                 coding=self.coding, skew_out=skew, extra_weight=self.extra,
-                                                precision=self.precision)
+                                                precision=self.precision, adjust=adjust)
         return EvidenceTile(self.original, self.ad, seen, gl, founder, loo, self.coding, skew), basis
 
 
@@ -187,12 +187,13 @@ class Assessment:
             raise IndexError("invalid retained site indices")
         return self._read(reader, self.kept[at.astype(np.intp, copy=False)]).emit(ordered)
 
-    def _read(self, reader, original):
+    def _read(self, reader, original, *, alleles=None):
         if reader.input_id != self.input_id or reader.contig != self.contig or reader.samples != self.samples:
             raise ValueError("observation source differs from the fitted evidence")
         ad = reader.read("ad", sites=original)
-        coding = self.fit.coding(reader.read("ref", sites=original), reader.read("alt", sites=original),
-                                 self.positions_bp[original])
+        if alleles is None:
+            alleles = reader.read("ref", sites=original), reader.read("alt", sites=original)
+        coding = self.fit.coding(*alleles, self.positions_bp[original])
         return _TileReads(original, ad, coding, self.fit, self.clean, self.sites.weights(original), self.precision)
 
     def predict(self, ad, *, coding=None, original=None):
@@ -208,7 +209,7 @@ class Assessment:
         """
         weight = self.sites.weights(original) if original is not None else None
         _, _, _, _, prior, _ = _laws(ad, self.fit, self.clean, exclude=True, coding=coding,
-                                    extra_weight=weight, precision=self.precision)
+                                    extra_weight=weight, precision=self.precision, adjust=False)
         conditional, _ = emissions(ad, self.fit, coding=coding, extra_weight=weight, precision=self.precision)
         conditional += np.log(prior)
         return conditional - logsumexp(conditional, axis=2, keepdims=True)
@@ -228,19 +229,13 @@ def clean_weights(libraries, samples):
     return np.ones(samples) if libraries is None else libraries.clean_weight
 
 
-def _weights(precision, n):
-    if precision is None:
-        return np.ones(n), None
-    return np.require(precision.weight, requirements=("C", "W")), precision.component
-
-
 def _laws(ad, fit, clean, *, exclude, coding=None, skew_out=None, extra_weight=None, factors=None,
-          precision=None):
+          precision=None, adjust=True):
     # An estimated sign from other libraries is useful for a single-cell
     # prediction. Multiplying those conditional scores reuses the same AD,
     # and an estimated background can contain the omitted row indirectly.
     incidence = fit.marker_incidence if fit is not None else 0.
-    scale = np.empty(ad.shape[:2]) if factors is not None or (exclude and incidence > 0.) else None
+    scale = np.empty(ad.shape[:2]) if factors is not None or (adjust and exclude and incidence > 0.) else None
     log_gl, seen = emissions(ad, fit, independent=True, coding=coding, skew_out=skew_out,
                              extra_weight=extra_weight, count_scale=scale)
     founder = log_gl

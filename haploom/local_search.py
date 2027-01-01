@@ -1248,7 +1248,7 @@ def _children(word, single, double, odds, het, alt, both):
 
 
 def _split_evidence(table):
-    """Every parent sees the same dosage contrasts and balanced double draw."""
+    """Common floored contrasts for nomination, never for the full score."""
     gl = np.maximum(table[..., :7], _FLOOR)
     het = gl[..., 1]-gl[..., 0]
     alt = gl[..., 2]-gl[..., 0]
@@ -1769,7 +1769,7 @@ def _pair_edits(panel, field, interaction):
     return changed
 
 
-def _paired_word(table, leader, mass, prior):
+def _paired_word(evidence, leader, mass, prior):
     """Propose a panel under constant latent pairs, averaged over diplotypes.
 
     For binary u,v the log evidence is g0 + (g1-g0)(u+v)
@@ -1780,10 +1780,7 @@ def _paired_word(table, leader, mass, prior):
     """
     panel = leader.panel.copy()
     k, width = panel.shape
-    gl = np.maximum(table[..., :7], _FLOOR)
-    first = gl[..., 1]-gl[..., 0]
-    bend = gl[..., 2]-gl[..., 1]-first
-    unknown = gl[..., 4]-gl[..., 3]
+    gl, first, _, _, bend, unknown = evidence
     frequency = leader.frequency
     for _ in range(_PROPOSAL_PASSES):
         field = np.ascontiguousarray(prior_odds(panel, prior))
@@ -1800,7 +1797,7 @@ def _paired_word(table, leader, mass, prior):
     return panel
 
 
-def _replacements(table, leader, mass, bank, prior, omit):
+def _replacements(gl, leader, mass, bank, prior, omit):
     """Nominate a previously observed row in the best fully profiled panel.
 
     For this ranking only, integrate a constant copying pair at its
@@ -1818,8 +1815,6 @@ def _replacements(table, leader, mass, bank, prior, omit):
     rows = np.frombuffer(b"".join(keys), dtype=np.int8).reshape(-1, width)
     with np.errstate(divide="ignore"):
         lp = np.log(np.r_[(1.-mass)*leader.frequency, mass])
-    # Only the screening contrasts use the same log floor as EM.
-    gl = np.maximum(table[..., :7], _FLOOR)
     n = len(gl)
     delta, offset = _mate_terms(gl, panel, lp)
 
@@ -1977,7 +1972,7 @@ def _phase_weights(gl, modes, groups, mass, frequency):
 
 
 @njit(cache=True, nogil=True)
-def _phase_tables(gl, weights):
+def _phase_tables(gl, weights, precision):
     """Leave-two-out log sums with the two largest terms isolated.
 
     Each query discards a prefix of the two largest until the
@@ -2010,7 +2005,7 @@ def _phase_tables(gl, weights):
             a, h, b = gl[r, t, 0], gl[r, t, 1], gl[r, t, 2]
             contrast = max(abs(a-h), abs(b-h))
             if contrast > _ROUNDING:
-                contact[t, r] = -math.expm1(-contrast)
+                contact[t, r] = -precision[r]*math.expm1(-contrast)
     return stats, contact
 
 
@@ -2072,7 +2067,7 @@ def _phase_gain(score, expected, frequency):
 
 @njit
 def _phase_support(i, j, sites, children, panel, gl, modes, groups, weights,
-                   margins, correction, frequency):
+                   margins, correction, frequency, precision):
     """Joint constant-pair nominations on the eligible differences only.
 
     Give the focal labels equal starting mass. Update their
@@ -2101,6 +2096,11 @@ def _phase_support(i, j, sites, children, panel, gl, modes, groups, weights,
     live = np.zeros(count+2, np.bool_)
     scale = np.empty(size)
     for n in range(len(gl)):
+        # Apply the measurement weight to each log marginal and
+        # expected count, after summing both copies of that library.
+        w = precision[n]
+        if w <= 0.:
+            continue
         # Unaffected pairs contain neither name or one of each.
         # Keep the mass per partner for the expected copy counts.
         neither = both = double = -np.inf
@@ -2153,16 +2153,16 @@ def _phase_support(i, j, sites, children, panel, gl, modes, groups, weights,
         # Constant contributions cancel from the contrast. They
         # share one expected copy sum across all partitions.
         if not active:
-            flat[count] += math.exp(both-base)
-            flat[count+1] += -math.expm1(neither-base)
+            flat[count] += w*math.exp(both-base)
+            flat[count+1] -= w*math.expm1(neither-base)
             for z in range(count):
                 if groups[z] != i and groups[z] != j and outside[z]+_LOG_TWO >= base+small:
-                    flat[z] += 2.*math.exp(outside[z]-base)
+                    flat[z] += 2.*w*math.exp(outside[z]-base)
             continue
         for p in range(size):
             log_z = value[p]
-            scale[p] = math.exp(base-log_z)
-            score[p] += log_z
+            scale[p] = w*math.exp(base-log_z)
+            score[p] += w*log_z
             # A mixed i+j pair contributes once to each label. The
             # remaining pairs touching either label have one copy
             # each, except for i+i and j+j which have two.
@@ -2171,8 +2171,8 @@ def _phase_support(i, j, sites, children, panel, gl, modes, groups, weights,
             if live[count+1]:
                 touched += math.exp(terms[count+1, p]-log_z)
             own = math.exp(first[p]-log_z)
-            expected[count, p] += shared + own
-            expected[count+1, p] += max(0., touched - own)
+            expected[count, p] += w*(shared + own)
+            expected[count+1, p] += w*max(0., touched - own)
         for z in range(count):
             if groups[z] == i or groups[z] == j:
                 continue
@@ -2183,7 +2183,7 @@ def _phase_support(i, j, sites, children, panel, gl, modes, groups, weights,
                 expected[z, p] += fixed * scale[p]
             if live[z]:
                 for p in range(size):
-                    expected[z, p] += math.exp(terms[z, p]-value[p])
+                    expected[z, p] += w*math.exp(terms[z, p]-value[p])
     for z in range(count+2):
         for p in range(size):
             expected[z, p] += flat[z]
@@ -2206,7 +2206,7 @@ def phase_workspace(samples, width, modes):
 
 @njit(cache=True, nogil=True)
 def _phase_pair(i, j, panel, gl, modes, groups, weights, carriers, dispute, correction, frequency,
-                outside, contact, output):
+                precision, outside, contact, output):
     """A single pair owns every cut and tree index in its output slice."""
     labels, counts, cuts, parents = output
     sites = np.flatnonzero((panel[i] != panel[j]) & ~(dispute[i] | dispute[j]))
@@ -2216,7 +2216,7 @@ def _phase_pair(i, j, panel, gl, modes, groups, weights, carriers, dispute, corr
     threshold = math.log((1.-WITHHOLD)/WITHHOLD) - _ROUNDING
     children = _contact_tree(contact, carriers[:, i] - carriers[:, j], sites)
     support, physical = _phase_support(
-        i, j, sites, children, panel, gl, modes, groups, weights, outside, correction, frequency)
+        i, j, sites, children, panel, gl, modes, groups, weights, outside, correction, frequency, precision)
     for p in range(m-1):
         cuts[i, j, sites[p]] = physical[p] < threshold
 
@@ -2240,10 +2240,10 @@ def _phase_pair(i, j, panel, gl, modes, groups, weights, carriers, dispute, corr
     counts[i, j] = count
 
 
-def _phase_parts(panel, gl, modes, groups, weights, carriers, dispute, correction, frequency, map_work):
+def _phase_parts(panel, gl, modes, groups, weights, carriers, dispute, correction, frequency, precision, map_work):
     """Compare all named pairs on the grant already used for sample sweeps."""
     k, width = panel.shape
-    outside, contact = _phase_tables(gl, weights)
+    outside, contact = _phase_tables(gl, weights, precision)
     output = (np.zeros((k, k, width), np.int32), np.zeros((k, k), np.int32),
               np.zeros((k, k, width), np.bool_), np.zeros((k, k, 2*width), np.int32))
     pairs = list(combinations(range(k), 2))
@@ -2251,7 +2251,7 @@ def _phase_parts(panel, gl, modes, groups, weights, carriers, dispute, correctio
     def compare(p):
         i, j = pairs[p]
         _phase_pair(i, j, panel, gl, modes, groups, weights, carriers, dispute, correction,
-                    frequency, outside, contact, output)
+                    frequency, precision, outside, contact, output)
 
     compare.scratch = phase_workspace(len(gl), width, len(modes))
     for _ in map_work(compare, range(len(pairs))):
@@ -2276,7 +2276,7 @@ def _unlinked(piece, boundary):
     return uncertain
 
 
-def _phase_challenges(block, modes, panel, groups, dispute, mass):
+def _phase_challenges(block, modes, panel, groups, dispute, mass, gl):
     """Challenge connections between named founders, including all their modes.
 
     Ordered pair probabilities group both orientations that share
@@ -2286,10 +2286,10 @@ def _phase_challenges(block, modes, panel, groups, dispute, mass):
     k, width = panel.shape
     if k < 2 or width < 2:
         return
-    gl = np.maximum(block.copying[0][..., :7], _FLOOR)
     weights, carriers, correction = _phase_weights(gl, modes.panel, groups, mass, modes.frequency)
     labels, counts, cuts, parents = _phase_parts(
-        panel, gl, modes.panel, groups, weights, carriers, dispute, correction, modes.frequency, block.map_work)
+        panel, gl, modes.panel, groups, weights, carriers, dispute, correction, modes.frequency,
+        block.weights, block.map_work)
     del weights
     # Test each unordered partition once. A whole block with no
     # distinguishing anchors must not silently certify its own phase.
@@ -2320,7 +2320,7 @@ def _phase_challenges(block, modes, panel, groups, dispute, mass):
             continue
         left -= len(seen)
         unclear = dispute[i] | dispute[j]
-        contrast = np.abs(carriers[:, i] - carriers[:, j])
+        contrast = block.weights * np.abs(carriers[:, i] - carriers[:, j])
         for mask in sorted(seen):
             change = np.frombuffer(mask, bool)
             other = sites & ~change
@@ -2773,7 +2773,7 @@ class _Search:
             trial = self._admit(np.vstack((leader.panel, np.frombuffer(word, dtype=np.int8))))
             if trial is not None:
                 profile(trial, "shared residual")
-        for i, row in _replacements(table, leader, self.mass, bank, self.prior, self.omit):
+        for i, row in _replacements(self.split_evidence[0], leader, self.mass, bank, self.prior, self.omit):
             changed = leader.panel.copy()
             changed[i] = row
             for alternative in (changed, np.vstack((leader.panel, row))):
@@ -2785,7 +2785,7 @@ class _Search:
         # The same full path fit judges every coordinated edit.
         updated = self._best_fit()
         for candidate in (leader,) if updated is leader else (leader, updated):
-            alternative = self._admit(_paired_word(table, candidate, self.mass, self.prior))
+            alternative = self._admit(_paired_word(self.split_evidence, candidate, self.mass, self.prior))
             profile(alternative, "paired edit")
         leader = self._best_fit()
         # Score the whole single-drop neighborhood of the actual leader.
@@ -2974,12 +2974,14 @@ class _Search:
                 dispute = np.zeros_like(h, bool) if loss is None else loss.copy()
                 if labels:
                     np.logical_or.at(dispute, groups, c.panel != h[groups])
-                for i, j, flip, unlinked in _phase_challenges(self.block, c, h, groups, dispute, self.mass):
+                changes = _phase_challenges(self.block, c, h, groups, dispute, self.mass, self.split_evidence[0])
+                for i, j, flip, unlinked in changes:
                     attempts += 1
                     distinct = h[i] != h[j]
                     affected = distinct if flip is None else _affected(h[i], h[j], flip)
-                    mask = challenged.setdefault(key, np.zeros_like(h, np.int32))
-                    _join_veto(mask, i, j, distinct & unlinked)
+                    if key not in challenged:
+                        challenged[key] = np.zeros_like(h, np.int32)
+                    _join_veto(challenged[key], i, j, distinct & unlinked)
                     if flip is None:
                         incomplete = True
                     if incomplete:
@@ -3030,8 +3032,9 @@ class _Search:
                     # contribute to consensus without a separate veto.
                     continue
                 if self._evidence(source)-self._evidence(rival) < math.log((1.-WITHHOLD)/WITHHOLD)-_ROUNDING:
-                    mask = doubts.setdefault(key, np.zeros_like(panel, np.int32))
-                    _join_veto(mask, i, j, affected)
+                    if key not in doubts:
+                        doubts[key] = np.zeros_like(panel, np.int32)
+                    _join_veto(doubts[key], i, j, affected)
 
         # A panel may win on an expanded set of observational modes.
         # Fold their frequencies, but never discard their fitted histories.

@@ -183,11 +183,11 @@ def test_active_selection_grows_without_globbing_old_folders(tmp_path):
 def test_disagreement_of_two_family_partitions_is_separate_from_tie_counts(tmp_path):
     # One five-member family vs a split into 2 and 3 changes 6 of 10 pairs,
     # even when the two fitted objectives differ by several nats.
-    doc = dict(samples=5, families=2, search_disagreement_pairs=6, search_margin_nats=4.)
+    doc = dict(samples=10, profiles=5, profile_pairs=10, families=2, search_disagreement_pairs=6, search_margin_nats=4.)
     (tmp_path/"summary.json").write_text(json.dumps(doc))
     rows, tied = runs._tie_rows(None, None, tmp_path, {}, None)
     family = tied["stages"]["relatedness"]
-    assert (family["sample_pairs"], family["search_disagreement_pairs"]) == (10, 6)
+    assert (family["profile_pairs"], family["search_disagreement_pairs"]) == (10, 6)
     assert family["families"] == 2 and family["margin_nats"]["below_one"] == 0
     assert tied["totals"]["decisions"] == tied["totals"]["inside_tie"] == 0
     assert rows[0][7:9] == (None, None)

@@ -80,6 +80,33 @@ def _rows(directory, name):
     return result
 
 
+def test_representative_price_covers_the_actual_release_arrays(tmp_path):
+    from haploom.local import PanelRoom
+    from haploom.library_overlap import LibraryEvidence
+
+    original, _ = _fixture()
+    block = _evidence([[0, 1, 2, -1], [2, 1, 0, -1]]*4 + [[-1]*4])
+    profile = np.arange(9)
+    weights = np.ones(9)
+    profile[2], weights[[0, 2]] = 0, .6
+    measurement = LibraryEvidence(np.arange(9), profile, weights, 4, 1, 1, 0.)
+    result = original.blocks[0]
+    fit = release(replace(block, precision=measurement), result.initial.search, .01)
+    weighted = replace(result, initial=fit, selected=fit)
+    data = replace(original, blocks=(weighted, *original.blocks[1:]))
+    path = tmp_path/"panels"
+    write_panels(path, "weighted", data)
+    for panels in (data, read_panels(path, "weighted")):
+        for i in (0, 2):
+            row = panels.blocks[i].selected
+            assert row.supporters.dtype == np.float64
+            k, markers = row.calls.shape
+            # The row archive, sample vectors and search are priced separately.
+            arrays = [value for key, value in vars(row).items()
+                      if isinstance(value, np.ndarray) and key not in ("unknown_slots", "has_depth")]
+            assert sum(a.nbytes for a in arrays) == markers*PanelRoom(k, 0).retained_site()
+
+
 def test_archive_preserves_release_calibration_and_alternatives(tmp_path):
     data, _ = _fixture()
     key, path = ("observations", "map", .01), tmp_path/"panels"

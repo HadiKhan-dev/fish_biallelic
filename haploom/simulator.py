@@ -441,6 +441,15 @@ def _check_alleles(obs):
             raise ValueError("expected the simulated allele labels in REF/ALT order")
 
 
+def _checked_truth(path, contig, samples, fields):
+    if fields is not None:
+        fields = {"samples", "contig"}.union((fields,) if isinstance(fields, str) else fields)
+    full = read_truth(path, fields=fields)
+    if str(full["contig"]) != contig or full["samples"].tolist() != samples:
+        raise ValueError("private record does not match the simulation")
+    return full
+
+
 class VerifiedSimulation:
     """Open a completed package for evaluation, without the generating files.
 
@@ -494,12 +503,7 @@ class VerifiedSimulation:
 
     def truth(self, contig, *, fields=None):
         """Read requested private arrays in original order, checking their axes."""
-        if fields is not None:
-            fields = {"samples", "contig"}.union((fields,) if isinstance(fields, str) else fields)
-        full = read_truth(self.truth_path(contig), fields=fields)
-        if str(full["contig"]) != contig or full["samples"].tolist() != self.manifest["samples"]:
-            raise ValueError("private record does not match the simulation")
-        return full
+        return _checked_truth(self.truth_path(contig), contig, self.manifest["samples"], fields)
 
     def truth_for(self, observations):
         """Check the actual retained AD, including sample order, before returning filtered truth."""

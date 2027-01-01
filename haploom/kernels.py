@@ -281,7 +281,7 @@ def _requirements():
         "read-index": ("emissions", "_indexer", None, (t.int32[:, :, ::1],)),
         "read-predict": ("emissions", "_predictor", None, (matrix, ids, counts, vector, vector)),
         "sample-em": ("sample_quality", "_kernels", 0, (ids, ids, bases, vector, vector, vector, real, real)),
-        "read-gradient": ("emissions", "_reducer", None, (matrix, ids, ids, ids, ids, vector, vector)),
+        "read-gradient": ("emissions", "_reducer", None, (matrix, ids, ids, ids, ids, vector, vector, vector, real)),
         "local-cuts": ("local_blocks", "_cuts", None, (vector, vector, real, integer, integer, t.boolean)),
         "local-roles": ("read_overlap", "_roles", None, (
             flags, counts.copy(readonly=True), bp, bp, matrix.copy(readonly=True))),
@@ -305,9 +305,9 @@ def _requirements():
         "local-birth-cells": ("local_search", "_birth_cells", None, (cube,)),
         "local-birth": ("local_search", "_soft_birth_em", None, (
             t.Tuple((ids, ids, matrix)), pair, ids, vector, vector, vector, vector)),
-        "local-contacts": ("local_search", "_phase_tables", None, (cube, cube)),
+        "local-contacts": ("local_search", "_phase_tables", None, (cube, cube, vector)),
         "local-bridges": ("local_search", "_phase_pair", None, (
-            integer, integer, pair, cube, pair, ids, cube, matrix, t.boolean[:, ::1], matrix, vector, cube, matrix,
+            integer, integer, pair, cube, pair, ids, cube, matrix, t.boolean[:, ::1], matrix, vector, vector, cube, matrix,
             t.Tuple((t.int32[:, :, ::1], t.int32[:, ::1], present, t.int32[:, :, ::1])))),
         "local-flow": ("local_search", "_flow", None, (cube, cube, integer, integer)),
         "local-children": ("local_search", "_children", None, (
@@ -335,6 +335,7 @@ def _requirements():
         "family-grid": ("working_rate", "_integrate", None, (cube, vector)),
         "family-contrasts": ("working_rate", "_contrasts", None, (cube.copy(readonly=True), ids, integer, cube)),
         "family-links": ("working_rate", "_links", None, (cube, matrix, vector, integer, integer)),
+        "family-participation": ("working_rate", "_participation", None, (vector, integer)),
         "family-rate-pairs": ("working_rate", "_pair_scores", None, (
             cube, matrix, vector, ids, vector, matrix, integer, integer, integer, real)),
         "local-comparison": ("local_score", "_compare", None, (pair, pair, pair)),

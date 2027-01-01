@@ -303,8 +303,11 @@ are nonnegative. Physical read windows use the integer quotient `bp // width`, a
   at 0.45. This targets a share of mapped read-site observations. Only conserved windows
   (`exogenous_window_fraction=0.03`, `exogenous_window_bp=500`, both positive when active)
   receive them. A site has one fixed external base with `exogenous_alt_probability=0.2`.
-  Expected added depth there is the person's nominal depth after sample scaling and expected
-  window losses, times `share/(1−share)` divided by the conserved fraction.
+  Before PCR and uncalled-base loss, the expected additional depth there is the person's
+  nominal depth after sample scaling and expected window losses, times
+  `share/(1−share)` divided by the conserved fraction. In a paired library with
+  realized duplicate fraction d, the expected number of observations per hit
+  is 1/(1−d) for both the external and the primary fragments.
 
 A deleted copy contributes no primary reads. Donor copies follow their own presence.
 Ordinary duplications add independent Poisson counts by allele with local depth, dispersion,

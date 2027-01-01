@@ -6,6 +6,7 @@ sample rows and use the same checkpoint in the other direction.
 """
 
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from itertools import islice
 
@@ -17,7 +18,7 @@ from .evidence import Assessment, clean_weights, discovery_support, export_count
 from .read_dependence import _edges, finish_dependence, read_margins, read_moments
 from .observation_law import marker_incidence
 from .resources import _Replies
-from .sample_quality import fit_library, merge_sites, private_sites, summarize_samples
+from .sample_quality import fit_library, merge_sites, private_sites, reported_segments, summarize_samples
 from .site_quality import (
     _CALIBRATION_SITES,
     expected_carriers,
@@ -343,7 +344,13 @@ def workspace(samples, length, span, room, options, deep_cells):
     # distinct pairs after filtering, so this is an admission bound.
     peak = ((2 << 20) + sparse_bound(deep_cells) + 384 * samples
             + _SIGN_SCRATCH * _sign_windows(length, span)) if options["read_calibration"] else 0
-    return retained, max(marker, row, _precision_space(samples, length)), peak
+    graph = _precision_space(samples, length)
+    # Bound competing parked assessments, without making a complete
+    # graph mandatory. Only measured edges are ever charged. Fewer
+    # than two markers cannot supply a depth contrast.
+    if length > 1:
+        peak = max(peak, graph + 16*samples*(samples-1))
+    return retained, max(marker, row, graph), peak
 
 
 def _gaps(reader, kept):
@@ -393,53 +400,80 @@ class _Distinct:
         return self.reader.read(field, samples=rows, sites=sites)
 
 
-def _profiles(reader, bp, pool, client):
-    """Disperse the depth probe. Verify any possible aliases column by column."""
+def measurement_space(n, room):
+    # One stripe of signed AD, depth keys, beta integrals and their
+    # simultaneous temporaries. Keep its working set within 32 MiB.
+    fixed = (2 << 20) + 1024*n
+    width = max(1, min(records._COLS, (min(room, 32 << 20)-fixed)//(128*n)))
+    return width, fixed + 128*n*width
+
+
+def measurement_tiles(reader, length, width, client, pool):
+    """One stripe usually settles the whole axis. Borrow for the remainder."""
+    def load(span):
+        return reader.read("ad", sites=span)
+
+    spans = _slices(length, width)
+    first = next(spans, None)
+    if first is not None:
+        yield load(first)
+        client.progress()
+        scratch = (2 << 20) + 8*len(reader.samples)*width
+        yield from _tiles(pool, client, load, spans, scratch, owned=True)
+
+
+def _profiles(reader, bp, pool, client, measurements):
+    """One supported measurement per library class, then a dispersed probe."""
     n = len(reader.samples)
+    if measurements is None:
+        # Direct assessment of one input, using the same whole-profile
+        # test as a configured multi-chromosome run.
+        width, space = measurement_space(n, client.limit-client.held)
+        with client.setup(workspace=space), closing(measurement_tiles(reader, len(bp), width, client, pool)) as tiles:
+            measurements = overlap.representatives(n, tiles)
+    source, identical = measurements
+    rows = np.unique(source)
+    if len(rows) < n:
+        reader = _Distinct(reader, rows)
     indices = overlap.anchors(len(bp))
-    tiles, _, width = _work(reader, bp, pool, client)
-    ad = np.empty((n, len(indices), 2), np.int32)
+    tiles = _work(reader, bp, pool, client)[0]
+    ad = np.empty((len(rows), len(indices), 2), np.int32)
 
     def fill(span, counts):
         ad[:, span] = counts
 
     for _ in tiles(fill, indices):
         pass
-
-    def remaining():
-        if len(indices) < len(bp):
-            for part in _slices(len(bp), width):
-                yield lambda group: reader.read("ad", samples=group, sites=part)
-                client.progress()
-
-    # A read tile and the dictionary of exact byte rows may coexist.
-    with client.setup(workspace=(2 << 20) + n*(1024+24*len(indices))):
-        source = overlap.representatives(ad, remaining())
-        rows = np.unique(source)
-        if len(rows) < n:
-            reader, ad = _Distinct(reader, rows), ad[rows]
-        return reader, source, ad, bp[indices]
+    return reader, source, identical, ad, bp[indices]
 
 
 def _precision_space(samples, length):
-    # Only depth-supported pairs survive. Bound the adversarial dense
-    # graph while the per-row arrays and concatenated graph coexist.
-    width = min(length, overlap._PROBES)
-    return (2 << 20) + 32*samples*(samples-1) + samples*(1024+48*width)
+    # Depth masks, marginals, graph index and first row buffers.
+    # Price the pool's additional buffers at the time of each wave.
+    return (2 << 20) + samples*(1024+48*min(length, overlap._PROBES))
 
 
 def _precision(probe, positions, sharing, pool, client):
     n = len(probe)
     scratch = _precision_space(n, len(positions))
-    with client.setup(min(client.maximum, max(1, n-1)), workspace=scratch,
-                      extra_slot_bytes=64*n) as slots:
-        def distribute(fn, items):
-            # Bound unconsumed row envelopes. Start the largest
-            # remaining row first to reduce waits on the triangle.
-            for start in range(0, len(items), 4*slots):
-                wave = items[start:start+4*slots]
-                yield from _map_bounded(pool, fn, wave, slots, client)
-        return overlap.measure(probe, positions, sharing, distribute)
+
+    @contextmanager
+    def claim(edges):
+        # One owner holds the graph. Helpers are needed only during
+        # triangular waves, never for the subsequent serial reduction.
+        with client.setup(workspace=scratch+32*edges):
+            def distribute(fn, items):
+                start = 0
+                while start < len(items):
+                    with client.expand(len(items)-start, 192*n) as slots:
+                        # Four replies per slot at most, including the
+                        # longest row and the worker's scratch array.
+                        wave = items[start:start+4*slots]
+                        yield from _map_bounded(pool, fn, wave, slots, client)
+                        start += len(wave)
+            yield distribute
+
+    return overlap.measure(probe, positions, sharing, claim=claim)
 
 
 def _restore(assessment, reader, source):
@@ -460,8 +494,9 @@ def _restore(assessment, reader, source):
             segments = tuple(replace(s, sample=i, partner=None if s.partner is None else int(chosen[s.partner]))
                              for s in row.segments)
             reports.append(replace(row, row=i, segments=segments))
+        flagged = libraries.flagged[index]
         libraries = replace(libraries, libraries=tuple(reports), clean_weight=libraries.clean_weight[index],
-                            flagged=libraries.flagged[index], segments=tuple(s for r in reports for s in r.segments))
+                            flagged=flagged, segments=reported_segments(reports, flagged))
     models = tuple(replace(m, error=m.error[index], balance=m.balance[index],
                            heterozygosity=m.heterozygosity[index]) for m in fit.models)
     details = fit.diagnostics.copy()
@@ -472,12 +507,12 @@ def _restore(assessment, reader, source):
                    libraries=libraries, sharing=sharing, precision=overlap.expand(assessment.precision, source))
 
 
-def analyze(reader, client, options, count, *, pool=None):
+def analyze(reader, client, options, count, *, pool=None, measurements=None):
     """Assess one admitted reader. The caller retains its index and result."""
     original = reader
     with client.setup():
         bp = reader.read("positions_bp")
-    reader, source, probe, positions = _profiles(reader, bp, pool, client)
+    reader, source, identical, probe, positions = _profiles(reader, bp, pool, client, measurements)
     n = len(reader.samples)
     tiles, rows, width = _work(reader, bp, pool, client)
     site, libraries, sharing, extra = _screen(reader, bp, tiles, rows, options, client)
@@ -567,4 +602,5 @@ def analyze(reader, client, options, count, *, pool=None):
         result = Assessment(reader.input_id, reader.contig, reader.samples, bp, site, libraries, sharing, fit, kept,
                             gaps, uncovered, discovery, depth, observed_samples, information, frequencies, *export,
                             precision, input_totals)
-        return _restore(result, original, source)
+        result = _restore(result, original, source)
+        return replace(result, precision=replace(result.precision, identical=identical))

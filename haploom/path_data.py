@@ -65,7 +65,7 @@ class PathData:
         room = local.PanelRoom.limits(row_room)
         block = local.LocalBlock(self.raw.log_gl[:, sites], self.background[:, sites], seen, gaps,
                                  sample_map, room.rows, None if skew is None else skew[:, sites],
-                                 archive_room=room.archive)
+                                 archive_room=room.archive, precision=self.raw.precision)
         # Use the first selection's physical projection. Recompute both
         # read edges and depth exposure for exactly this block's markers.
         block = local._projected(block, self.raw.depth[:, sites], self.bp[sites], None, self.sharing).block
@@ -83,7 +83,7 @@ def centered(block, outlier):
 
 
 def prepare_data(log_gl, background, observed, bp, *, depth, sharing=None, outlier, map_work=map,
-                 heterozygote_skew=None, swapped=None, gaps=None):
+                 heterozygote_skew=None, swapped=None, gaps=None, precision=None):
     """Prepare all incoming physical edges before making cuts in a chromosome.
 
     Reuse discovery's observation law. Batches span whole sample rows, so
@@ -111,7 +111,13 @@ def prepare_data(log_gl, background, observed, bp, *, depth, sharing=None, outli
         raise ValueError("read dependence and observation axes differ")
     reach = np.zeros(n, np.int64) if sharing is None else sharing.reach_bp
     seen = observed & (depth > 0)
-    raw = local.LocalBlock(gl, q, seen, gaps, heterozygote_skew=skew, depth=depth)
+    if precision is not None:
+        if len(precision.weight) != n:
+            raise ValueError("measurement and observation axes differ")
+        # Keep the public ID axis. A repeated measurement contributes
+        # no extra observations, including during a feedback pass.
+        seen &= precision.weight[:, None] > 0.
+    raw = local.LocalBlock(gl, q, seen, gaps, heterozygote_skew=skew, depth=depth, precision=precision)
     ratio = np.empty_like(gl)
     signed = np.zeros((n, length))
     rho = np.zeros_like(signed)

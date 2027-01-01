@@ -19,7 +19,7 @@ from .local_sweep import VOTE_TOLERANCE as _ROUNDING
 from .local import WITHHOLD, LargerPanel, LocalBlock, PanelRoom, archive_rows
 from .local_copy import REDRAWS_PER_MORGAN, _component_gains, _stripes, bit_logs, copying
 from .local_search import PanelSearch, _loss_mask, _word_mass, component_odds, prior_odds
-from .observation_law import CopySupport, _failure_rate, copy_support
+from .observation_law import CopySupport, copy_support, marker_incidence
 
 
 
@@ -469,7 +469,7 @@ def release(block: LocalBlock, search: PanelSearch, mass, *, context=None, unori
         flags = np.empty(shape, bool)
         p = np.empty(shape)
         return LocalRelease(search, np.empty(shape, np.int8), p, np.zeros(length), p, np.empty(shape, np.int32),
-                            np.empty(shape, np.int32), p, flags, flags, flags, depth,
+                            p, p, flags, flags, flags, depth,
                             np.full(n, 2, np.int8), CopySupport(0., 0), math.inf, math.inf)
 
     if block.row_room is not None:
@@ -707,7 +707,11 @@ def _failure_terms(terms, rate, width):
 
 
 def fit_calibration(terms_by_block) -> Calibration:
-    """Pool the site log likelihood ratios on a single incidence scale."""
+    """One shared incidence with the same clean pseudo-observation as QC.
+
+    The event here is one fair founder redraw. A weak positive contrast
+    alone cannot replace every untested site's forecast by a fair draw.
+    """
     ratios = []
     observed = 0
     for terms in terms_by_block:
@@ -716,7 +720,7 @@ def fit_calibration(terms_by_block) -> Calibration:
             observed += sum(term.observed for term in terms)
     sites = np.concatenate(ratios) if ratios else np.empty(0)
     supported = sites[np.abs(sites) > _ROUNDING]
-    return Calibration(_failure_rate(supported), observed, len(supported))
+    return Calibration(marker_incidence(supported), observed, len(supported))
 
 
 def calibrate(raw: LocalRelease, terms, fit: Calibration) -> LocalRelease:

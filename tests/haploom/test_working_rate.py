@@ -84,21 +84,42 @@ def test_full_posterior_cancellation_and_persistent_artefact(latent, unresolved)
         e = np.array([_direct(prior[i], np.exp(ll[:, i]), pair, unresolved) for i in range(5)])
         for k, (eps, fraction) in enumerate(nuisance):
             for j, r in enumerate(rates):
-                oracle[k, j] += _enumerated(e, delta, r, eps, fraction)/3
+                oracle[k, j] += _enumerated(e, delta, r, eps, fraction)
     np.testing.assert_allclose(observed.sum(axis=0), oracle, **TOL)
     reverse = rate._pair_scores(coeff[:, ::-1].copy(), posterior[::-1].copy(), np.r_[0., delta[:0:-1]],
                                 1-unit[::-1], rates, nuisance, 0, 6, 2, unresolved)[0]
     np.testing.assert_allclose(reverse[::-1], observed, **TOL)
 
 
-@pytest.mark.parametrize("size", [2, 3, 4, 63, 64, 65, 66, 101, 256])
-def test_sibling_cycle_has_the_declared_degree_without_duplicate_pairs(size):
-    pairs = [tuple(sorted(rate._siblings.py_func(rank, size))) for rank in range(rate._pairs(size))]
+@pytest.mark.parametrize("size", [2, 3, 4, 63, 64, 65, 66, 97, 101, 256, 565])
+def test_sampled_sibling_graph_covers_the_prefix_without_duplicate_pairs(size):
+    def edges(n):
+        return [tuple(sorted(rate._siblings.py_func(rank, n))) for rank in range(rate._pairs(n))]
+
+    pairs = edges(size)
     assert len(pairs) == len(set(pairs)) and all(0 <= i < j < size for i, j in pairs)
-    degree = min(size-1, rate._PARTNERS)
-    np.testing.assert_array_equal(np.bincount(np.ravel(pairs)), np.full(size, degree))
-    if degree == size-1:
+    assert len(pairs) == size*min(size-1, 64)//2
+    if size <= 65:
         assert set(pairs) == set(itertools.combinations(range(size), 2))
+    else:
+        assert pairs[:rate._pairs(size-1)] == edges(size-1)
+        degree = np.bincount(np.ravel(pairs))
+        assert degree.min() == 32 and degree.max() <= 73
+        assert degree[:65].max()-degree[:65].min() <= 1
+
+
+def test_extra_weak_children_preserve_every_measured_edge_above_the_sampling_limit():
+    rng = np.random.default_rng(55164)
+    ll = rng.normal(size=(169, 70, 3))
+    ll -= ll.max(axis=2, keepdims=True)
+    ll[80:] *= 1.e-10
+    rows = np.arange(len(ll))
+    a = rate._members(rows[:80], ll, None)
+    b = rate._members(rows, ll, None)
+    np.testing.assert_array_equal(a, b[:80])
+    # The previous circular wrap removed the strongest end-to-end edges.
+    for rank in range(rate._pairs(len(a))):
+        assert rate._siblings.py_func(rank, len(a)) == rate._siblings.py_func(rank, len(b))
 
 
 def test_rate_partner_choice_survives_sample_and_allele_order_with_duplicates():
@@ -282,6 +303,76 @@ def test_disagreement_remains_visible_outside_the_local_mode():
     assert 2. < fit.working_rate_cm_per_mb < 10.
 
 
+def test_information_only_revisits_active_groups_without_renumbering(monkeypatch):
+    bp, ll, family, slots = _fixture(5)
+    inactive = np.isin(family, [0, 2])
+    ll[inactive] = 0.
+    reference = _fit(bp, ll, np.where(inactive, -1, family), slots)
+    visits = []
+    tables = rate._tables
+
+    def record(raw, groups, regions, grid, slot_law, map_jobs, unresolved, unit=None):
+        if unit is not None:
+            visits.append(list(groups))
+        return tables(raw, groups, regions, grid, slot_law, map_jobs, unresolved, unit)
+
+    monkeypatch.setattr(rate, "_tables", record)
+    fitted = _fit(bp, ll, family, slots)
+    assert visits == [[1, 3, 4]]
+    assert [row.family for row in fitted.families] == list(range(5))
+    assert [row.status for row in fitted.families if row.family in (0, 2)] == ["no supported linkage"]*2
+    assert fitted.decision == reference.decision
+    np.testing.assert_allclose(fitted.interval_cm_per_mb, reference.interval_cm_per_mb, **TOL)
+    np.testing.assert_allclose(fitted.working_rate_cm_per_mb, reference.working_rate_cm_per_mb, **TOL)
+
+
+def test_neutral_children_do_not_displace_real_pairs_across_the_sampling_bound():
+    bp, ll, family, slots = _fixture(1)
+    take = np.r_[0:4]
+    bp, ll, family = bp[:48], ll[take, :48], family[take]
+    fitted = _fit(bp, ll, family, slots)
+    for scale in (0., 1.e-10):
+        # Extra children have the same family assignment. At zero there
+        # are only two observed siblings. Infinitesimal evidence from a
+        # large family must leave this particular pair in the graph.
+        extra = np.repeat(ll[2:3]*scale, 90, axis=0)
+        data = np.concatenate((ll, extra))
+        result = _fit(bp, data, np.r_[family, np.zeros(len(extra), int)], slots)
+        assert result.families[0].members == 92
+        assert result.families[0].pairs == (1 if not scale else 92*32)
+        # Weak evidence may shift the rate by much less than .001 cM/Mb.
+        np.testing.assert_allclose(result.working_rate_cm_per_mb, fitted.working_rate_cm_per_mb,
+                                   rtol=2.e-5, atol=1.e-5)
+
+
+def test_sampled_opportunity_bounds_every_edge_and_weak_groups_do_not_make_full_span():
+    rng = np.random.default_rng(81158)
+    for n in (4, 100, 565):
+        h = rng.uniform(size=rate._pairs(n))
+        mass, degree = rate._participation(h, n)
+        assert 1 <= degree <= rate._PARTNERS+1.e-8
+        assert 2.*h.sum() <= mass*degree + 1.e-8
+        size, d = rate._participation(np.ones(len(h)), n)
+        np.testing.assert_allclose([size, d], [n, min(n-1, 64)], **TOL)
+
+    # Three hundred weak families span the same single gap. Their weak
+    # evidence can corroborate linkage without certifying full coverage.
+    h = np.full(rate._pairs(10), .0001)
+    size, d = rate._participation(h, 10)
+    np.testing.assert_allclose(300.*2*h.sum()/d/max(2., 300.*size), .09, **TOL)
+
+
+def test_uninformative_homozygous_families_do_not_dilute_map_length():
+    bp, ll, family, slots = _fixture(5)
+    flat = np.isin(family, [0, 2])
+    ll[flat] = ll[slots[[0, 2]].ravel()] = [0., -100., -500.]
+    only = _fit(bp, ll, np.where(flat, -1, family), slots)
+    included = _fit(bp, ll, family, slots)
+    assert len(included.families) == 5
+    np.testing.assert_allclose(included.interval_cm_per_mb, only.interval_cm_per_mb, **TOL)
+    np.testing.assert_allclose(included.working_rate_cm_per_mb, only.working_rate_cm_per_mb, **TOL)
+
+
 def test_no_information_has_no_interval_and_never_adopts():
     bp, ll, family, slots = _fixture()
     for raw in (np.zeros_like(ll), ll[:, :1]):
@@ -363,7 +454,7 @@ def _fixed_exposure(raw, dosage, gaps):
     prior[np.arange(len(prior)), *np.asarray(dosage).T] = 0.
     ends = np.r_[0, np.cumsum(list(map(len, gaps)))]
     regions = [(i, ends[i], ends[i+1], np.asarray(d, float)) for i, d in enumerate(gaps)]
-    return rate._exposure(raw, {0: np.arange(len(raw))}, regions, lambda f, i, j: prior[i:j], None)
+    return rate._exposure(raw, {0: np.arange(len(raw))}, regions, lambda f, i, j: prior[i:j], None)[:2]
 
 
 def test_pair_coverage_preserves_gaps_only_between_shared_endpoints():
@@ -383,15 +474,16 @@ def test_pair_coverage_preserves_gaps_only_between_shared_endpoints():
 @pytest.mark.parametrize("signal", [0., 1.e-9, .6, 1.])
 def test_marker_exposure_requires_the_same_parental_sign_at_both_ends(signal):
     # Only two of the four children have data on the right. Give one
-    # child a prescribed imbalance, leaving one out of six possible pairs.
+    # child a prescribed imbalance. The sole pair with both endpoints
+    # supplies the span. Its evidence is never amplified.
     raw = np.zeros((4, 2, 3))
     raw[:,0,1:] = -80.
     raw[0,1,1:] = -80.
     raw[1,1,1:] = np.log(max(1.e-30,(1.-signal)/(1.+signal)))
     gaps = [[0., 80.e6]]
     steps, material = _fixed_exposure(raw, [(1,0),(1,0)], gaps)
-    np.testing.assert_allclose(steps[1]/80.e6, signal/6., **TOL)
-    np.testing.assert_allclose(material/80.e6, signal/6., **TOL)
+    np.testing.assert_allclose(steps[1]/80.e6, signal, **TOL)
+    np.testing.assert_allclose(material/80.e6, signal, **TOL)
     steps, material = _fixed_exposure(raw, [(1,0),(0,1)], gaps)
     np.testing.assert_allclose(steps, 0., **TOL)
     np.testing.assert_allclose(material, 0., **TOL)

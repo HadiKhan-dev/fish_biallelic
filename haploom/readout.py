@@ -1,12 +1,13 @@
 """From private diploids to two public counts, with one mixture per individual."""
 
+from collections import Counter
 from dataclasses import dataclass, replace
 
 import numpy as np
 
 from .artefacts import Artefacts, inject, misread, scaled_error
 from .libraries import ReadModel, libraries, shared
-from .long_reads import bias_prefix, long_reads, present_alt_fraction
+from .long_reads import bias_bounds, bias_prefix, long_reads, present_alt_fraction
 from .molecules import _depth
 from .paired_reads import paired_reads
 
@@ -103,6 +104,12 @@ class ReadDesign:
     def __init__(self, plan, reads, artefacts):
         self.model = model = ReadModel(**reads)
         self.models, self.recipes = _profiles(plan, model)
+        # A radius depends only on the marker axis. Retain a table
+        # only for windows that another active library will reuse.
+        radii = Counter(self.models[j].reference_bias_window_bp
+                        for recipe in self.recipes for depth, j in recipe
+                        if depth and self.models[j].long_read_mean_bp and self.models[j].reference_bias)
+        self.shared_radii = tuple(r for r, count in radii.items() if count > 1)
         self.calls = Artefacts(**artefacts)
         if self.calls.balance_dispersion and any(x.read_length_bp or x.long_read_mean_bp for x in self.models):
             raise ValueError("set balance_dispersion to zero for physical libraries")
@@ -145,6 +152,7 @@ class Sequencing:
         # context even when only a subset of this family has long molecules.
         long = next((m for m in design.models if m.long_read_mean_bp), model)
         self.shared = shared(long, self.bp, self.contig, plan.rng)
+        self.bounds = {r: bias_bounds(self.bp, r) for r in design.shared_radii}
         self.prefix = None
         if any(m.foreign_read_share and m.long_read_mean_bp and m.reference_bias for m in design.models):
             self.prefix = bias_prefix(self.alleles, data.present)
@@ -183,16 +191,11 @@ class Sequencing:
         donor, share = int(state.donor[i]), float(state.share[i])
         factor = float(state.error_factor[i])
         common = dict(own=own, alleles=self.alleles, present=present, row=i, donor=donor, share=share)
-        regional = self.shared.site
+        regional = self.shared.regional(sample) if model.region_depth_cv else self.shared.site
+        target = envelope = regional
         if model.count_dispersion or model.dropout_fraction:
             generator = plan.rng("dispersion", self.contig, sample) if model.count_dispersion else None
-            target, envelope = self.shared.target(sample, generator, with_envelope=True)
-            if self.extra is not None and model.region_depth_cv:
-                regional = self.shared.regional(sample)
-        else:
-            if model.region_depth_cv:
-                regional = self.shared.regional(sample)
-            target = envelope = regional
+            target, envelope = self.shared.target(sample, generator, with_envelope=True, regional=regional)
         destination.fill(0)
         for component, (nominal, j) in enumerate(design.recipes[i]):
             if not nominal:
@@ -211,6 +214,7 @@ class Sequencing:
                                     context_allele=self.shared.context_allele,
                                     context_strength=self.shared.context_strength,
                                     bias_prefix=self.prefix, envelope_target=envelope,
+                                    bounds=self.bounds.get(settings.reference_bias_window_bp),
                                     donor_fractions=self.donor_fractions, **common)
             else:
                 counts = _independent(depth, target, settings, error, design.calls.balance_dispersion, rng, **common)

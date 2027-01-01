@@ -644,7 +644,7 @@ def partition(panels, gaps, map_work=map):
 
 def assemble(log_gl, background, observed, bp, gaps, panels, *, depth, outlier,
              sharing=None, heterozygote_skew=None, swapped=None, feedback_rounds=DEFAULT_FEEDBACK_ROUNDS,
-             map_work=map, progress=None, row_room=None, selection_maps=None, partitioning=None):
+             map_work=map, progress=None, row_room=None, selection_maps=None, partitioning=None, precision=None):
     """Infer chromosome components from founder GLs and discovery panels.
 
     The founder evidence already incorporates quality. Gaps are adjacent
@@ -653,8 +653,6 @@ def assemble(log_gl, background, observed, bp, gaps, panels, *, depth, outlier,
     from .scenario import _normalize_feedback_rounds
 
     rounds = _normalize_feedback_rounds(feedback_rounds)
-    if rounds == "auto":
-        rounds = 2
     morgans = np.r_[0., np.cumsum(gaps, dtype=np.float64)]
     if len(gaps) != max(0, len(bp)-1) or np.any(np.asarray(gaps)<0) or not np.isfinite(morgans).all():
         raise ValueError("expected adjacent nonnegative Morgan distances")
@@ -667,7 +665,8 @@ def assemble(log_gl, background, observed, bp, gaps, panels, *, depth, outlier,
             selected[panels.blocks[i].indices] = True
     data = path_data.prepare_data(log_gl, background, observed & selected, bp, depth=depth,
                                   outlier=outlier, sharing=sharing, map_work=map_work,
-                                  heterozygote_skew=heterozygote_skew, swapped=swapped, gaps=np.asarray(gaps))
+                                  heterozygote_skew=heterozygote_skew, swapped=swapped,
+                                  gaps=np.asarray(gaps), precision=precision)
     prior = () if progress is None else progress.components
     components = list(prior)
     for group in groups[len(prior):]:

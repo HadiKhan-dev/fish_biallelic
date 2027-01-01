@@ -453,7 +453,7 @@ def test_leave_two_out_sums_keeps_ties_and_extreme_survivors():
     # one would turn the tiny surviving likelihood into zero.
     table = np.array([[0., -1., -900., -1100.], [0., 0., 0., -np.inf],
                       [-np.inf, -np.inf, -np.inf, -np.inf]])[:, :, None]
-    outside, _ = _phase_tables(np.zeros((len(table), 1, 7)), table)
+    outside, _ = _phase_tables(np.zeros((len(table), 1, 7)), table, np.ones(len(table)))
     for n, weights in enumerate(table[:, :, 0]):
         for i, j in combinations(range(4), 2):
             actual = _except_two(outside, n, 0, weights[i], weights[j])
@@ -474,7 +474,8 @@ def test_one_direction_contacts_connect_before_unobserved_edges():
 @pytest.mark.parametrize("frequency", [[1/3]*3, [.55, .2, .25]])
 @pytest.mark.parametrize("repeated", [False, True])
 @pytest.mark.parametrize("uninvolved", [False, True])
-def test_phase_screen_matches_explicit_pair_likelihoods(frequency, repeated, uninvolved):
+@pytest.mark.parametrize("overlap", [False, True])
+def test_phase_screen_matches_explicit_pair_likelihoods(frequency, repeated, uninvolved, overlap):
     from scipy.special import logsumexp
     from haploom.local_search import _phase_support, _phase_weights, _phase_tables
 
@@ -500,9 +501,13 @@ def test_phase_screen_matches_explicit_pair_likelihoods(frequency, repeated, uni
     prior = np.r_[.96*start, .04]
     weights, _, correction = _phase_weights(gl, forms, groups, .04, frequency)
     children = np.array([[0, 2], [1, 3], [4, 5]])
-    outside, _ = _phase_tables(gl, weights)
+    precision = np.array([.54, .9, 1., 0., .62])[:len(gl)] if overlap else np.ones(len(gl))
+    outside, contact = _phase_tables(gl, weights, precision)
+    contrast = np.maximum(abs(gl[..., 0]-gl[..., 1]), abs(gl[..., 2]-gl[..., 1]))
+    # Weighted support changes total contact, never the per-read likelihood.
+    np.testing.assert_allclose(contact, -np.expm1(-contrast.T)*precision, rtol=1e-8, atol=1e-8)
     tree, cuts = _phase_support(0, 1, np.arange(4), children, h, gl, forms, groups, weights,
-                                outside, correction, frequency)
+                                outside, correction, frequency, precision)
 
     def direct(panel):
         # Order both draws explicitly, including either unknown slot.
@@ -516,11 +521,11 @@ def test_phase_screen_matches_explicit_pair_likelihoods(frequency, repeated, uni
         norm = logsumexp(joint, axis=(0, 1))
         # Forms belonging to a disputed name share its update.
         # All other forms have separate expected copy counts.
-        count = 2.*np.exp(joint - norm).sum(axis=(1, 2))[:k] + .5
+        count = 2.*(np.exp(joint - norm).sum(axis=1)[:k] @ precision) + .5
         slot = np.array([0, 1, 2, 0, 3]) if repeated else np.arange(3)
         c = np.bincount(slot, weights=count)
         f = np.bincount(slot, weights=start)
-        return norm.sum() + c @ np.log(c/c.sum()/f)
+        return norm @ precision + c @ np.log(c/c.sum()/f)
 
     initial = direct(forms)
     parts = [[0], [1], [2], [3], [0, 2], [1, 3], [0], [0, 1], [0, 1, 2]]
@@ -1817,7 +1822,7 @@ def test_constant_pair_screen_matches_direct_likelihood_across_both_batch_axes()
                     scores.append((value + sequence_prior(candidate, prior), i, row.tobytes()))
         scores.sort(reverse=True)
         assert scores[0][0] - scores[1][0] > .0001
-        (i, row), = _replacements(block.copying[0], first, mass, pool, prior, search.omit)
+        (i, row), = _replacements(search.split_evidence[0], first, mass, pool, prior, search.omit)
         assert (i, row.tobytes()) == scores[0][1:]
 
 

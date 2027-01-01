@@ -523,6 +523,11 @@ def fit_library(ad_row, positions_bp, sites, *, row, error, balance, sharing=Non
                    related_capped=r_cap, divergent_capped=d_cap)
 
 
+def reported_segments(records, flagged):
+    """Preserve candidate tracts on each library. Pool only those that passed."""
+    return tuple(seg for s in records if not flagged[s.row] for seg in s.segments)
+
+
 def summarize_samples(results, *, error, balance, sites=None):
     """Reduce ordered library records. A missing test has unit influence.
 
@@ -539,7 +544,7 @@ def summarize_samples(results, *, error, balance, sites=None):
     # At the threshold the two views receive equal mass.
     x = np.where(valid, np.clip(.5+(threshold-score)/(4*np.log(_ODDS_BAND)), 0., 1.), 1.)
     clean = x*x*(3-2*x)
-    segments = tuple(seg for s in records if not flagged[s.row] for seg in s.segments)
+    segments = reported_segments(records, flagged)
     reason = None if valid.any() else "no applicable sample tests"
     measured = tied = None
     if sites is not None:

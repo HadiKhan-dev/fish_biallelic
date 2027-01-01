@@ -69,10 +69,13 @@ def _table_matches(folder, receipt, name):
     if not stamp or not path.is_file():
         return False
     current = runs._stamp(path)
-    if current == stamp:
-        return True
-    digest = receipt.get("tie_inputs", {}).get(name)
-    return digest is not None and current[2] == stamp[2] and runs._hash(path) == digest
+    if name in _TIE_INPUTS:
+        # A same-size edit can retain both timestamps on shared storage.
+        # These small inputs already have a content digest. Use it on
+        # every read, including when the stamp appears unchanged.
+        digest = receipt.get("tie_inputs", {}).get(name)
+        return current[2] == stamp[2] and digest is not None and runs._hash(path) == digest
+    return current == stamp
 
 
 def _table_state(folder, identity, *, modules=("quality_report",)):
@@ -137,8 +140,67 @@ def _flags(folder, completed, samples, owner):
     return str(folder / filename)
 
 
+def _measurements(home, state, path, code, owner, staged, pool):
+    """Choose the same assay axis for every chromosome, shard and restart.
+
+    Use the sealed observations in this job. A shard still needs its
+    unstaged neighbours from the frozen public file. Both supply the
+    same signed AD at admitted markers in configured order. Cache the
+    O(N) decision with the run and serialize only this census.
+    """
+    from .variants import Exclusions, _sites, _source
+
+    n = len(state["samples"])
+
+    def stripes(entries, width):
+        data = np.empty((width, n, 2), np.int32)
+        used = 0
+        for _, _, _, depths, _ in _sites(entries, n, Exclusions()):
+            data[used] = -1 if depths is None else depths
+            used += 1
+            if used == width:
+                yield data.swapaxes(0, 1)
+                used = 0
+                owner.progress()
+        if used:
+            yield data[:used].swapaxes(0, 1)
+
+    def batches(inputs, width, index):
+        groups = None
+        for name in state["contigs"]:
+            if name in staged:
+                with records.observation_reader(*runs._product(home, state, name), index_bytes=index) as reader:
+                    yield from qc.measurement_tiles(reader, reader.sites, width, owner, pool)
+            else:
+                # One header and one ordered cursor even for interleaved
+                # shards. Do not open it if an earlier tile settles the axis.
+                if groups is None:
+                    missing = [c for c in state["contigs"] if c not in staged]
+                    _, _, groups = inputs.enter_context(_source(path, missing, True))
+                _, entries = next(groups)
+                yield from stripes(entries, width)
+            owner.progress()
+
+    with runs._exclusive(home, owner.timeout, client=owner):
+        with owner.setup():
+            saved = runs._state(home)
+            if saved.get("measurement_code") == code:
+                return np.asarray(saved["measurements"], np.int64)
+            # At most one observation index beside the open source header.
+            index = max((records.estimated_index_bytes(runs._product(home, state, name)[0])
+                         for name in staged), default=0)
+            header = 512*(n+len(state["contigs"])) if len(staged) < len(state["contigs"]) else 0
+            width, space = qc.measurement_space(n, owner.limit-index-header)
+        with (owner.setup(workspace=index+header+space), ExitStack() as inputs,
+              closing(batches(inputs, width, index)) as tiles):
+            source = qc.overlap.representatives(n, tiles)
+        saved.update(measurement_code=code, measurements=source.tolist())
+        runs._publish(home / "run.json", saved)
+        return source
+
+
 def _estimate(client, job, lookup, pool):
-    name, ad, source, product, identity, size, options = job
+    name, ad, source, product, identity, size, options, measurements = job
 
     def count(positions, samples):
         return lookup(name, positions, samples, progress=client.progress)
@@ -146,7 +208,7 @@ def _estimate(client, job, lookup, pool):
     with ExitStack() as handles:
         with client.setup():
             reader = handles.enter_context(records.observation_reader(ad, source, index_bytes=size))
-        fit = qc.analyze(reader, client, options, count, pool=pool)
+        fit = qc.analyze(reader, client, options, count, pool=pool, measurements=measurements)
     with client.setup(client.maximum, extra_slot_bytes=2 << 20) as threads:
         write_assessment(product, identity, fit, threads=threads)
     return fit
@@ -190,7 +252,7 @@ def _in_worker(client, job):
 
 
 def _one(home, state, name, lookup, options, code, budget, timeout, target=None, note=None, pool=None,
-         owner=None, cold_sites=None, lanes=1):
+         owner=None, cold_sites=None, lanes=1, measurements=None):
     ad, source, identity, stored = _locations(home, state, name, options, code)
     product = stored / "assessment"
     folder = stored if target is None else target / ad.stem
@@ -198,7 +260,8 @@ def _one(home, state, name, lookup, options, code, budget, timeout, target=None,
         raise FileExistsError(f"unexpected quality report link at {folder}")
     folder.mkdir(parents=True, exist_ok=True)
     cancel = owner.cancelled if owner is not None else None
-    with (_workload(budget, budget.cpus, budget.capacity, timeout, cancelled=cancel, group=owner) as client,
+    with (_workload(budget, budget.cpus, budget.capacity, timeout, cancelled=cancel,
+                    group=owner, independent=True) as client,
           runs._exclusive(folder, timeout, client=client) as wait):
         start = monotonic()
         reuse = target is not None or product.exists()
@@ -207,7 +270,7 @@ def _one(home, state, name, lookup, options, code, budget, timeout, target=None,
         helpers = (pool, owner, lanes) if isinstance(pool, ProcessPoolExecutor) else None
         fit = None
         if not reuse:
-            job = name, ad, source, product, identity, size, options
+            job = name, ad, source, product, identity, size, options, measurements
             if helpers is None:
                 fit = _estimate(client, job, lookup, pool)
             else:
@@ -236,49 +299,46 @@ def _team(owner, count, fresh, rows, home, state, options, code, path, ready):
     decisions. Each process reads its own checkpoint and returns a summary.
     """
     if not fresh:
-        yield None, count
+        yield None, count, None
         return
-    n = len(state["samples"])
-    cells = sum(rows[name]["sites"] for name in fresh)*n
-    width = min(count, len(fresh), cells // 7_000_000)
-    admitted = False
-    if width >= 2:
-        with owner.setup():
-            # Include the largest eligible fit. Other fits can wait or
-            # shrink their tiles without parking an unusable interpreter.
-            work = 0
-            for name in fresh:
-                ad = _locations(home, state, name, options, code)[0]
-                index, _, length, deep = records.observation_plan(ad)
-                fixed, tile, peak = qc.workspace(n, length, state["bounds"][name],
-                                                  owner.limit-index, options, deep)
-                work = max(work, index+fixed+max(tile, peak))
-        # Warm interpreter, header and exported genotype cursor. Reserve
-        # pipes, tracker, per-task control channel and open output files.
-        interpreter = (192 << 20) + 512*(n+len(state["contigs"]))
-        with owner.file_capacity() as free:
-            width = min(width, max(0, free-8)//10)
-            while width >= 2:
-                if owner.reserve_pool(width, interpreter, work):
-                    admitted = True
-                    break
-                if not owner.short:
-                    break
-                width //= 2
-            owner.clear_request()
-    if admitted:
-        try:
-            tasks, directory = ready
-            with _workers(owner, ProcessPoolExecutor(
-                    width, mp_context=mp.get_context("forkserver"), initializer=_start,
-                    initargs=(tasks, directory, os.sched_getaffinity(0), path))) as pool:
-                yield pool, width
-        finally:
-            owner.starting = 0
-            owner.retired(width*interpreter)
-    else:
-        with _workers(owner, ThreadPoolExecutor(owner.node.cpus, thread_name_prefix="quality-worker")) as pool:
-            yield pool, count
+    # Share the inner team with the assay-wide comparison. Retire
+    # those threads before starting workers in separate processes.
+    with _workers(owner, ThreadPoolExecutor(owner.node.cpus, thread_name_prefix="quality-worker")) as pool:
+        measurements = _measurements(home, state, path, code, owner, rows, pool)
+        n = len(state["samples"])
+        cells = sum(rows[name]["sites"] for name in fresh)*n
+        width = min(count, len(fresh), cells // 7_000_000)
+        admitted = False
+        if width >= 2:
+            with owner.setup():
+                # Every child must fit beside this optional team. A long
+                # saved assessment can cost more to reopen than a new short
+                # one costs to fit, even though only the latter uses workers.
+                work = 0
+                pending = set(fresh)
+                for name in rows:
+                    ad = _locations(home, state, name, options, code)[0]
+                    index, _, length, deep = records.observation_plan(ad)
+                    fixed, tile, peak = qc.workspace(n, length, state["bounds"][name],
+                                                      owner.limit-index, options if name in pending else None, deep)
+                    work = max(work, index+fixed+max(tile, peak))
+            # Warm interpreter, header and exported genotype cursor. Reserve
+            # pipes, tracker, per-task control channel and open output files.
+            interpreter = (192 << 20) + 512*(n+len(state["contigs"]))
+            with owner.pool_capacity(width, interpreter, work, descriptors=(8, 10)) as grant:
+                width = grant
+                admitted = width >= 2
+        if not admitted:
+            yield pool, count, measurements
+            return
+    try:
+        tasks, directory = ready
+        with _workers(owner, ProcessPoolExecutor(
+                width, mp_context=mp.get_context("forkserver"), initializer=_start,
+                initargs=(tasks, directory, os.sched_getaffinity(0), path))) as pool:
+            yield pool, width, measurements
+    finally:
+        owner.retire_pool(width*interpreter)
 
 
 def quality(directory, *, budget, contigs=None, timeout_s=600, lanes=None, configured=False, note=None):
@@ -310,7 +370,7 @@ def render_quality(home, state, names, target, *, budget, timeout_s=600):
 
 def _publish(home, root, contigs, budget, timeout_s, *, state=None, read_only=False, lanes=None, configured=False,
              note=None, flag_names=None):
-    with _workload(budget, 1, budget.capacity, timeout_s, cancelled=Future()) as owner, ExitStack() as writers:
+    with _workload(budget, budget.cpus, budget.capacity, timeout_s, cancelled=Future()) as owner, ExitStack() as writers:
         with owner.setup():
             if state is None:
                 state = runs._state(home)
@@ -337,8 +397,7 @@ def _publish(home, root, contigs, budget, timeout_s, *, state=None, read_only=Fa
                 if read_only:
                     raise ValueError(f"missing quality assessment for {fresh[0]}")
                 tasks = qc.kernel_tasks()
-                if options["site_filter"]:
-                    tasks += tuple(variant_tasks(settings["input"]["vcf"]))
+                tasks += tuple(variant_tasks(settings["input"]["vcf"]))
         ready = None
         if fresh:
             ready = tasks, prepare(tasks, budget, timeout_s=timeout_s)["directory"]
@@ -349,11 +408,12 @@ def _publish(home, root, contigs, budget, timeout_s, *, state=None, read_only=Fa
         path = settings["input"]["vcf"]
         cold_sites = None if fresh else int(sizes.sum())
         with (nullcontext() if read_only else export_counter(path)) as lookup, _team(
-                owner, count, fresh, rows, home, state, options, code, path, ready) as (worker_pool, count):
+                owner, count, fresh, rows, home, state, options, code, path, ready) as (worker_pool, count, measurements):
             with _workers(owner, ThreadPoolExecutor(count, thread_name_prefix="quality-contig")) as team:
                 replies = _Replies(owner)
                 jobs = {name: replies.submit(team, _one, home, state, name, lookup, options, code, budget,
-                                              timeout_s, root if read_only else None, note, worker_pool, owner, cold_sites, count)
+                                              timeout_s, root if read_only else None, note, worker_pool, owner, cold_sites,
+                                              count, measurements)
                         for name in fresh + saved}
                 results = {name: replies.result(job) for name, job in jobs.items()}
         completed = {n: results[n] for n in names}

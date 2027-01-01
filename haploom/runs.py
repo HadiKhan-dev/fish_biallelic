@@ -7,6 +7,7 @@ simulation package. An invocation's resource ceilings never select results.
 """
 
 import csv
+import errno
 import hashlib
 import json
 import math
@@ -48,8 +49,10 @@ def _assembly_options(settings=None, *, feedback_rounds=None, saved=None):
         if saved is not None and choice != rounds:
             raise ValueError("feedback_rounds conflicts with the saved fit. Copy through discovery to change it.")
         rounds = choice
-    return dict(read_classes=_normalize_read_classes(values.get("read_classes", 3)),
-                feedback_rounds=rounds)
+    # The current assembly law exposes one linked observation process.
+    # Its odd class-count spellings therefore identify the same fit.
+    classes = _normalize_read_classes(values.get("read_classes", 3))
+    return dict(read_classes=1 if classes == 1 else 3, feedback_rounds=rounds)
 
 
 def _margin_stats(values):
@@ -322,16 +325,16 @@ def _tie_rows(quality, quality_dirs, fam_dir, disc_dirs, assembly):
 
     if fam_dir is not None:
         doc = _read(fam_dir / "summary.json")
-        pairs = doc["samples"] * (doc["samples"] - 1) // 2
+        pairs = doc["profile_pairs"]
         changed = doc["search_disagreement_pairs"]
         stats = _margin_stats([doc["search_margin_nats"]])
         # kinship.fit_families counts disagreements between two partitions
         # at any score difference. A disagreement is not a tie decision.
         rows.append(_row("selection", "", "relatedness", "family_search", "partition_comparison",
-                         "unordered sample pairs", f"{changed} of {pairs} pairs differ between search orders",
+                         "unordered profile pairs", f"{changed} of {pairs} pairs differ between search orders",
                          None, None, None, None, stats))
         stages_summary["relatedness"] = dict(
-            families=doc["families"], sample_pairs=pairs, search_disagreement_pairs=changed, margin_nats=stats,
+            families=doc["families"], profile_pairs=pairs, search_disagreement_pairs=changed, margin_nats=stats,
         )
 
     if disc_dirs:
@@ -1611,7 +1614,7 @@ def _copy_plan(target, home, state, chosen, through, family, panels, assembled=N
                 payloads.append((path, info.bytes, key, partial(path_store.verify, provisional=progress)))
     needed += sum(size for _, size, _, _ in payloads)
     if needed > shutil.disk_usage(target.parent).free:
-        raise MemoryError(f"copy requires at least {needed} bytes at {target.parent}")
+        raise OSError(errno.ENOSPC, f"copy requires at least {needed} bytes", str(target.parent))
     code_changes = [stage for stage, digest in state["code"].items() if current[stage] != digest]
     code_warnings = [
         f"{stage} code changed across copy cut; continuation requires explicit reuse_records=['{stage}']"

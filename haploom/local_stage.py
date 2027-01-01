@@ -10,9 +10,9 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import cached_property, partial
-from operator import call, index
+from operator import call
 from queue import Empty, SimpleQueue
-from threading import Event
+from threading import BoundedSemaphore, Event
 from time import monotonic, sleep
 from types import SimpleNamespace
 
@@ -49,11 +49,14 @@ _INTERPRETER = 192 << 20
 # Start at the next power of two. Reserving the theoretical 2N upfront
 # would make even small true dictionaries infeasible for large N.
 _INITIAL_ROWS = 32
+# The live pair matrix and the retained hypotheses grow independently.
+# Price one smaller doubling step for the first wave of discovery work.
+_BLOCK_ROOM = local.PanelRoom(_INITIAL_ROWS//2, _INITIAL_ROWS)
 
 
-def _start_worker(directory, affinity, progress, helpers, demand):
-    global _progress, _helpers, _demand
-    _progress, _helpers, _demand = progress, helpers, demand
+def _start_worker(directory, affinity, progress, helpers, demand, guard):
+    global _progress, _helpers, _demand, _guard
+    _progress, _helpers, _demand, _guard = progress, helpers, demand, guard
     if os.sched_getaffinity(0) != affinity:
         os.sched_setaffinity(0, affinity)
     seed_cache((*local.kernel_tasks(), "read-emissions"), directory=directory)
@@ -104,18 +107,29 @@ def _submit(pool, team, fn, *args, block=False):
 
     def advanced():
         nonlocal seen, loan
-        # A negative request recalls the loan. Only the child can
-        # acknowledge it, at a boundary after all helpers have joined.
-        current = team.helpers[slot]
-        if loan and current == 0:
-            team.release(loan * scratch, slots=loan)
-            loan = 0
-        if current > 0 and team.has_waiter():
-            current = team.helpers[slot] = -1
+        # The first width is only a hint. A wave may finish while we
+        # ask the controller. Recheck both counters before publishing,
+        # never holding the handoff lock during admission or release.
+        recall = loan and team.has_waiter()
         wanted = min(team.maximum-1, team.widths[slot])
-        if current >= 0 and loan < wanted:
-            loan += team.borrow_idle(scratch, wanted-loan)
-            team.helpers[slot] = loan
+        extra = team.borrow_idle(scratch, wanted-loan) if not recall and loan < wanted else 0
+        unused = extra
+        if team.guard.acquire(False):
+            try:
+                current = team.helpers[slot]
+                if loan and current == 0:
+                    unused += loan
+                    loan = 0
+                elif current > 0 and recall:
+                    team.helpers[slot] = -1
+                elif current >= 0 and extra and loan + extra <= team.widths[slot]:
+                    loan += extra
+                    team.helpers[slot] = loan
+                    unused = 0
+            finally:
+                team.guard.release()
+        if unused:
+            team.release(unused * scratch, slots=unused)
         # A request for more lanes does not count as progress.
         now = team.progress[slot]
         if now == seen:
@@ -174,7 +188,8 @@ def _fit_pool(client, executor):
 
 
 @contextmanager
-def _operators(budget, timeout_s, directory, samples, widths, workspace, *, rows=_INITIAL_ROWS, cancelled=None):
+def _operators(budget, timeout_s, directory, samples, widths, workspace, *, rows=_INITIAL_ROWS, cancelled=None,
+               owner=None):
     """Only move work across processes when there is time and RAM to repay it.
 
     The pilot measured one interpreter startup per ~6,000 active cells.
@@ -185,23 +200,12 @@ def _operators(budget, timeout_s, directory, samples, widths, workspace, *, rows
     # The guaranteed workspace already includes one full block. Each
     # additional interpreter needs somewhere to run a typical job.
     typical = _space(samples, int(np.median(widths)), rows)[0] if width >= 2 else 0
-    with _workload(budget, budget.cpus, budget.capacity, timeout_s, cancelled=cancelled) as team:
-        with team.file_capacity() as free:
-            # Three executor pipes and the first tracker and forkserver.
-            # Keep one stream and reader free during lazy child startup.
-            # Marker and memory bounds may be NumPy integers. RawArray
-            # treats a non-Python integer as a sequence of initial values.
-            room = team.room_after_drain() - workspace
-            width = index(min(width, max(0, free - 8 - 2)//2, (room+typical)//(_INTERPRETER+typical)))
-            while width >= 2:
-                if team.reserve_pool(width, _INTERPRETER, workspace+(width-1)*typical):
-                    break
-                if not team.short:
-                    width = 0
-                    break
-                width //= 2
-            admitted = width >= 2
-        if admitted:
+    with _workload(budget, budget.cpus, budget.capacity, timeout_s, cancelled=cancelled,
+                   group=owner, independent=True) as team:
+        # Three executor pipes, tracker, forkserver and one live reader.
+        with team.pool_capacity(width, _INTERPRETER, workspace, extra=typical, descriptors=(10, 2)) as grant:
+            width = grant
+        if width:
             try:
                 context = mp.get_context("forkserver")
                 team.rows = rows
@@ -213,17 +217,21 @@ def _operators(budget, timeout_s, directory, samples, widths, workspace, *, rows
                 overhead = workspace-typical
                 team.lanes = max(1, room//overhead) if overhead > 0 else budget.cpus
                 team.slots = deque(range(width))
+                # Bound extra block admissions across chromosomes. An extra
+                # block can use one of these interpreters. More would
+                # crowd the caller and starve the native sample lanes.
+                team.extra_blocks = BoundedSemaphore(width)
                 team.progress = context.RawArray("q", width)
                 team.helpers = context.RawArray("i", width)
                 team.widths = context.RawArray("i", width)
+                team.guard = context.Lock()
                 with _fit_pool(team, ProcessPoolExecutor(
                         width, mp_context=context, initializer=_start_worker,
                         initargs=(directory, os.sched_getaffinity(0), team.progress,
-                                  team.helpers, team.widths))) as pool:
+                                  team.helpers, team.widths, team.guard))) as pool:
                     yield partial(_submit, pool, team, block=True)
             finally:
-                team.starting = 0
-                team.retired(width * _INTERPRETER)
+                team.retire_pool(width * _INTERPRETER)
             return
     # A rejected reservation can still own a turn in the admission queue.
     # Leave the optional workload before borrowing the caller's own CPU.
@@ -282,7 +290,7 @@ class _Widths:
             return self._pop(self.keys[at-1])
 
 
-def _ordered_blocks(pool, client, space, work, items, *, width, commit=None, coalesce=None):
+def _ordered_blocks(pool, client, space, work, items, *, width, commit=None, coalesce=None, execute=call):
     """Admit the largest block that fits alongside the owner's first task.
 
     Commit replies immediately on the single publishing thread. Other
@@ -297,6 +305,7 @@ def _ordered_blocks(pool, client, space, work, items, *, width, commit=None, coa
             costs[n] = space(n)[0]
         sizes.append(costs[n])
     ready = _Widths(sizes)
+    extras = None if execute is call else execute.args[1].extra_blocks
     pending, borrowed, deadlines = {}, {}, {}
     done, failed = SimpleQueue(), Event()
     replies = {}
@@ -332,6 +341,11 @@ def _ordered_blocks(pool, client, space, work, items, *, width, commit=None, coa
 
         pending[i].add_done_callback(completed)
 
+    def release(charge):
+        client.release(charge)
+        if extras is not None:
+            extras.release()
+
     def publish(i, reply):
         if commit is None:
             replies[i] = reply
@@ -348,7 +362,16 @@ def _ordered_blocks(pool, client, space, work, items, *, width, commit=None, coa
             # Refill free slots even with a publication backlog. Completed
             # replies retain their own CPU and memory until committed.
             while ready.keys and len(borrowed)+1 < client.maximum and not failed.is_set():
-                choice = client.take(choose=ready)
+                # Never queue for an interpreter. The owner can
+                # always make progress using its own charged slot.
+                if extras is not None and not extras.acquire(False):
+                    break
+                choice = None
+                try:
+                    choice = client.take(choose=ready)
+                finally:
+                    if choice is None and extras is not None:
+                        extras.release()
                 if choice is None:
                     if not done.empty():
                         break
@@ -385,7 +408,7 @@ def _ordered_blocks(pool, client, space, work, items, *, width, commit=None, coa
                         del reply
             for i in completed:
                 if i in borrowed:
-                    client.release(borrowed.pop(i))
+                    release(borrowed.pop(i))
                 else:
                     owner = True
                     client.progress()
@@ -404,7 +427,7 @@ def _ordered_blocks(pool, client, space, work, items, *, width, commit=None, coa
         raise
     finally:
         for charge in borrowed.values():
-            client.release(charge)
+            release(charge)
     if requested:
         raise requested.request()
 
@@ -432,10 +455,11 @@ def _samples(client, pool, scratch, fn, starts, *, slot=None, batches=None):
     while first < len(starts):
         end = len(starts)
         if client is None:
-            _demand[slot] = end-first-1
-            lanes = _helpers[slot]
-            if lanes < 0:
-                lanes = _helpers[slot] = 0
+            with _guard:
+                _demand[slot] = end-first-1
+                lanes = _helpers[slot]
+                if lanes < 0:
+                    lanes = _helpers[slot] = 0
             # Revisit capacity at least once per sample sweep, or
             # after each wider grant has consumed one job per lane.
             end = min(end, first + max(batches, lanes+1))
@@ -466,9 +490,10 @@ def _samples(client, pool, scratch, fn, starts, *, slot=None, batches=None):
             # Only this child can acknowledge the release. No helper
             # is live here. A subsequent map can ask for more again.
             needed = len(starts)-end-1 if end < len(starts) else batches-1
-            _demand[slot] = needed
-            if _helpers[slot] < 0 or _helpers[slot] > max(needed, batches-1):
-                _helpers[slot] = 0
+            with _guard:
+                _demand[slot] = needed
+                if _helpers[slot] < 0 or _helpers[slot] > max(needed, batches-1):
+                    _helpers[slot] = 0
     return ()
 
 
@@ -538,19 +563,13 @@ class _Plan:
         return sum(self.widths)
 
 
-def _working_map(owner, rate, settings):
-    """Use the staged distances until an actual fallback-rate change.
+def _map_space(rate, settings):
+    return (0, 0) if rate is None else runs._map_bytes(settings)
 
-    QC already summed the original map between retained sites. Rebuilding
-    the same sums on a different grid would discard exact training fits.
-    Discovery and assembly consume this same map decision.
-    """
-    if rate is None:
-        return None
-    with owner.setup():
-        retained, loading = runs._map_bytes(settings)
-    with owner.setup(workspace=loading, retain=retained):
-        return runs._map(settings, working_rate=rate)
+
+def _working_map(rate, settings):
+    """Discovery and assembly share one decision on changing uncovered distances."""
+    return None if rate is None else runs._map(settings, working_rate=rate)
 
 
 def _evidence(row, working):
@@ -564,34 +583,45 @@ def _evidence(row, working):
     return fit, gaps
 
 
-@contextmanager
-def _plans(client, state, paths, target_cm, working=None):
-    """Count projected markers, not raw record spans, for the next grants."""
+def _plans(client, state, paths, target_cm, price, *, settings=None, rate=None, pilot=None):
+    """Price the actual marker layout and its continuation under one lease."""
     n = len(state["samples"])
     with client.setup():
         sizes = {c: records.index_plan(path[0]) for c, path in paths.items()}
         cost = {c: size + resident(n, m, state["bounds"][c]) + 100*m
                 for c, (size, _, m) in sizes.items()}
-
-    def layout(c):
-        fit, gaps = _evidence(paths[c], working)
-        spans = partition(gaps, fit.discovery, fit.information, target_morgans=discovery_morgans(target_cm))
-        bp = fit.positions_bp[fit.kept] if working is None else None
-        widths, mids = local._layout(spans, fit.discovery, bp)
-        return _Plan(cost[c], sizes[c][0], spans, widths, mids)
-
-    scratch = max(cost.values())
+        mapped, loading = _map_space(rate, settings)
+    scratch = max(cost.values(), default=0)
     reserve = sum(1024+128*m for _, _, m in sizes.values())
-    with client.setup(workspace=scratch+reserve, retain=reserve), _workers(
-            client, ThreadPoolExecutor(client.maximum)) as team:
-        layouts = _ordered(team, client, layout, paths, scratch, owner_bytes=scratch)
-        plans = dict(zip(paths, layouts, strict=True))
-    retained = min(reserve, sum(1024+256*len(p.spans) for p in plans.values()))
-    client.retired(reserve - retained)
-    try:
-        yield plans
-    finally:
-        client.retired(retained)
+    index = (1 << 20) if pilot is not None else 0
+
+    def load(handles):
+        working = _working_map(rate, settings)
+
+        def layout(c):
+            fit, gaps = _evidence(paths[c], working)
+            spans = partition(gaps, fit.discovery, fit.information, target_morgans=discovery_morgans(target_cm))
+            bp = fit.positions_bp[fit.kept] if working is None else None
+            widths, mids = local._layout(spans, fit.discovery, bp)
+            # _evidence retains the original interval array precisely
+            # when this chromosome needs no projection at the new rate.
+            return _Plan(cost[c], sizes[c][0], spans, widths, mids), gaps is fit.intervals_morgans
+
+        plans, unchanged = {}, set()
+        with _workers(client, ThreadPoolExecutor(client.maximum)) as team:
+            layouts = _ordered(team, client, layout, paths, scratch, owner_bytes=scratch)
+            for name, (plan, original) in zip(paths, layouts, strict=True):
+                plans[name] = plan
+                if original:
+                    unchanged.add(name)
+        previous = None
+        if pilot is not None:
+            previous = handles.enter_context(local_store.pilot_folds(*pilot, unchanged=unchanged))
+        retained = mapped + index + min(reserve, sum(1024+256*len(p.spans) for p in plans.values()))
+        request, needed = price(plans, previous, client.limit-retained)
+        return (plans, working, previous, request), retained, needed
+
+    return client.prepared(max(loading, mapped + max(2*index, index+reserve+scratch)), load)
 
 
 def _read(row, plan, handles, working=None):
@@ -600,14 +630,14 @@ def _read(row, plan, handles, working=None):
     return fit, reader, gaps, plan.spans
 
 
-def _sized(fit, *args, required=None):
+def _sized(fit, *args, required=None, initial=None):
     """Enlarge the reservation before computing a new count.
 
     The search reports the first panel that would exceed reserved space.
     Only such a request restarts admission. Preserve the committed prefix,
     never truncate inference, and let genuine memory failures propagate.
     """
-    room = local.PanelRoom.limits(_INITIAL_ROWS)
+    room = initial if initial is not None else local.PanelRoom.limits(_INITIAL_ROWS)
     if required is not None and not room.covers(*required):
         room = room.merged(required)
     while True:
@@ -668,6 +698,23 @@ def _space(samples, width, rows=_INITIAL_ROWS):
     return work, scratch
 
 
+def _block_room(rows, samples, widths, cpus, room, shared):
+    """Prepay the next doubling only if it fits across a full wave.
+
+    Keep the largest resident input alongside one private worker
+    and its widest block per active slot. Under a
+    24 GiB shared grant the smaller reservation halved elapsed time.
+    With ample space, avoid making wide searches repeat their first
+    nominations. Actual admissions still charge every concurrent buffer.
+    """
+    larger = rows.merged(local.PanelRoom.limits(_INITIAL_ROWS))
+    lanes = min(cpus, len(widths))
+    peak = _space(samples, max(widths, default=0), larger)[0]
+    # Even an empty selection opens its chromosome owner in _jobs.
+    work = shared(larger) + max(1, lanes)*peak + lanes*_INTERPRETER
+    return larger if work <= room else rows
+
+
 def _team_space(cpus, n, width, rows):
     # Eight useful sample slots needed 1.18 s on the dense control.
     # Two idle interpreters left just one slot for 5.39 s.
@@ -701,12 +748,42 @@ def _jobs(client, shared, samples, width, rows=_INITIAL_ROWS, *, block_pool=None
 def strict_pilot(client, state, paths, directory, checkpoint, key, target_cm):
     """Choose blocks under configured distances before opening AD readers."""
     paths = {c: paths[c] for c in state["included"]}
-    with _plans(client, state, paths, target_cm) as plans:
-        selected = local._pilot_selection({c: p.midpoints for c, p in plans.items()})
-        work = [(c, i) for c, indices in selected.items() for i in indices]
-        estimate, prior = _sized(_pilot, client, paths, plans, work, directory,
-                                 checkpoint, key, len(state["samples"]))
-    return estimate, selected, prior
+    n = len(state["samples"])
+
+    def run(*, rows):
+        def price(plans, previous, room):
+            selected = local._pilot_selection({c: p.midpoints for c, p in plans.items()})
+            work = [(c, i) for c, indices in selected.items() for i in indices]
+            widths = [plans[c].widths[i] for c, i in work]
+            width = max(widths, default=0)
+            # 31 points per sample-block plus space for the mixture scan.
+            scores = 640*n*len(work) + (4 << 20)
+            # At least one complete input has to fit beside the score
+            # table. Other contigs can be opened in later groups.
+            fixed = scores + max((plans[c].base for c in selected), default=0)
+            available = _block_room(rows, n, widths, client.maximum, room, lambda _: fixed)
+            scratch = _space(n, width, available)[0]
+            # A window owns one index per chromosome. Bound the number
+            # of open files and the joint working set independently.
+            batches, active, size, peak = [], {}, scores, scores
+            for c in dict.fromkeys(c for c, _ in work):
+                charge = plans[c].base
+                if active and (len(active) >= client.maximum or size+charge+scratch > room):
+                    batches.append(active)
+                    active, size = {}, scores
+                active[c] = plans[c]
+                size += charge
+                peak = max(peak, size)
+            if active:
+                batches.append(active)
+            return (available, selected, work, widths, width, batches, peak), peak+scratch
+
+        with _plans(client, state, paths, target_cm, price) as (_, _, _, inputs):
+            available, selected, *args = inputs
+            estimate, prior = _pilot(client, paths, directory, checkpoint, key, n, *args, rows=available)
+            return estimate, selected, prior
+
+    return _sized(run, initial=_BLOCK_ROOM)
 
 
 def _pilot_block(data):
@@ -718,29 +795,7 @@ def _pilot_block(data):
     return score, proposals
 
 
-def _pilot(client, paths, plans, work, directory, checkpoint, key, n, *, rows):
-    used = list(dict.fromkeys(c for c, _ in work))
-    widths = [plans[c].widths[i] for c, i in work]
-    width = max(widths, default=0)
-    # 31 points per sample-block plus space for the mixture scan.
-    scores = 640*n*len(work) + (4 << 20)
-    scratch = _space(n, width, rows)[0]
-    # Consecutive blocks from one chromosome share an index. Limit each
-    # window to the live CPU, memory and descriptor capacity. Selecting a
-    # pilot on fragmented references must not open a file per contig.
-    batches, active, peak = [], {}, 0
-    size = scores + scratch
-    for c in used:
-        charge = plans[c].base
-        if active and (len(active) >= client.maximum or size+charge > client.limit-client.held):
-            batches.append(active)
-            active, size = {}, scores + scratch
-        active[c] = plans[c]
-        size += charge
-        peak = max(peak, size)
-    if active:
-        batches.append(active)
-
+def _pilot(client, paths, directory, checkpoint, key, n, work, widths, width, batches, shared, *, rows):
     def pilot_one(job):
         c, i = job
         fit, reader, gaps, spans = sources[c]
@@ -748,10 +803,9 @@ def _pilot(client, paths, plans, work, directory, checkpoint, key, n, *, rows):
         score, result = _on_counts(execute, _pilot_block, data)
         return score, None if result is None else (c, at, data.gaps, result)
 
-    shared = max(scores, peak - scratch)
     needed = shared + _team_space(client.maximum, n, width, rows)
     with _operators(client.node, client.timeout, directory, n, widths, needed,
-                    rows=rows, cancelled=client.cancelled) as execute, _jobs(
+                    rows=rows, cancelled=client.cancelled, owner=client) as execute, _jobs(
             client, shared, n, width, rows=rows) as (blocks, samples), local_store.pilot_progress(
             checkpoint, key, work) as stream:
         prior = len(stream.scores)
@@ -772,8 +826,8 @@ def _pilot(client, paths, plans, work, directory, checkpoint, key, n, *, rows):
                                     break
                                 sources[c] = _read(paths[c], batch[c], handles)
                             pos += 1
-                    for _ in blocks(pilot_one, remaining[start:pos], commit=stream.append,
-                                    coalesce=stream.batch, width=lambda job: plans[job[0]].widths[job[1]]):
+                    for _ in blocks(pilot_one, remaining[start:pos], execute=execute, commit=stream.append,
+                                    coalesce=stream.batch, width=lambda job: batch[job[0]].widths[job[1]]):
                         pass
                     sources.clear()
         scores = (stream.scores[job] for job in work if stream.scores[job] is not None)
@@ -819,8 +873,7 @@ def _footprint(plan, samples, rows, decoded):
 
 
 def _calculate(client, name, path, working, outlier, product, key, publish, plan, execute, n, *, rows,
-               block_pool=None, sample_pool=None, previous=None):
-    prior = local_store.progress_info(product, key)
+               block_pool=None, sample_pool=None, previous=None, prior):
     shared = _footprint(plan, n, rows, _decoded_space(prior))
     with _jobs(client, shared, n, plan.peak, rows, block_pool=block_pool,
                sample_pool=sample_pool) as (blocks, samples), ExitStack() as handles:
@@ -831,7 +884,7 @@ def _calculate(client, name, path, working, outlier, product, key, publish, plan
 
         with local_store.panel_progress(product, key, spans) as progress:
             prior = len(progress.initial), len(progress.selected)
-            ordered = partial(blocks, width=plan.widths.__getitem__, coalesce=progress.batch)
+            ordered = partial(blocks, width=plan.widths.__getitem__, coalesce=progress.batch, execute=execute)
             lookup = partial(previous, name) if previous is not None else None
             result = local._contig(spans, load, outlier, None, ordered, progress,
                                    partial(_on_counts, execute), lookup)
@@ -877,7 +930,7 @@ def _publish(home, state, names, target, *, budget, timeout_s, note=None, lanes=
     def product(c):
         return _path(home, state, c) / "panels"
 
-    def one(c, execute, rows, block_pool, sample_pool, width, *, wait_started=None):
+    def one(c, execute, rows, block_pool, sample_pool, width, plans, working, previous, *, wait_started=None):
         key = _key(state, c, family)
         path = product(c)
         folder = target / path.parent.name
@@ -885,11 +938,19 @@ def _publish(home, state, names, target, *, budget, timeout_s, note=None, lanes=
             raise ValueError("unexpected local report link")
         lock = folder if reading else path.parent
         lock.mkdir(parents=True, exist_ok=True)
-        with _workload(budget, budget.cpus, budget.capacity, timeout_s, cancelled=cancelled) as client:
+        parent = owner if execute is call else execute.args[1]
+        with _workload(budget, budget.cpus, budget.capacity, timeout_s, cancelled=cancelled,
+                       group=parent, independent=True) as client:
             with runs._exclusive(lock, client=client):
                 lock_wait = 0.0 if wait_started is None else monotonic() - wait_started[0]
                 start = monotonic()
-                reuse = reading or local_store.progress_info(path, key).complete
+                prior = local_store.progress_info(path, key)
+                # A peer can commit between admission and this claim.
+                # Reprice a larger decoder with the optional team out
+                # of the way, before opening a single reader or fit.
+                if _decoded_space(prior) > decoded[c]:
+                    return None
+                reuse = reading or prior.complete
 
                 def publish(panels, prior=None):
                     if prior is None:
@@ -933,28 +994,67 @@ def _publish(home, state, names, target, *, budget, timeout_s, note=None, lanes=
                         return publish(result)
                 return _calculate(client, c, paths[c], working, family[1], path, key,
                                   publish, plans[c], execute, n, rows=rows,
-                                  block_pool=block_pool, sample_pool=sample_pool, previous=previous)
+                                  block_pool=block_pool, sample_pool=sample_pool, previous=previous, prior=prior)
 
-    results, plans, decoded = {}, {}, {}
+    results, decoded = {}, {}
 
     def batch(*, rows):
-        # Size optional interpreters around this round's actual peak. An
-        # expansion releases the whole team before re-admission, and only
-        # unfinished chromosomes need another turn.
+        # Price the largest mandatory block separately from the full
+        # sample team. Only the latter controls optional interpreters.
         remaining = [c for c in names if c not in results]
+        while remaining:
+            remaining = plan_remaining(remaining, rows)
+
+    def plan_remaining(remaining, rows):
+        nonlocal directory
+        pending = {}
+        with owner.setup():
+            for c in remaining:
+                info = local_store.progress_info(product(c))
+                decoded[c] = _decoded_space(info)
+                if not reading and not info.complete:
+                    pending[c] = paths[c]
+        if pending and directory is None:
+            tasks = (*local.kernel_tasks(), "read-emissions")
+            if runs._map_settings(settings)[0]:
+                tasks += ("map",)
+            directory = prepare(tasks, budget, timeout_s=timeout_s)["directory"]
+
+        def price(plans, previous, room):
+            widths = [w for plan in plans.values() for w in plan.widths]
+
+            def shared(proposed):
+                return max((_footprint(plan, n, proposed, decoded[c]) for c, plan in plans.items()), default=0)
+
+            minimum = rows
+            if previous is not None and previous.required and not minimum.covers(*previous.required):
+                minimum = minimum.merged(previous.required)
+            available = _block_room(minimum, n, widths, budget.cpus, room, shared)
+            mandatory = peak = 0
+            for c in remaining:
+                space = unit = decoded[c]
+                if c in plans:
+                    plan = plans[c]
+                    fixed = _footprint(plan, n, available, space)
+                    unit = fixed + _space(n, plan.peak, available)[0]
+                    space = fixed + _team_space(budget.cpus, n, plan.peak, available)
+                mandatory = max(mandatory, unit)
+                peak = max(peak, space)
+            return (available, widths, peak), mandatory
+
+        with _plans(owner, state, pending, target_cm, price, settings=settings, rate=rate if pending else None,
+                    pilot=pilot if pending else None) as inputs:
+            plans, working, previous, (available, widths, peak) = inputs
+            return dispatch(remaining, plans, working, previous, available, widths, peak)
+
+    def dispatch(remaining, plans, working, previous, rows, widths, peak):
         order = list(_largest_first((c for c in remaining if c in plans), lambda c: plans[c].sites))
         order.extend(_largest_first((c for c in remaining if c not in plans), decoded.__getitem__))
-        widths, peak = [], 0
-        for c in order:
-            space = decoded[c]
-            if c in plans:
-                plan = plans[c]
-                widths.extend(plan.widths)
-                space = _footprint(plan, n, rows, space) + _team_space(budget.cpus, n, plan.peak, rows)
-            peak = max(peak, space)
-        larger = None
-        with _operators(budget, timeout_s, directory, n, widths, peak, rows=rows, cancelled=cancelled) as execute, _workload(
-                budget, 1, budget.capacity, timeout_s, cancelled=cancelled) as client, ExitStack() as tasks:
+        larger, repriced = None, []
+        with (_operators(budget, timeout_s, directory, n, widths, peak, rows=rows, cancelled=cancelled,
+                         owner=owner) as execute,
+              _workload(budget, 1, budget.capacity, timeout_s, cancelled=cancelled, group=owner) as client,
+              ExitStack() as tasks):
             # Per chromosome: reader, checkpoint, lock and seven report files.
             with client.file_capacity() as free:
                 room = budget.cpus if execute is call else execute.args[1].lanes
@@ -974,7 +1074,7 @@ def _publish(home, state, names, target, *, budget, timeout_s, note=None, lanes=
             while todo or deferred or inflight:
                 while not larger and todo and len(inflight) < width:
                     c = todo.popleft()
-                    fut = pool.submit(one, c, execute, rows, block_pool, sample_pool, width,
+                    fut = pool.submit(one, c, execute, rows, block_pool, sample_pool, width, plans, working, previous,
                                       wait_started=waiting.get(c))
                     inflight[fut] = c
                 if not inflight:
@@ -996,7 +1096,11 @@ def _publish(home, state, names, target, *, budget, timeout_s, note=None, lanes=
                 for fut in done:
                     c = inflight.pop(fut)
                     try:
-                        results[c] = fut.result()
+                        ready = fut.result()
+                        if ready is None:
+                            repriced.append(c)
+                        else:
+                            results[c] = ready
                         made_progress = True
                     except runs._WriterBusy as peer:
                         peer.defer(waiting, c, timeout_s)
@@ -1005,35 +1109,17 @@ def _publish(home, state, names, target, *, budget, timeout_s, note=None, lanes=
                         larger = need.required.merged(larger)
         if larger:
             raise larger.request()
+        return repriced
 
-    directory = previous = None
+    directory = pilot = None
     with ExitStack() as stack:
         if not reading:
             runs._record_code(home, stage, state["code"][stage], timeout_s, writers=stack)
         owner = stack.enter_context(_workload(budget, budget.cpus, budget.capacity, timeout_s, cancelled=cancelled))
-        with owner.setup():
-            for c in names:
-                info = local_store.progress_info(product(c))
-                decoded[c] = _decoded_space(info)
-                if not reading and not info.complete:
-                    plans[c] = paths[c]
-        if plans:
-            tasks = (*local.kernel_tasks(), "read-emissions")
-            if runs._map_settings(settings)[0]:
-                tasks += ("map",)
-            directory = prepare(tasks, budget, timeout_s=timeout_s)["directory"]
-            working = _working_map(owner, rate, settings)
-            # Explicit reuse of an older family fit retains its outlier
-            # estimate. Its local training results belong to the old fitter.
-            if family[2] is not None and state["code"]["relatedness"] == _revision():
-                # The automatic pilot binds the included chromosomes.
-                # Its bounded frame index is shared by all readers.
-                with owner.setup(workspace=2 << 20, retain=1 << 20):
-                    previous = stack.enter_context(local_store.pilot_folds(
-                        home / "relatedness" / "pilot", (family[0], None, family[2]),
-                        unchanged=plans if working is None else ()))
-            plans = stack.enter_context(_plans(owner, state, plans, target_cm, working))
-        _sized(batch, required=previous.required if previous is not None else None)
+        # The automatic pilot binds the included chromosomes.
+        if not reading and family[2] is not None and state["code"]["relatedness"] == _revision():
+            pilot = home / "relatedness" / "pilot", (family[0], None, family[2])
+        _sized(batch, initial=_BLOCK_ROOM)
         blocks = sum(summary["blocks"] for summary, _ in results.values())
         with owner.setup(workspace=96*blocks + 8192*len(names)):
             ambiguity = local_store.ambiguity_summary(results[c][1] for c in names)

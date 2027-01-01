@@ -179,9 +179,19 @@ def run(source, *, output=None, checkpoints=None, cores=None, memory_limit=None,
     Pass a sequence for contigs, exclude and reuse_records. An empty
     exclusion list restores the analysis of all configured contigs.
     """
-    for key, value in (("contigs", contigs), ("exclude", exclude), ("reuse_records", reuse_records)):
-        if value is not None and (isinstance(value, str) or not value and key != "exclude"):
+    def selection(key, value):
+        if value is None:
+            return None
+        if isinstance(value, str):
             raise ValueError(f"supply a list of {key}")
+        items = tuple(value)
+        if not items and key != "exclude":
+            raise ValueError(f"supply a list of {key}")
+        return items
+
+    contigs = selection("contigs", contigs)
+    exclude = selection("exclude", exclude)
+    reuse_records = selection("reuse_records", reuse_records)
     if feedback_rounds is not None:
         from .scenario import _normalize_feedback_rounds
 
@@ -194,11 +204,15 @@ def run(source, *, output=None, checkpoints=None, cores=None, memory_limit=None,
         configure()
         from .runs import run as execute
 
-        return execute(source, output=output, checkpoints=checkpoints, cores=cores, memory_limit=memory_limit,
-                       stop_after=stop_after, contigs=contigs, exclude=exclude, lanes=lanes, scratch=scratch,
-                       progress_minutes=progress_minutes, timeout_s=timeout_s,
-                       reuse_records=reuse_records, profile=profile, outlier_rate=outlier_rate,
-                       feedback_rounds=feedback_rounds)
+        try:
+            return execute(source, output=output, checkpoints=checkpoints, cores=cores, memory_limit=memory_limit,
+                           stop_after=stop_after, contigs=contigs, exclude=exclude, lanes=lanes, scratch=scratch,
+                           progress_minutes=progress_minutes, timeout_s=timeout_s,
+                           reuse_records=reuse_records, profile=profile, outlier_rate=outlier_rate,
+                           feedback_rounds=feedback_rounds)
+        except FileExistsError as exc:
+            # A conflicting output is a usage error (CLI status 2).
+            raise ValueError(str(exc)) from exc
 
     command = [sys.executable, "-P", "-m", "haploom", "run", str(Path(source).resolve())]
     for key, value in (("--output", output), ("--checkpoints", checkpoints), ("--cores", cores),

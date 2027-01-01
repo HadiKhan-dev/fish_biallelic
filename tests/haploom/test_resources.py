@@ -2,7 +2,7 @@
 
 import os
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from threading import Event
 
 import numpy as np
@@ -494,7 +494,11 @@ def test_sparse_admission_scales_with_deep_input_cells():
     settings = quality.switches({})
     size, unit, low = quality.workspace(n, m, 16_000_000, node.capacity, settings, 0)
     _, _, high = quality.workspace(n, m, 16_000_000, node.capacity, settings, n*m)
-    assert high-low == 256*n*m
+    # The graph and histogram are successive peaks. Compare two
+    # histograms larger than the graph to isolate the deep-cell cost.
+    _, _, half = quality.workspace(n, m, 16_000_000, node.capacity, settings, n*m//2)
+    assert high-half == 256*n*m//2
+    assert low <= half and low < node.capacity < high
     with resources._workload(node, 1, node.capacity, 1) as a, resources._workload(
             node, 1, node.capacity, 1) as b:
         assert a.reserve(size, unit, peak=low)
@@ -820,6 +824,93 @@ def test_cached_ordered_replies_cannot_mask_a_stalled_or_failed_peer(failure, mo
         with pytest.raises(ValueError if failure else TimeoutError):
             q.result(b)
         c.cancel()
+
+
+@pytest.mark.parametrize("owned", [False, True])
+@pytest.mark.parametrize("hint", [0, 2, 30])
+def test_ordered_work_uses_actual_grants_and_returns_unused_slots(owned, hint, monkeypatch):
+    # The hint predicts the next lease. It must neither limit the job
+    # stream nor leak the unused part of a grant at the end of the stream.
+    pool_size, size = 4, 1 << 20
+    node = NodeBudget(pool_size, 3*size, resident_bytes=0)
+    requests = []
+
+    class Items:
+        current = 0
+
+        def __iter__(self):
+            return self
+
+        def __length_hint__(self):
+            return hint
+
+        def __next__(self):
+            if self.current >= 5:
+                raise StopIteration
+            self.current += 1
+            return self.current
+
+    with (resources._workload(node, pool_size, node.capacity, 5.) as client,
+          ThreadPoolExecutor(pool_size) as team,
+          client.setup(workspace=size) if owned else nullcontext()):
+        before = node.snapshot()
+        take = client.take
+
+        def record(*args, **kwargs):
+            result = take(*args, **kwargs)
+            if result:
+                requests.append(int(result))
+            assert client.held == client.cpus*size <= 3*size
+            return result
+
+        monkeypatch.setattr(client, "take", record)
+        owner = size if owned else None
+        work = resources._ordered(team, client, lambda i: i*i, Items(), size, owner_bytes=owner)
+        assert list(work) == [1, 4, 9, 16, 25]
+        assert client.cpus == before.cpus and client.held == before.reserved_bytes
+        if hint >= 2:
+            assert max(requests) >= 2
+        else:
+            assert max(requests) == 1
+    assert node.snapshot().reserved_bytes == node.snapshot().cpus == 0
+
+
+@pytest.mark.parametrize("trouble", ["early", "producer", "worker"])
+def test_ordered_partial_wave_releases_on_interruption(trouble):
+    size = 1 << 20
+    node = NodeBudget(4, 4*size, resident_bytes=0)
+
+    class Items:
+        def __init__(self):
+            self.jobs = iter(range(5))
+
+        def __iter__(self):
+            return self
+
+        def __length_hint__(self):
+            return 5
+
+        def __next__(self):
+            x = next(self.jobs)
+            if trouble == "producer" and x == 2:
+                raise ValueError("producer")
+            return x
+
+    def calculate(x):
+        if trouble == "worker" and x == 1:
+            raise ValueError("worker")
+        return x
+
+    with resources._workload(node, 4, node.capacity, 5.) as client, ThreadPoolExecutor(4) as team:
+        results = resources._ordered(team, client, calculate, Items(), size)
+        if trouble == "early":
+            assert next(results) == 0
+            results.close()
+        else:
+            with pytest.raises(ValueError, match=trouble):
+                list(results)
+        assert client.held == client.cpus == 0
+        assert node.snapshot().reserved_bytes == node.snapshot().cpus == 0
 
 
 def test_admitted_result_can_grow_while_another_client_queues():

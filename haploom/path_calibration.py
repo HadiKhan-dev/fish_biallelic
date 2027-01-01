@@ -131,7 +131,7 @@ def _link_rates(data, blocks, grid, sites):
     for _ in grid.map_work(predict, tasks()):
         pass
     del cavity
-    incidence, rates = _rates(values, grid.map_work)
+    incidence, rates = _rates(values, grid.map_work, precision=data.raw.precision)
     step = max(1, 8192//len(bg))
 
     def scale(start):

@@ -379,14 +379,14 @@ class Shared:
         g = self._rng("region", self._contig, sample)
         return self.site * _lognormal(_log_variance(self._model.region_depth_cv), keys, g)[index]
 
-    def target(self, sample, generator, *, with_envelope=False):
+    def target(self, sample, generator, *, with_envelope=False, regional=None):
         """Return multipliers of unimpaired sample depth, including dropout.
 
         Optionally return (masked, pre_mask) for chimeric read placement.
         Both arrays then include compensation and share the same regional
         and dispersion draws. Treat them as read-only as they may coincide.
         """
-        target = self.regional(sample)
+        target = self.regional(sample) if regional is None else regional.copy()
         n = len(target)
         alpha = self._model.count_dispersion
         if n and alpha:

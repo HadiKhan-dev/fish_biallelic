@@ -46,6 +46,7 @@ def _fixture():
                        2., "adopt", .5, "adopted", "precision weighting", 4., "outside interval")
     return Relatedness(
         family_of=np.array([1, 2, 0, 1, 3, 2]), members=([2], [0, 3], [1, 5], [4]), parents=parents,
+        profile_index=np.arange(len(samples)), parent_profile=parents.copy(),
         support=np.array([.4, .5, .6, .7, 1., .2]),
         parent_support=np.array([[np.nan,np.nan],[np.nan,np.nan],[0.,np.nan],[1., .4]]),
         half_sib=np.array([[0, 1]]), half_sib_gain=np.array([4.3]), score=-181., search="content",
@@ -78,7 +79,7 @@ def test_sparse_family_ids_slot_zero_and_conditional_support(tmp_path):
     assert slots[4]["sample_index"] == "0" and slots[4]["sample"] == "β,1"
     assert slots[4]["slot_support"] == "0.0" and slots[4]["latent_class"] == ""
     assert slots[5] == dict(family="2", slot="2", kind="latent", sample_index="", sample="",
-                            slot_support="", latent_class="2")
+                            slot_support="", latent_class="2", profile_index="")
     assert slots[7]["sample"] == "NA" and slots[7]["kind"] == "sampled"
     families = _rows(tmp_path, "families")
     assert [r["rate_status"] for r in families] == ["", "used", "no supported linkage", ""]

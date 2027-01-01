@@ -327,7 +327,7 @@ def test_first_success_initializes_only_supported_later_models(monkeypatch, fail
 
     def fit(hist, start, *spec, **kwargs):
         # Reproduce numerical failures without depending on a particular
-        # SciPy line search to fail on this platform.
+        # fit becoming ill-conditioned on this platform.
         starts.append(start.name)
         if fail_all or spec == (False,False,True):
             raise RuntimeError("did not converge")
@@ -351,8 +351,11 @@ def test_first_success_initializes_only_supported_later_models(monkeypatch, fail
     else:
         assert starts == ["initial"]*2 + ["sample_binomial_fair"]*4
         expected = ((False,False,False), (True,False,False), (False,True,True), (True,True,True))
-        assert [len(work) for work,_ in batches] == [1, 1, 4]
-        assert batches[-1] == (expected, (2 << 20) + 96*8 + 4096*3)
+        # Finish the two remaining binomial fits before passing their
+        # available parameters to the corresponding dispersed fits.
+        assert [len(work) for work,_ in batches] == [1, 1, 2, 2]
+        assert batches[-2][0] + batches[-1][0] == expected
+        assert all(space == (2 << 20) + 96*8 + 4096*3 for _, space in batches)
         assert d["failures"]["sample_binomial"] == "nonfinite objective"
         assert d["models"][0] == "sample_binomial_fair"
         assert list(d["iterations"]) == d["models"]
@@ -408,6 +411,7 @@ def test_fold_ownership_survives_tiles_gaps_high_depth_and_identical_profiles():
     ad[3] = ad[2]  # exact tie, including the high tail
     dense = fit_reads(ad,bp)
     passes = []
+    waves = []
 
     def batches():
         passes.append(1)
@@ -417,10 +421,13 @@ def test_fold_ownership_survives_tiles_gaps_high_depth_and_identical_profiles():
     def reverse(fn, specifications, additional_bytes, parts):
         # Complete the independent fits in the opposite order and collect
         # in specification order, as required of the managed scheduler.
-        assert len(specifications) in (1,7)
+        waves.append(len(specifications))
         return [fn(spec) for spec in reversed(specifications)][::-1]
 
     split = fit_read_tiles(batches,4,span=(bp[0],bp[-1]),map_fits=reverse)
+    # The common fit precedes the remaining three binomial fits.
+    # All four dispersions can then start from their matching fits.
+    assert waves == [1, 3, 4]
     assert len(passes) == 2
     assert dense.diagnostics["status"] == split.diagnostics["status"] == "fitted"
     for field in ("zero","observed","partial","train","held","exposure","held_starts","models",

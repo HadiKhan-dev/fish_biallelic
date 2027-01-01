@@ -147,7 +147,10 @@ def _component_rows(r, a, ends, e, q, rho, derivatives):
     limit = 0
     if inv:
         for j in range(len(r)):
-            limit = max(limit, min(_PREFIX, r[j]+a[j]))
+            # Deeper counts use the analytic tail and never index this table.
+            depth = r[j]+a[j]
+            if depth <= _PREFIX:
+                limit = max(limit, depth)
     table = np.zeros((3, limit+1, 2))
     first = 0
     for i in range(len(ends)):
@@ -158,7 +161,9 @@ def _component_rows(r, a, ends, e, q, rho, derivatives):
         if inv:
             end = 0
             for j in range(first, stop):
-                end = max(end, min(limit, r[j]+a[j]))
+                depth = r[j]+a[j]
+                if depth <= limit:
+                    end = max(end, depth)
             for k in range(3):
                 p = b if k == 0 else 1-b if k == 1 else 1.
                 for j in range(end):
@@ -468,38 +473,96 @@ def _split(left, right):
     return total, (1. if left >= right else factor) / (1. + factor)
 
 
-def _gradient(terms, r, a, ends, counts, e, h):
-    """Aggregate training scores and gradients in one pass per person.
+def _square_tail(p, step):
+    """Euler–Maclaurin correction for sum 1/(p+j*step)², p/step >= 12."""
+    x = step/p
+    u = x*x
+    return (.5 + x*(1/6 + u*(-1/30 + u*(1/42 + u*(-1/30 + u*(5/66))))))/(p*p)
 
-    Rows share the parameter vector when len(e)==1. Grouping the
-    contributions here avoids materializing cell-sized intermediate
-    responsibilities and repeated maps from sample to histogram entries.
+
+def _squares(count, step):
+    """Finite inverse-square sum at balance, including the binomial limit."""
+    if step == 0.:
+        return 4.*count
+    p = .5
+    shift = min(12, count) if p < 12*step else 0
+    total = 0.
+    for j in range(shift):
+        total += 1./(p+j*step)**2
+    p += shift*step
+    n = count-shift
+    end = p+n*step
+    return total + n/(p*end) + (_square_tail(p, step)-_square_tail(end, step))
+
+
+def _gradient(terms, r, a, ends, counts, error, hetero, contrast, rho):
+    """Folded log likelihood and score by library.
+
+    Coordinates are logit(h), logit(2e), squared relative imbalance u
+    and intraclass correlation rho. Positive and negative signs are
+    marginalized before differentiation. At u=0 the folded probability
+    is even in sqrt(u). Its slope is half the second derivative with
+    respect to sqrt(u), including the square of the first log derivative.
     """
-    # Emit one score per person. Preserve the same person order in
-    # the final reduction when sample slices finish out of order.
-    scores = np.empty((5, len(h)))
+    scores = np.empty((len(ends), 8))
+    wrong, right = _ERROR_PRIOR
+    step = rho/(1.-rho)
     begin = 0
-    for i in range(len(h)):
-        group = i if len(e)>1 else 0
-        p = e[group]
-        log_h = math.log(h[i])
-        log_hom = math.log1p(-h[i])
-        err = bal = prevalence = scale = value = 0.
-        for j in range(begin,ends[i]):
-            hom, opposite = _split(terms[3,j],terms[0,j])
-            het, sign = _split(terms[1,j],terms[2,j])
+    for i in range(len(ends)):
+        idx = i if len(error)>1 else 0
+        e, h, c = error[idx], hetero[i], contrast[idx]
+        q = e+(.5-e)*(1.-c)
+        log_h, log_hom = math.log(h), math.log1p(-h)
+        value = err = bal = prevalence = scale = 0.
+        # For x = logit(2e), the two derivatives of a homozygote
+        # likelihood use the mean and variance of its oriented errors.
+        de = e*(1.-2.*e)
+        ratio = (1.-2.*e)/(1.-e)
+        dr = -de/(1.-e)**2
+        hh, hx = -h*(1.-h), 0.
+        xx_fixed = -2.*wrong*de - right*(de*ratio+e*dr)
+        for j in range(begin, ends[i]):
+            hom, opposite = _split(terms[3,j], terms[0,j])
+            het, sign = _split(terms[1,j], terms[2,j])
             log_p, z = _split(het + log_h, hom + log_hom)
             w = counts[j]
-            value += w * (log_p - math.log(2.))
-            err += w * (1-z) * (a[j]+(r[j]-a[j])*opposite - (r[j]+a[j])*p)
-            bal += w * z * (sign*terms[4,j] + (1-sign)*terms[5,j])
-            scale += w * z * (sign*terms[6,j] + (1-sign)*terms[7,j])
-            prevalence += w * (z - h[i])
-        scores[0, i] = value
-        scores[1, i] = err / (p * (1-p))
-        scores[2, i] = bal
-        scores[3, i] = prevalence
-        scores[4, i] = scale
+            x, y = a[j], r[j]
+            value += w*(log_p-math.log(2.))
+            centered = x+(y-x)*opposite-(x+y)*e
+            mean = centered*ratio
+            variance = opposite*(1.-opposite)*((y-x)*ratio)**2
+            second = variance-(x+y)*de*ratio+centered*dr
+            err += w*(1.-z)*mean
+            prevalence += w*(z-h)
+            # Curvature of the two mixture logits at fixed heterozygote
+            # balance. Account for the posterior response of z as well.
+            hh += w*(z*(1.-z)-h*(1.-h))
+            hx -= w*z*(1.-z)*mean
+            xx_fixed += w*(1.-z)*(second+z*mean*mean)
+            if c > 0.:
+                bal += w*z*(sign*terms[4,j]+(1.-sign)*terms[5,j])
+            else:
+                second = terms[4,j]**2 - _squares(x, step) - _squares(y, step)
+                bal += w*z*.5*second
+            if rho > 0.:
+                scale -= w*z*(sign*terms[6,j]+(1.-sign)*terms[7,j])
+            else:
+                # At rho=0 differentiate the rising products directly.
+                # Cast before multiplication for two int32 count channels.
+                xx, yy = float(x)*(x-1), float(y)*(y-1)
+                xy = float(x+y)*(x+y-1)
+                scale += .5*w*z*((sign*xx+(1.-sign)*yy)/q +
+                                 (sign*yy+(1.-sign)*xx)/(1.-q) - xy)
+        value += wrong*math.log(e) + right*math.log1p(-e) + .5*(log_h+log_hom)
+        err += wrong*(1.-2.*e) - right*e*ratio
+        scores[i, 0] = value
+        scores[i, 1] = prevalence + .5-h
+        scores[i, 2] = err + c*bal*de
+        scores[i, 3] = -.5*(.5-e)*bal/c if c > 0. else (.5-e)**2*bal
+        scores[i, 4] = scale/(rho*(1.-rho)) if rho > 0. else scale
+        scores[i, 5] = hh
+        scores[i, 6] = hx
+        scores[i, 7] = xx_fixed
         begin = ends[i]
     return scores
 
@@ -510,6 +573,8 @@ def _reducer():
     from numba.extending import register_jitable
 
     register_jitable(_split)
+    register_jitable(_square_tail)
+    register_jitable(_squares)
     return njit(cache=True,nogil=True)(_gradient)
 
 
@@ -519,96 +584,221 @@ def _model_name(individual, spread, fair):
     return f"{level}_{family}" + ("_fair" if fair else "")
 
 
-def _candidate(hist, initial, individual, spread, fair, *, evaluate=None):
-    """Profile the dosage mixture for each sample alongside the observation parameters.
+def _direction_step(score, curvature, local, fixed, damping):
+    """Solve the constrained Newton system by eliminating each small local block."""
+    # Fixed axes have no step. Scale the diagonal in natural information
+    # units with at least one unit for locally flat directions.
+    size = score.shape[1]
+    index = np.arange(size)
+    mat = np.where(fixed[:, :, None] | fixed[:, None, :], 0., curvature)
+    rhs = np.where(fixed, 0., score)
+    mat[:, index, index] += fixed + damping*np.maximum(1., abs(mat[:, index, index]))
+    private = mat[:, :local, :local]
+    links = mat[:, :local, local:]
+    # Require positive curvature for both halves of the same system.
+    np.linalg.cholesky(private)
+    parts = np.linalg.solve(private, np.concatenate((rhs[:, :local, None], links), axis=2))
+    step = np.empty_like(score)
+    step[:, :local] = parts[:, :, 0]
+    if local < size:
+        cross = links.transpose(0, 2, 1)
+        pooled = (mat[:, local:, local:] - cross @ parts[:, :, 1:]).sum(axis=0)
+        target = (rhs[:, local:] - np.einsum("nij,ni->nj", links, parts[:, :, 0])).sum(axis=0)
+        np.linalg.cholesky(pooled)
+        common = np.linalg.solve(pooled, target)
+        step[:, local:] = common
+        step[:, :local] -= parts[:, :, 1:] @ common
+    return step
 
-    At each complete depth use two exchangeable allele orientations. In
-    a homozygote the minority probability is e. A heterozygote's minority
-    probability q = e + (1/2-e)b is between that and fairness. The nuisance
-    h is the training probability of a heterozygote, without HWE.
+
+def _curvature(score_at, point, high, axes, grad, fixed_balance):
+    """Exact logit block and at most two finite differences of the score."""
+    hessian = np.empty((*grad.shape, len(axes)))
+    # A first difference balances truncation against rounding at
+    # sqrt(eps). The shape scores divide by the distance to a boundary.
+    # There the error can grow as eps/step², giving a cube-root step.
+    eps = np.finfo(float).eps
+    for j in range(2, len(axes)):
+        k = axes[j]
+        edge = np.minimum(point[:, k], 1.-point[:, k])
+        delta = np.sqrt(eps/np.maximum(np.cbrt(eps), edge))
+        delta[point[:, k]+delta > high[k]] *= -1.
+        trial = point.copy()
+        trial[:, k] += delta
+        hessian[:, :, j] = (score_at(trial)[1]-grad)/delta[:, None]
+    hh, hx, xx = fixed_balance.T
+    if 2 in axes:
+        # v = (.5-q)² = (.5-e)²u. Holding v fixed while changing
+        # x = logit(2e) differentiates along (1, 4eu) in (x,u).
+        # Transform the two known directional derivatives back to x.
+        e = .5*expit(point[:, 1])
+        du = 4.*e*point[:, 2]
+        hx = hx - du*hessian[:, 0, 2]
+        xx = xx - du*(2.*hessian[:, 1, 2] + du*hessian[:, 2, 2] + (1.+2.*e)*grad[:, 2])
+    hessian[:, 0, 0], hessian[:, 1, 1] = hh, xx
+    hessian[:, 0, 1] = hessian[:, 1, 0] = hx
+    hessian[:, 2:, :2] = hessian[:, :2, 2:].transpose(0, 2, 1)
+    return -.5*(hessian+hessian.transpose(0, 2, 1))
+
+
+def _maximize(score_at, point, low, high, axes, local, probe):
+    """Damped projected Newton steps with a bounded number of score passes.
+
+    A library contributes only to its own parameters and up to three
+    shared parameters. Only the two heterozygote shape coordinates
+    require extra score passes. This avoids a dense Hessian
+    over samples. The acceptance check always uses the original likelihood.
     """
-    from scipy.optimize import minimize
+    # Test improvement in total nats, allowing for cancellation when
+    # the absolute likelihood is large. Resolve a predictive log weight
+    # to 1e-7 unless 64 rounding units at that scale are already larger.
+    value, grad, fixed_balance = score_at(point)
+    used = 1
+    # At the binomial limit every distorted heterozygote can already
+    # look homozygous. The local derivative then misses a separate
+    # maximum. Pick one start by comparing the same objective at
+    # successive doublings of excess count variance. With two int32
+    # counts this takes at most 32 probes, charged as ordinary passes.
+    while 0. < probe < 1.:
+        trial = point.copy()
+        trial[:, 3] = probe
+        result = score_at(trial)
+        used += 1
+        if np.sum(result[0]-value) > 0.:
+            point = trial
+            value, grad, fixed_balance = result
+        probe *= 2.
+    tol = max(1.e-7, 64*np.finfo(float).eps*abs(value.sum()))
+    ridge = np.finfo(float).eps**(1./6.)
+    damping = 0.
+    iterations = 0
+    # Charge both curvature and refused proposals to the same budget.
+    probes = len(axes)-2
+    while used+probes < 600:
+        iterations += 1
+        curvature = _curvature(score_at, point, high, axes, grad, fixed_balance)
+        used += probes
+        # The projected score of a shared parameter belongs to the
+        # complete panel, even when individual libraries disagree.
+        score = grad.copy()
+        score[:, local:] = grad[:, local:].sum(axis=0)
+        location = point[:, axes]
+        fixed = ((location <= low[axes]) & (score < 0.)) | ((location >= high[axes]) & (score > 0.))
+        if not np.isfinite(curvature).all() or not np.isfinite(score).all():
+            raise FloatingPointError("nonfinite folded count derivatives")
+        # Increase damping geometrically until both information blocks
+        # are positive and the projected direction improves the fit.
+        while used < 600 and damping < 1./np.finfo(float).eps:
+            try:
+                step = _direction_step(grad, curvature, local, fixed, damping)
+            except np.linalg.LinAlgError:
+                damping = max(ridge, 4.*damping)
+                continue
+            trial = point.copy()
+            trial[:, axes] = np.clip(location+step, low[axes], high[axes])
+            delta = trial[:, axes]-location
+            slope = np.sum(grad*delta)
+            if np.isfinite(slope) and slope >= 0.:
+                converged = False
+                if slope < tol:
+                    # A damped step alone can be small far from the optimum.
+                    # Check the projected score in the undamped diagonal
+                    # metric before subtracting two large log likelihoods.
+                    diag = np.diagonal(curvature, axis1=1, axis2=2).copy()
+                    diag[:, local:] = diag[:, local:].sum(axis=0)
+                    move = np.clip(score/np.maximum(1., abs(diag)),
+                                   low[axes]-location, high[axes]-location)
+                    converged = np.sum(grad*move) <= tol
+                new_value, new_grad, new_block = score_at(trial)
+                used += 1
+                gain = np.sum(new_value-value)
+                if converged:
+                    # Stationarity belongs to the current fit. Never
+                    # publish an unverified extrapolation on a flat ridge.
+                    accept = np.isfinite(gain) and gain >= -tol and np.isfinite(new_grad).all()
+                    return (trial if accept else point), iterations
+                if gain > 0.:
+                    predicted = slope - .5*np.einsum("ni,nij,nj->", delta, curvature, delta)
+                    point, value, grad, fixed_balance = trial, new_value, new_grad, new_block
+                    if gain > .5*predicted:
+                        damping = damping*.25 if damping >= ridge else 0.
+                    break
+            damping = max(ridge, 4.*damping)
+        else:
+            break
+    raise RuntimeError("folded read likelihood did not converge")
+
+
+def _candidate(hist, initial, individual, spread, fair, *, evaluate=None):
+    """Profile per-library heterozygosity alongside each supported read law.
+
+    With u the squared relative imbalance, q = .5 - (.5-e) sqrt(u).
+    This is the same folded model and prior. Zero dispersion is an
+    ordinary boundary. The imbalance starts just off balance to keep
+    its curvature distinct from that of a common dispersion.
+    """
     from scipy.special import logit
 
     s, r, a, counts = hist
     n = len(initial.error)
     width = n if individual else 1
     e0, q0 = initial.error[:width], initial.balance[:width]
-    # Start inside the folded family. At exact balance the two sign
-    # derivatives cancel even if the observations support imbalance.
-    b = np.ones(width) if fair else np.minimum(.9, (q0-e0)/(.5-e0))
-    start = np.r_[logit(2*e0), b, logit(initial.heterozygosity)]
+    point = np.zeros((n, 4))
+    point[:, 0] = logit(initial.heterozygosity)
+    point[:, 1] = logit(2*e0)
+    if not fair:
+        point[:, 2] = np.maximum(.1, (.5-q0)/(.5-e0))**2
+    limit = -np.log(np.finfo(float).eps)
+    low = np.array([-limit, -limit, 0., 0.])
+    high = np.array([limit, limit, 1., 1.-np.finfo(float).eps])
+    axes = [0, 1]
+    if not fair:
+        axes.append(2)
+    local = len(axes) if individual else 1
     if spread:
-        # Initially double heterozygote variance at the mean positive depth.
-        k0 = max(1., np.average(a+r, weights=counts)-2.)
-        start = np.append(start, np.log(k0))
-    total = float(counts.sum())
-    per_person = np.bincount(s,minlength=n).cumsum()
-    # Split only between people. The global and individual models use
-    # the same rows. An extra slice duplicates the small prefix table.
+        axes.append(3)
+
+    per_person = np.bincount(s, minlength=n).cumsum()
     pieces = _parts(n, len(s))
     spans = []
     for j in range(pieces):
         lo, hi = n*j//pieces, n*(j+1)//pieces
         begin = int(per_person[lo-1]) if lo else 0
-        cells = slice(begin, per_person[hi-1])
-        ends = per_person[lo:hi] - begin
-        spans.append((slice(lo, hi), cells, ends))
+        spans.append((slice(lo, hi), slice(begin, per_person[hi-1]), per_person[lo:hi]-begin))
 
     def decode(x):
-        error = .5*expit(x[:width])
-        bias = x[width:2*width]
-        balance = error + (.5-error)*bias
-        h = expit(x[2*width:2*width+n])
-        rho = float(expit(-x[-1])) if spread else 0.
-        return error, balance, bias, h, rho
+        h = expit(x[:, 0])
+        error = .5*expit(x[:width, 1])
+        c = np.sqrt(x[:width, 2])
+        return error, error+(.5-error)*(1.-c), c, h, float(x[0, 3])
 
     def objective(x):
-        e, q, b, h, rho = decode(x)
-        totals = np.empty((5, n))
+        error, q, c, h, rho = decode(x)
+        totals = np.empty((n, 8))
 
         def score(item):
             rows, cells, ends = item
             groups = rows if individual else slice(None)
             limits = ends if individual else ends[-1:]
-            terms = _components(r[cells], a[cells], limits, e[groups], q[groups], rho, True)
-            totals[:, rows] = _reducer()(terms, r[cells], a[cells], ends, counts[cells], e[groups], h[rows])
+            terms = _components(r[cells], a[cells], limits, error[groups], q[groups], rho, True)
+            totals[rows] = _reducer()(terms, r[cells], a[cells], ends, counts[cells], error[groups],
+                                      h[rows], c[groups], rho)
 
         if evaluate is None:
             for span in spans:
                 score(span)
         else:
             evaluate(score, spans)
-        # Add in the original person order, including for a shared law.
-        values, he, hb, ht, scales = totals
-        mass, dk = values.cumsum()[-1], scales.cumsum()[-1]
-        if not individual:
-            he, hb = he.cumsum()[-1:], hb.cumsum()[-1:]
-        # At low depth the folded mixture can assign virtually every wrong
-        # read to a heterozygote. Use half a wrong read per library with
-        # nominal frequency 0.02 and half a cell per genotype class.
-        pseudo = n/width
-        wrong, right = _ERROR_PRIOR
-        prior = pseudo*np.sum(wrong*np.log(e) + right*np.log1p(-e))
-        prior += .5*np.sum(np.log(h) + np.log1p(-h))
-        he += pseudo*(wrong/e - right/(1-e))
-        ht += .5-h
-        grad = np.r_[(he+(1-b)*hb)*e*(1-2*e), (.5-e)*hb, ht]
-        if spread:
-            grad = np.append(grad, dk)
-        return -(mass + prior)/total, -grad/total
+        return totals[:, 0], totals[:, 1:5][:, axes].copy(), totals[:, 5:]
 
-    limit = -np.log(np.finfo(float).eps)
-    bounds = [(-limit,limit)]*width + [(float(fair),1.)]*width + [(-limit,limit)]*(n+int(spread))
-    # Average objective is in nats per occupied cell. Keep numerical
-    # termination well below sampling error even on a long chromosome.
-    result = minimize(objective, start, jac=True, method="L-BFGS-B", bounds=bounds,
-                      options=dict(ftol=1e-11, gtol=1e-8/len(initial.error), maxiter=600))
-    if not result.success or not np.isfinite(result.fun):
-        raise RuntimeError(str(result.message))
-    e, q, _, h, rho = decode(result.x)
+    # A depth-d heterozygote has variance inflation 1+(d-1)rho.
+    # Start the search at one extra binomial variance at the mean
+    # observed depth, or halfway through the feasible range if smaller.
+    probe = 1./max(2., np.average(a+r, weights=counts)-1.) if spread else 0.
+    optimum, steps = _maximize(objective, point, low, high, axes, local, probe)
+    e, q, _, h, rho = decode(optimum)
     model = _model_name(individual, spread, fair)
-    return ReadLaw(model, np.broadcast_to(e,(n,)), np.broadcast_to(q,(n,)), rho, h), int(result.nit)
+    return ReadLaw(model, np.broadcast_to(e, (n,)), np.broadcast_to(q, (n,)), rho, h), steps
 
 
 def _orientation(q, error, plus, minus, prior, contrast):
@@ -963,13 +1153,19 @@ def _parts(active, cells):
 
 
 def _fit_candidates(hist, active, n, max_depth, report, map_fits):
-    """Fit in model order until the first success supplies the common start."""
+    """Fit each supported model once, from the closest fitted simpler law."""
     initial = ReadLaw("initial", np.full(active,.02), np.full(active,.45), 0., np.full(active,.5))
     first = None
+    starts = {}
 
     def solve(spec, evaluate=None):
+        # A large common dispersion can also explain genuine library
+        # imbalance. Initialize both effects from the fit that already
+        # allows the same sample variation and balance at zero dispersion.
+        individual, _, fair = spec
+        start = starts.get((individual, fair), first or initial)
         try:
-            return _candidate(hist, initial if first is None else first, *spec, evaluate=evaluate)
+            return _candidate(hist, start, *spec, evaluate=evaluate)
         except (RuntimeError, FloatingPointError) as exc:
             return None, str(exc)
 
@@ -983,23 +1179,25 @@ def _fit_candidates(hist, active, n, max_depth, report, map_fits):
         return map_fits(solve, specs, scratch, _parts(active, cells))
 
     names, results = {}, {}
-    pending = []
-    for spread, fair in ((False, True), (False, False), (True, True), (True, False)):
-        for individual in (False, True):
-            if individual and active == 1:
-                continue
-            spec = individual, spread, fair
-            names[spec] = _model_name(*spec)
-            if max_depth < 4 + 2*(spread + (not fair)):
-                results[spec] = None, "insufficient folded moments"
-            elif first is None:
-                results[spec], = solve_all([spec])
-                first = results[spec][0]
-            else:
-                pending.append(spec)
-
-    if pending:
-        results.update(zip(pending, solve_all(pending), strict=True))
+    for spread in (False, True):
+        pending = []
+        for fair in (True, False):
+            for individual in (False, True):
+                if individual and active == 1:
+                    continue
+                spec = individual, spread, fair
+                names[spec] = _model_name(*spec)
+                if max_depth < 4 + 2*(spread + (not fair)):
+                    results[spec] = None, "insufficient folded moments"
+                elif first is None:
+                    results[spec], = solve_all([spec])
+                    first = results[spec][0]
+                else:
+                    pending.append(spec)
+        if pending:
+            results.update(zip(pending, solve_all(pending), strict=True))
+        if not spread:
+            starts = {(i, f): model for (i, _, f), (model, _) in results.items() if model is not None}
 
     models = []
     for spec, name in names.items():
@@ -1044,7 +1242,7 @@ def fit_read_tiles(batches, samples, *, read_calibration=True, fold_bp=1_000_000
     exposure, starts = [], []
     covered = np.zeros(n, bool)
     sites = 0
-    def tiles(operation):
+    def tiles(operation, *, held_only=False):
         def evaluate(item):
             raw, bp, group, changes, offset = item
             ad = _counts(raw)
@@ -1052,7 +1250,12 @@ def fit_read_tiles(batches, samples, *, read_calibration=True, fold_bp=1_000_000
                 raise ValueError("read tile must match sample and site axes")
             if len(bp):
                 return operation(ad, bp, group, changes, offset)
-        return filter(lambda x: x is not None, map_tiles(evaluate, _blocks(batches, first, width)))
+        items = _blocks(batches, first, width)
+        if held_only:
+            # Select before the mapper reads AD. The grouping and offsets
+            # still count every marker, including complete training tiles.
+            items = (item for item in items if item[2] is not None and np.any(item[2] % 2))
+        return filter(lambda x: x is not None, map_tiles(evaluate, items))
 
     def collect(ad, bp, group, changes, offset):
         if read_calibration and ((offset == 0 and bp[0] != first) or bp[-1] > last):
@@ -1138,14 +1341,12 @@ def fit_read_tiles(batches, samples, *, read_calibration=True, fold_bp=1_000_000
     def validation(contrast):
         def held_out(ad, bp, group, changes, offset):
             held = group%2 == 1
-            if not held.any():
-                return None
             idx = group[held]//2
             code = None if codes is None else codes[offset:offset+len(bp)][held]
             counts = np.ascontiguousarray(ad[np.ix_(order,held)], dtype=np.int32)
             window = slice(idx[0], idx[-1]+1)
             return window, contrast(counts, idx, code)
-        return tiles(held_out)
+        return tiles(held_out, held_only=True)
 
     if codes is not None:
         def directions(counts, idx, code):

@@ -166,16 +166,18 @@ class PanelRoom(NamedTuple):
     def retained_site(self):
         """Bytes for one pass over one projected site.
 
-        The release retains 36 bytes per called or withheld haplotype
-        cell and one float64 failure probability per column. Only the
-        competitors and their tied forecasts draw on the squared term.
+        Per founder, keep four doubles (two log odds, fractional
+        support and carrier mass), the int32 orientation group, one
+        byte call and three flags. Failure is one double per column.
+        Only competitors and tied forecasts use the squared term.
         """
-        return 8 + 36*self.rows + ARCHIVE_BYTES*self.archive**2
+        cell = 4*8 + 4 + 1 + 3
+        return 8 + cell*self.rows + ARCHIVE_BYTES*self.archive**2
 
     def covers(self, rows, archive):
         """Live copying needs its own width. Retained arrays share one byte grant.
 
-        An unused representative row releases 36 bytes per site to the
+        An unused representative row releases its bytes per site to the
         alternatives. Storage can never license an extra live copying row.
         """
         return rows <= self.rows and PanelRoom(rows, archive).retained_site() <= self.retained_site()

@@ -82,19 +82,23 @@ def _redraw(gl, background, rate, skew):
 _MIX_TOLERANCE = 1.e-10
 
 
-def _failure_rate(ratios):
-    """Concave two-model mixture MLE on the held-out site log ratios."""
+def mixture_fraction(ratios, counts=1.):
+    """Concave mixture MLE on log ratios, optionally grouped by multiplicity.
+
+    Endpoint derivatives need only their signs. Evaluate the bounded
+    contrast inside the interval so a saturated tail requires no pole.
+    """
     with np.errstate(over="ignore"):
-        if np.expm1(ratios).sum() <= 0.:
+        if (counts*np.expm1(ratios)).sum() <= 0.:
             return 0.
-        if np.expm1(-ratios).sum() <= 0.:
+        if (counts*np.expm1(-ratios)).sum() <= 0.:
             return 1.
     lo, hi = 0., 1.
     contrast = np.tanh(.5 * ratios)
     # A bisection interval narrower than the score round-off convention.
     while hi - lo > _MIX_TOLERANCE:
         mid = (lo + hi) / 2.
-        if np.sum(contrast / (1. + (2 * mid - 1.) * contrast)) > 0.:
+        if np.sum(counts*contrast / (1. + (2 * mid - 1.) * contrast)) > 0.:
             lo = mid
         else:
             hi = mid
@@ -122,7 +126,7 @@ def _density(a, b, keep, redraw, weight):
 
 
 @njit
-def _limits(a, b, weight, heaviest):
+def _limits(a, b, weight, heaviest, samples):
     """Bracket all measurement-group deletions with one concave log likelihood.
 
     At distance at least d=1/(N+1) from both endpoints, eliminating
@@ -153,7 +157,7 @@ def _limits(a, b, weight, heaviest):
                 break
             right = t
 
-    d = 1./(len(a)+1.)
+    d = 1./(samples+1.)
     floor = _density(a, b, 1.-t, t, weight) - 32. + (heaviest+1.)*log(d)
     lower, upper = 0., 1.
     for side in range(2):
@@ -192,6 +196,7 @@ def _integrate(values, factors, incidence, weight, order, cuts):
     """
     n = values.shape[1]
     a, b, prefix = np.empty(n), np.empty(n), np.empty(n)
+    power, ends = np.empty(n), np.empty_like(cuts)
     keep, redraw, mass = np.empty_like(_NODES), np.empty_like(_NODES), np.empty_like(_NODES)
     prior = log(incidence)-log1p(-incidence) if 0. < incidence < 1. else 0.
     heaviest = 1.
@@ -203,15 +208,24 @@ def _integrate(values, factors, incidence, weight, order, cuts):
     exclusive, density = np.empty_like(mass), np.empty_like(mass)
     for s in range(len(values)):
         total = 0.
-        for r in range(n):
-            i = order[r]
-            # Divide each factor by max(x,1). The positive quadrature
-            # factors remain finite even if one clean prediction is zero.
-            x = values[s, i] if weight[i] else 0.
-            a[i], b[i] = exp(min(x, 0.)), exp(min(-x, 0.))
-            prefix[i] = total
-            total += weight[i]*min(x, 0.)
-        lo, hi = _limits(a, b, weight, heaviest)
+        # Missing and neutral factors are identically one for every
+        # fraction. Keep the original sample count and group weights
+        # in the brackets. Even an empty group gets a prediction.
+        used = 0
+        ends[0] = 0
+        for k in range(len(cuts)-1):
+            prefix[k] = total
+            for row in range(cuts[k], cuts[k+1]):
+                i = order[row]
+                x = values[s, i]
+                if not weight[i] or not x:
+                    continue
+                a[used], b[used] = exp(min(x, 0.)), exp(min(-x, 0.))
+                power[used] = weight[i]
+                total += weight[i]*min(x, 0.)
+                used += 1
+            ends[k+1] = used
+        lo, hi = _limits(a[:used], b[:used], power[:used], heaviest, n)
         peak = -np.inf
         for j in range(len(mass)):
             theta = lo + _NODES[j]*(hi-lo)
@@ -221,13 +235,14 @@ def _integrate(values, factors, incidence, weight, order, cuts):
             else:
                 u = 1.-v
             keep[j], redraw[j] = v, u
-            mass[j] = _density(a, b, v, u, weight)
+            mass[j] = _density(a[:used], b[:used], v, u, power[:used])
             peak = max(peak, mass[j])
-        scale = 0.
+        scale = moment = 0.
         for j in range(len(mass)):
             density[j] = mass[j]-peak
             mass[j] = _WEIGHTS[j]*exp(density[j])
             scale += mass[j]
+            moment += redraw[j]*mass[j]
         offset = peak + log(2.*(hi-lo)/pi)
         if factors.size:
             factors[s] = log(scale) + offset - total
@@ -237,14 +252,15 @@ def _integrate(values, factors, incidence, weight, order, cuts):
         # uses exclusive sums, including when one term is -infinity.
         suffix = 0.
         for k in range(len(cuts)-2, -1, -1):
-            start, stop = cuts[k], cuts[k+1]
-            i = order[start]
+            start, stop = ends[k], ends[k+1]
             z = first = delta = 0.
-            if stop-start == 1:
+            if start == stop:
+                z, first = scale, moment
+            elif stop-start == 1:
                 # The single reciprocal always fits at an interior node.
                 for j in range(len(mass)):
-                    factor = keep[j]*a[i]+redraw[j]*b[i]
-                    w = mass[j]/(factor if weight[i] == 1. else factor**weight[i])
+                    factor = keep[j]*a[start]+redraw[j]*b[start]
+                    w = mass[j]/(factor if power[start] == 1. else factor**power[start])
                     z += w
                     first += redraw[j]*w
             else:
@@ -253,22 +269,21 @@ def _integrate(values, factors, incidence, weight, order, cuts):
                 delta = -np.inf
                 for j in range(len(mass)):
                     val = density[j]
-                    for row in range(start, stop):
-                        p = order[row]
-                        val -= weight[p]*log(keep[j]*a[p]+redraw[j]*b[p])
+                    for p in range(start, stop):
+                        val -= power[p]*log(keep[j]*a[p]+redraw[j]*b[p])
                     exclusive[j] = val
                     delta = max(delta, val)
                 for j in range(len(mass)):
                     w = _WEIGHTS[j]*exp(exclusive[j]-delta)
                     z += w
                     first += redraw[j]*w
-            odds = log(z) + offset + delta - (prefix[i]+suffix)
+            odds = log(z) + offset + delta - (prefix[k]+suffix)
             post = incidence
             if 0. < incidence < 1.:
                 t = odds + prior
                 u = exp(-abs(t))
                 post = (1. if t >= 0. else u)/(1.+u)
-            for row in range(start, stop):
+            for row in range(cuts[k], cuts[k+1]):
                 p = order[row]
                 if weight[p]:
                     suffix += weight[p]*min(values[s, p], 0.)
@@ -281,14 +296,20 @@ def marker_incidence(factors):
     A Beta(1,2) prior adds one clean observation, keeping an unidentified
     mixture at zero. A neutral marker supplies no evidence either way.
     """
-    return _failure_rate(np.r_[factors[np.abs(factors) > _MIX_TOLERANCE], -np.inf])
+    return mixture_fraction(np.r_[factors[np.abs(factors) > _MIX_TOLERANCE], -np.inf])
 
 
-def _rates(log_ratio, map_work=map):
+def _weights(precision, n):
+    if precision is None:
+        return np.ones(n), None
+    return np.require(precision.weight, requirements=("C", "W")), precision.component
+
+
+def _rates(log_ratio, map_work=map, *, precision=None):
     """Consume a site × library working matrix. Return incidence and cell means."""
     rows, n = log_ratio.shape
-    weight = np.ones(n)
-    groups = exclusion_groups(n)
+    weight, components = _weights(precision, n)
+    groups = exclusion_groups(n, components)
     # Work in marker tiles of roughly 8,192 cells. Keep all libraries
     # for a marker on one worker for both sides of the reduction.
     step = max(1, 8192//max(1, n))

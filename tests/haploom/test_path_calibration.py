@@ -68,6 +68,22 @@ def test_continuous_response_and_axis_reversal():
     _close(same[:, :-1], expected)
 
 
+@pytest.mark.parametrize("first", [0., .25, .5, 1.])
+def test_linked_marker_calibration_excludes_the_whole_measurement(first):
+    from haploom.library_overlap import LibraryEvidence
+
+    x = np.array([[.08, .16, .12, .4], [9., 2.1, 3.7, 4.3], [1., 1., 1., 1.]])
+    # Splitting one likelihood power over two copies keeps its total
+    # and the joint omission. The reference integrates all subsets.
+    prior, expected = _direct(x)
+    alias = np.array([0, 1, 2, 3, 1])
+    weight = np.array([1., first, 1., 1., 1.-first])
+    evidence = LibraryEvidence(np.arange(5), alias, weight, 3, 1, 1, 0.)
+    incidence, actual = _rates(np.log(x[:, alias]).copy(order="C"), precision=evidence)
+    _close(incidence, prior)
+    _close(actual, expected[:, alias])
+
+
 def test_no_discordance_evidence():
     # A tiny preference for erasure used to attenuate every library
     # by roughly one half even at one uninformative marker.

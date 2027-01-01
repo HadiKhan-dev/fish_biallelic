@@ -99,6 +99,39 @@ def test_uneven_chromosomes_and_shared_grant_preserve_the_entire_draw(tmp_path):
                 np.testing.assert_array_equal(value, right[key], err_msg=key)
 
 
+@pytest.mark.skipif(_CPUS < 3, reason="one held delivery and two more slots")
+def test_fixed_delivery_can_wait_for_a_second_public_draw():
+    options = dict(seed=8675, cohorts=[128], genome=dict(contigs=["c"], length_bp=1_000_000),
+                   generating_rate_cm_per_mb=5, sites=dict(count=8192),
+                   source=dict(kind="coalescent", populations=dict(base=dict(size=500))),
+                   stocks=dict(base=dict(population="base", founders=2, size=2, generations=0)),
+                   founders=dict(base=2))
+    plan = Experiment(options)
+    node = NodeBudget(3, _RESIDENT+(464 << 20), resident_bytes=_RESIDENT)
+    held, release = Event(), Event()
+    observed = []
+
+    def hold(name, data, truth):
+        observed.append(truth.observation_id)
+        held.set()
+        assert release.wait(20.)
+
+    def return_peer(name, data, truth):
+        observed.append(truth.observation_id)
+        release.set()
+
+    with ThreadPoolExecutor(1) as team:
+        first = team.submit(draw_contigs, plan, emit=hold, cpus=1, budget=node)
+        try:
+            assert held.wait(20.)
+            assert draw_contigs(plan, emit=return_peer, cpus=2, budget=node, timeout_s=4.) == 1
+        finally:
+            release.set()
+        assert first.result(timeout=20.) == 1
+    assert len(observed) == 2 and observed[0] == observed[1]
+    _idle(node)
+
+
 def test_oversize_and_callback_failure_release_the_budget_for_retry():
     plan = _experiment()
     budget = NodeBudget(_CPUS, _RESIDENT + (32 << 20), resident_bytes=_RESIDENT)

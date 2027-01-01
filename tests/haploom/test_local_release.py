@@ -337,23 +337,26 @@ def test_heldout_wrong_cells_shrink_confidence_without_changing_calls_or_row_cou
     sites = 25
     h = np.zeros((1, sites), np.int8)
     # Binary training odds give 94% confidence. Seven incorrect cells
-    # among 25 give 72%, halfway to the fair bit under nearly exact GLs.
+    # among 25 give an interior fit with one clean pseudo-observation.
     raw = release(_block(np.zeros((2, sites)), error=np.sqrt(.06/.94)), _tied(h), 0.)
     damaged = np.zeros((12, sites), int)
     damaged[:, :7] = 2
     terms = (heldout(forecasts(raw), _block(damaged, error=.0001), 0.),)
     fit = fit_calibration([terms])
-    _check(fit.failure_rate, .5)
+    r = fit.failure_rate
+    # Independent derivative of the log posterior for seven failures.
+    assert 0. < r < .5
+    _check(7*.44/(.06+.44*r)-18*.44/(.94-.44*r), 1./(1.-r))
     assert fit.observed == damaged.size and fit.sites == sites
     result = calibrate(raw, terms, fit)
     np.testing.assert_array_equal(result.calls, h)
     _check(result.alt_probability, .06)
     # The shared redraw is a posterior event at each marker, even
     # though its fitted incidence was estimated over the full contig.
-    failure = np.where(damaged[0] == 2, .25/.28, .25/.72)
+    failure = .5*r/np.where(damaged[0] == 2, .06+.44*r, .94-.44*r)
     _check(result.failure_probability, failure)
     _check(result.calibrated_alt_probability, (.06 + .44*failure)[None])
-    _check(result.calibrated_alt_probability.mean(), .28)
+    _check(result.calibrated_alt_probability.mean(), .06+.44*r*(sites+1)/sites)
     # Transfer to a two-row panel without guessing which row was at risk.
     full = release(_block(np.vstack([h, h, 2-h, 2-h])), _tied(np.vstack([h, 1-h])), .01)
     other = calibrate(full, terms, fit)
@@ -403,14 +406,24 @@ def test_real_crossover_does_not_mimic_a_high_support_failed_site():
     posterior /= baseline*(1-fit.failure_rate) + posterior
     _check(out.failure_probability[2], posterior)
     _check(out.calibrated_alt_probability[:, 2], (1-.5*posterior)*out.alt_probability[:, 2] + .25*posterior)
-    # At the interior ML solution the prior share equals the mean
-    # posterior weight. Hard failure labels would bias this comparison.
-    _check(fit.failure_rate, out.failure_probability.mean())
+    # At the interior optimum the clean pseudo-observation adds one
+    # trial with zero posterior weight for a redraw.
+    _check(fit.failure_rate, out.failure_probability.sum()/(len(out.failure_probability)+1))
     swapped = _block(np.tile(2 - 2*h, (12, 1))[::-1], gaps=gaps)
     again, other = estimate(swapped, 1 - h[::-1], _block(2 - validation[::-1], gaps=gaps))
     _check(again.failure_probability, out.failure_probability)
     _check(again.calibrated_alt_probability, 1 - out.calibrated_alt_probability[::-1])
     _check(fit.failure_rate, other.failure_rate)
+
+
+def test_weak_held_evidence_cannot_erase_all_other_forecasts():
+    from haploom.local_release import CalibrationTerms
+
+    def fit(bayes):
+        return fit_calibration([(CalibrationTerms(np.log(bayes), 2),), ()])
+
+    _check(fit([1.01, 1.02]).failure_rate, 0.)
+    assert 0. < fit([10., 12.]).failure_rate < 1.
 
 
 def test_uninformative_folds_supply_no_calibration_evidence():
@@ -432,11 +445,13 @@ def test_no_independent_depth_split_retains_the_chromosome_incidence():
     _, none = _Validation(flat).validate(None, .002)
     assert not none
     law = fit_calibration([first, none])
-    _check(law.failure_rate, .5)
+    # Differentiate (1 + 8r)(1 - 8r/9)(1 - r) directly.
+    rate = (256 - np.sqrt(256**2 - 4*192*55))/(2*192)
+    _check(law.failure_rate, rate)
     raw = release(block, _tied([[0], [1]]), .02)
     second = calibrate(raw, none, law)
     neutral = calibrate(raw, (CalibrationTerms(np.zeros(1), 0),), law)
-    _check(second.failure_probability, [.5])
+    _check(second.failure_probability, [rate])
     _check(second.marginal_alt(), neutral.marginal_alt())
     np.testing.assert_array_equal(second.calls, raw.calls)
 

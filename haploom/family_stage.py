@@ -16,7 +16,7 @@ from .family_sources import SourceFit
 from .kernels import prepare
 from .quality import _slices, resident
 from .quality_store import _metadata, _named, read_assessment
-from .relatedness import Relatedness, _fit_selected
+from .relatedness import Relatedness, _comparison_space, _fit_selected
 from .resources import NodeBudget, _ordered, _within, _workers, _workload
 from .scenario import discovery_target
 from .working_rate import FamilyRate, WorkingRate
@@ -98,7 +98,7 @@ def _read(path, identity, threads=1):
 def _tasks(populations):
     tasks = ["dosage-frequencies", "read-emissions", "marker-mixture", "family-transmission", "family-sums",
              "family-slot-availability", "family-evidence", "family-classes", "family-contrasts", "family-links",
-             "family-rate-pairs", "family-grid"]
+             "family-participation", "family-rate-pairs", "family-grid"]
     if populations == 2:
         tasks.extend(("family-source-states", "family-source-update", "family-source-link", "family-source-refine"))
     return tasks
@@ -146,7 +146,10 @@ def _workspace(n, counts, span, populations):
     rate = rate_scratch(n, longest, max(len(_RATES), 3*longest))
     # Each sample can occur once as a singleton and once in a sibship.
     tile = max(_TILE_BYTES, site_bytes(2*n, 2*n, n, states, classes))
-    scratch = max(reader, tile + table + 8192, rate, _contrast_bytes(n), _linked_bytes(m, units),
+    # Technical role challenges retain two GL arrays and compact
+    # measurement vectors. Counts are streamed in bounded stripes.
+    shared = max(shared, (4 << 20) + 48*cells + 40*n*sum(c > 0 for c in counts) + reader)
+    scratch = max(reader, tile + table + 8192, rate, _comparison_space(n, m), _contrast_bytes(n), _linked_bytes(m, units),
                   2*_grid_bytes(n) + (256 << 10), offer_space(n, states, classes))
     per_site = 8*n*(states*(states+1)//2 + states)
     return shared, scratch, width, m*per_site
@@ -202,9 +205,24 @@ def _compute(client, state, paths, settings, options, outlier, counts, span, out
                 flips[name] = ref > alt
 
                 def fetch(section):
-                    return transform(fit.gather(reader, indices[section]))
+                    # The family likelihood consumes the joint raw channel
+                    # and background, before any marker-specific redraw.
+                    item = fit._read(reader, original[section], alleles=(ref[section], alt[section]))
+                    tile, _ = item.project(False, adjust=False)
+                    return transform(tile)
 
                 yield from jobs(fetch, _slices(len(indices), width), scratch=(2 << 20) + 384*n*width)
+
+        def measure_counts(name, length, rows, measure):
+            if not length:
+                return
+            path, source, key, folder = paths[name]
+            retained = read_assessment(folder/"assessment", key).kept
+            with records.observation_reader(path, source, index_bytes=plans[name][0]) as reader:
+                def fetch(section):
+                    return measure(reader.read("ad", samples=rows, sites=retained[section]))
+
+                yield from jobs(fetch, _slices(length, width), scratch=(2 << 20) + 384*n*width)
 
         def allele_order(name, indices):
             return flips[name] if len(indices) else np.empty(0, bool)
@@ -214,12 +232,9 @@ def _compute(client, state, paths, settings, options, outlier, counts, span, out
             progress.values["pilot"] = pilot
         result = _fit_selected(assessments(), tiles, working, outlier=outlier, misread=0.,
                                allele_order=allele_order, map_jobs=jobs, cache_bytes=cache,
-                               reserve_links=reserve_links, progress=progress, **options)
-        # Keep the fitted frequencies and shares. The likelihood arrays
-        # and messages are workspace, recoverable from the public counts.
-        fit = replace(result, sources=replace(result.sources, laws=None), pilot=progress.values["pilot"])
-        del result
-        return publish(fit)
+                               reserve_links=reserve_links, progress=progress, counts=measure_counts,
+                               keep_laws=False, **options)
+        return publish(replace(result, pilot=progress.values["pilot"]))
 
 
 def _check_outlier(outlier):
@@ -354,7 +369,8 @@ def _fit(root, state, budget, outlier, assessed, timeout_s, note, *, shard=False
     home = runs._location(root)
     span = sum(row["span_morgans"] for row in assessed["contigs"].values())
 
-    with _workload(budget, budget.cpus, budget.capacity, timeout_s, cancelled=Future()) as client:
+    with _workload(budget, budget.cpus, budget.capacity, timeout_s, cancelled=Future(),
+                   independent=True) as client:
         with client.setup():
             names = state["contigs"]
             revision = state["code"].setdefault("relatedness", _revision())

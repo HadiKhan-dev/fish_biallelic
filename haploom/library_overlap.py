@@ -2,7 +2,7 @@
 
 A joint assay can contain the same read data more than once. Full-profile
 equivalence uses both signed AD entries, including the availability mask,
-across the whole input contig. It says nothing about biological identity.
+across every configured contig. It says nothing about biological identity.
 For partial overlap compare sampling noise, never similarity of genotypes.
 Estimate the precision once before constructing any discovery intervals.
 """
@@ -40,6 +40,7 @@ class LibraryEvidence:
     supported_pairs: int
     iterations: int
     residual: float
+    identical: np.ndarray | None = None  # Signed AD matches, including unresolved coincidences.
 
     def subset(self, rows):
         """Reorder distinct, positively weighted rows for the copying fit."""
@@ -76,27 +77,78 @@ def anchors(length):
     return np.rint(np.linspace(0, length-1, min(length, _PROBES))).astype(np.int64)
 
 
-def representatives(probe, remaining):
-    """Refine exact equivalence on every raw column, stopping at singletons.
+def representatives(n, tiles):
+    """Find supported repeats over one complete public observation axis.
 
-    Fixed-width byte rows preserve both missing codes and allele order.
-    The first row in a class is just an address. No name enters the fit.
+    Refine signed AD and depth classes exactly, stopping as soon as every
+    AD row differs. No sample label, name order or genotype comparison.
+    Condition independent Poisson draws on their pooled counts. For
+    two identical counts x, -log P(X=x | 2x) is log(pi/B(x+.5,.5)).
+    Factoring out the depth term leaves central hypergeometric evidence
+    for matching REF and ALT *conditional* on the observed depths.
+
+    A repeated depth design is evidence against the Poisson assumption.
+    Cap depth evidence at the surprise of that entire depth pattern among
+    other distinct AD profiles. Prescribed depth shared by all contributes
+    nothing. This is a working model, not proof of library identity.
     """
-    n = len(probe)
+    from scipy.special import betaln
+
+    def refine(labels, values, indices):
+        classes = {}
+        for i in indices:
+            labels[i] = classes.setdefault((labels[i], values[i].tobytes()), i)
+        return len(classes)
+
+    def cost(x):
+        return np.log(np.pi) - betaln(x+.5, .5)
+
+    def price(size):
+        # Unordered pairs of distinct profiles including self matches.
+        # Counting candidate measurements keeps the price unchanged
+        # under further copies. Use the same working risk budget as
+        # the continuous estimate, not a per-library false-match claim.
+        return log1p(size*(size+1)/(2.*_LOSS_BUDGET))
+
+    original = np.arange(n)
     source = np.zeros(n, np.int64)
+    design = source.copy()
+    counts = np.zeros(n)
+    allele = np.zeros(n)
+    limit = price(n)
+    pending = original
+    for ad in tiles:
+        # A singleton can never rejoin any other class. A repeated
+        # profile still has to agree at every subsequent observation.
+        if refine(source, ad, pending) == len(pending):
+            return np.stack((original, original))
+        pending = np.flatnonzero(np.bincount(source, minlength=n)[source] > 1)
+        use = pending[allele[pending] <= limit]
+        if not len(use):
+            # Allele support is monotone and already clears the largest
+            # possible price. No future split can require depth again.
+            continue
+        # The depth ceiling for any undecided row uses *all* profiles,
+        # including singletons. A missing component invalidates its sum.
+        a, b = ad[..., 0], ad[..., 1]
+        valid = (a >= 0) & (b >= 0)
+        depth = np.add(a, b, dtype=np.int64)
+        depth[~valid] = -1
+        refine(design, depth, original)
+        x = np.where(valid[use, :, None], ad[use], 0)
+        d = cost(np.maximum(depth[use], 0))
+        counts[use] += d.sum(1)
+        allele[use] += np.maximum(0., cost(x).sum(2) - d).sum(1)
 
-    def refine(rows, ad):
-        groups = {}
-        for i, data in zip(rows, ad, strict=True):
-            source[i] = groups.setdefault((source[i], data.tobytes()), i)
-
-    refine(range(n), probe)
-    for load in remaining:
-        active = np.flatnonzero(np.bincount(source, minlength=n)[source] > 1)
-        if not len(active):
-            break
-        refine(active, load(active))
-    return source
+    profiles = np.unique(source)
+    m = len(profiles)
+    peers = np.bincount(design[profiles], minlength=n)[design]-1
+    with np.errstate(divide="ignore"):
+        ceiling = -np.log(peers/max(1, m-1))
+    support = allele + np.minimum(ceiling, counts)
+    # Keep exact equality separate from evidence of technical copying.
+    # The family subsample cannot reconstruct the complete relation.
+    return np.stack((np.where(support > price(m), source, original), source))
 
 
 @njit
@@ -339,41 +391,68 @@ def _balance(depth, edges, potential):
     return w, group, count, k+1, error
 
 
-def measure(ad, bp, sharing=None, distribute=map):
-    """Fit the precision on distinct input profiles, once per chromosome."""
+def measure(ad, bp, sharing=None, distribute=map, *, claim=None):
+    """Fit once per chromosome. Allocate storage for surviving edges only.
+
+    Count and fill use the same pair kernel. A second pass is needed only
+    on rows which contribute edges. No retained row-by-row dense matrix.
+    The caller keeps the raw probe live between the two reservations.
+    """
+    from contextlib import nullcontext
+
     n = len(ad)
-    observed = np.all(ad >= 0, axis=2)
-    depth = np.where(observed, ad.sum(axis=2, dtype=float), -1.)
-    fractions = np.ones(n)
-    if sharing is not None:
-        # A quadratic residual has squared correlation under a normal
-        # noise model. Use the measured lag curve for this working df.
-        # Only a row sum is needed. The running neighbour window avoids
-        # a marker-by-lag table and visits just the occupied lag bins.
-        for i in np.flatnonzero(sharing.weights.any(1)):
-            pos = bp[observed[i]]
-            if len(pos):
-                fractions[i] = neighbor_weights(pos, sharing.upper_bp, sharing.weights[i]**2).mean()
-    depths, raw = readonly(depth, float), readonly(ad, np.int32)
     price = log1p(n*(n-1)//2)
 
-    def score(i):
-        return _partners(i, raw, depths, fractions, price)
+    def acquire(edges):
+        return nullcontext(distribute) if claim is None else claim(edges)
 
-    # Reduce the depth envelope as each ordered row arrives. Only the
-    # supported edges survive to the repeated matrix-vector products.
-    edges = []
-    offered = np.zeros(n)
-    for potential, selected in distribute(score, range(n-1, 0, -1)):
-        i = len(potential)
-        offered[i] += potential.sum()
-        offered[:i] += potential
-        if len(selected):
-            edges.append(selected)
-    pairs = np.concatenate(edges) if edges else np.empty((0, 4))
-    total = np.maximum(depth, 0.).sum(axis=1)
-    weight, groups, count, steps, residual = _balance(total, pairs, offered)
-    return LibraryEvidence(np.arange(n), groups, weight, len(bp), count, steps, residual)
+    def depths():
+        valid = np.all(ad >= 0, axis=2)
+        return valid, readonly(np.where(valid, ad.sum(axis=2, dtype=float), -1.), float)
+
+    def score(i):
+        return _partners(i, raw, depth, fractions, price)
+
+    with acquire(0) as workers:
+        observed, depth = depths()
+        fractions = np.ones(n)
+        if sharing is not None:
+            # Quadratic residuals have squared correlation under the
+            # working normal law. Use only occupied lag bins on this row.
+            for i in np.flatnonzero(sharing.weights.any(1)):
+                pos = bp[observed[i]]
+                if len(pos):
+                    fractions[i] = neighbor_weights(pos, sharing.upper_bp, sharing.weights[i]**2).mean()
+        raw = readonly(ad, np.int32)
+        total = np.maximum(depth, 0.).sum(axis=1)
+        size = np.zeros(n, np.int64)
+        offered = np.zeros(n)
+        # At one marker the within-profile depth collision is certain.
+        # Such a profile has no estimable depth covariance.
+        if len(bp) > 1 and np.count_nonzero(total >= 2.) > 1:
+            for potential, selected in workers(score, range(n-1, 0, -1)):
+                i = len(potential)
+                offered[i] += potential.sum()
+                offered[:i] += potential
+                size[i] = len(selected)
+        ends = np.cumsum(size)
+        active = np.flatnonzero(size)[::-1].tolist()
+        del observed, depth, raw
+        if not active:
+            return LibraryEvidence(np.arange(n), np.arange(n), np.ones(n), len(bp), 0, 0, 0.)
+
+    with acquire(int(ends[-1])) as workers:
+        observed, depth = depths()
+        raw = readonly(ad, np.int32)
+        pairs = np.empty((ends[-1], 4))
+
+        def fill(i):
+            pairs[ends[i]-size[i]:ends[i]] = score(i)[1]
+
+        for _ in workers(fill, active):
+            pass
+        weight, groups, count, steps, residual = _balance(total, pairs, offered)
+        return LibraryEvidence(np.arange(n), groups, weight, len(bp), count, steps, residual)
 
 
 def expand(evidence, source):

@@ -222,7 +222,7 @@ def selection_team(client, teams, selection, blocks, n, rows):
     with local_stage._operators(client.node, client.timeout, None, n, widths, owner,
                                 rows=rows, cancelled=client.cancelled) as execute:
         select = partial(local_stage._ordered_blocks, pool, client, partial(local_stage._space, n, rows=rows),
-                         width=lambda item: len(item[1].indices))
+                         width=lambda item: len(item[1].indices), execute=execute)
         sample = partial(local_stage._samples, client, samples, inner)
         yield select, sample, execute
 
@@ -254,7 +254,7 @@ def _fit(client, teams, progress, row, working, local_input, span, n, outlier, o
         try:
             result = chromosome.assemble(
                 gl, q, seen, fit.positions_bp[fit.kept], gaps, panels, depth=depth, outlier=outlier,
-                heterozygote_skew=skew, swapped=swapped,
+                heterozygote_skew=skew, swapped=swapped, precision=fit.precision,
                 sharing=fit.sharing if options["read_classes"] > 1 else None,
                 feedback_rounds=rounds, map_work=work, progress=progress, row_room=room,
                 selection_maps=selection_maps, partitioning=cuts)
@@ -377,12 +377,15 @@ def publish(home, state, names, *, budget, options, timeout_s=600, note=None, la
             if runs._map_settings(settings)[0]:
                 tasks += ("map",)
             kernels.prepare(tasks, budget, timeout_s=timeout_s)
-            working = local_stage._working_map(owner, rate, settings)
+            with owner.setup():
+                resident, loading = local_stage._map_space(rate, settings)
+            with owner.setup(workspace=loading, retain=resident):
+                working = local_stage._working_map(rate, settings)
 
         def one(name):
             start = monotonic()
-            with _workload(budget, budget.cpus, budget.capacity-owner.held, timeout_s,
-                           cancelled=owner.cancelled) as client:
+            with _workload(budget, budget.cpus, budget.capacity, timeout_s,
+                           cancelled=owner.cancelled, group=owner) as client:
                 result = _assemble(client, teams, jobs[name], paths[name], working, local_input[name],
                                    state["bounds"][name], len(state["samples"]), family[1], options, progress_minutes)
             if note is not None:

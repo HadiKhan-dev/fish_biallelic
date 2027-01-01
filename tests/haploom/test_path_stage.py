@@ -751,7 +751,7 @@ def test_feedback_child_reports_progress_past_the_block_timeout(monkeypatch):
     def workers(width, *, mp_context, initializer, initargs):
         # Use the real counter binding. Undo the in-process globals
         # at teardown. Only the subprocess cache setup is unnecessary.
-        for name in ("_progress", "_helpers", "_demand"):
+        for name in ("_progress", "_helpers", "_demand", "_guard"):
             monkeypatch.setattr(local_stage, name, None, raising=False)
         monkeypatch.setattr(local_stage, "seed_cache", lambda *args, **kwargs: None)
         initializer(*initargs)

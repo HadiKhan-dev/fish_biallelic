@@ -384,7 +384,10 @@ _TILE_BYTES = 32 << 20
 # A worker can retain its last transient allocation between offers.
 # Split contractions at the same byte grain as the class tables.
 _CLASS_BYTES = 2 << 20
-_CONTRACTION_WORK = 1 << 19
+# Use a tile's worth of double contributions as the scheduling grain.
+# On the dense control, finer jobs spent much of the fit admitting
+# and reducing small slabs. The byte cap above still limits each slab.
+_CONTRACTION_WORK = _TILE_BYTES // 8
 
 
 def site_bytes(members, rows, slots, states, classes):

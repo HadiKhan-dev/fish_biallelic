@@ -98,7 +98,7 @@ def test_last_allowed_merge_cannot_veto_an_unchecked_successor():
     observed = ad[..., 0] > 0
     dosage, bg = cohort(gl, observed, leave_one_out=True)
     site = SimpleNamespace(contig="x", samples=tuple(map(str, range(n))), kept=np.arange(m),
-                           positions_bp=1+np.arange(m)*20000, sharing=None, observed_samples=observed.sum(0),
+                           positions_bp=1+np.arange(m)*20000, sharing=None, precision=None, observed_samples=observed.sum(0),
                            frequencies=dosage, intervals_morgans=np.full(m-1, .001), fallback_bp=np.full(m-1, 20000))
 
     def tiles(fit, indices, project):

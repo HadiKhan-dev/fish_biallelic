@@ -164,10 +164,9 @@ def test_overlapping_spans_are_not_rescanned_per_packet(tmp_path, monkeypatch, b
         assert reader.dropped == (sites - 1, 0, 0)
         assert reader.scanned_bp == sites
         np.testing.assert_array_equal(reader.read("fallback_bp"), np.ones(sites - 1, dtype=int))
-    # 64 packets in four start-owned scans. Each next cut sees its
-    # overlapping prefix, irrespective of the number of continuations.
-    assert queries == 4
-    assert visits == sites + 128 + 256 + 384 + 511
+    # Four checkpoint intervals and 64 packets share one forward cursor.
+    assert queries == 1
+    assert visits == 2*sites - 1
 
 
 @pytest.mark.parametrize("binary", [True, False])

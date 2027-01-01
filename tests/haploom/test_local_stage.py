@@ -5,7 +5,7 @@ import json
 import subprocess
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from threading import Event, get_ident
+from threading import Event, Lock, get_ident
 from time import monotonic
 
 import numpy as np
@@ -145,6 +145,55 @@ def test_pilot_growth_drains_the_process_pool_without_failure_shutdown(monkeypat
     assert node.snapshot().reserved_bytes == 0
 
 
+def test_room_for_local_blocks_follows_grant_and_widens_on_demand():
+    # Use the same widths in the busy and idle plans. A live count above
+    # either initial price must still reach the normal search.
+    low = local_stage._BLOCK_ROOM
+    wide = local_stage.local.PanelRoom.limits(32)
+    peak = local_stage._INTERPRETER + local_stage._space(320, 600, wide)[0]
+    for cap, first in [(8*peak-1, low), (8*peak, wide)]:
+        steps = []
+
+        def fit(*, rows):
+            actual = local_stage._block_room(rows, 320, [500, 600]*6, 8, cap, lambda _: 0)
+            steps.append(actual)
+            if actual.rows < 20:
+                raise local_stage.local.LargerPanel(20)
+            return actual
+
+        assert local_stage._sized(fit, initial=low) == wide
+        assert steps == ([first, wide] if first == low else [wide])
+        assert steps[0].archive == steps[-1].archive
+    # A sparse tail only pays for the three remaining blocks.
+    assert local_stage._block_room(low, 320, [600]*3, 128, 3*peak, lambda _: 0) == wide
+
+
+def test_optional_room_preserves_space_for_the_resident_chromosome():
+    # Three workers alone fit the larger offer at 1 GB. Its 100k-site
+    # archive would make even one block unaffordable. A larger grant
+    # must not strand a chromosome which fits on the smaller grant.
+    n = 100
+    plan = local_stage._Plan(8 << 20, 0, (None,)*1000, (100,)*1000, ())
+
+    def shared(rows):
+        return local_stage._footprint(plan, n, rows, 0)
+
+    for cap in (980_000_000, 1_000_000_000, 2_000_000_000):
+        room = local_stage._block_room(local_stage._BLOCK_ROOM, n, plan.widths, 3, cap, shared)
+        work = local_stage._space(n, 100, room)[0]
+        assert shared(room) + work <= cap
+        assert room.rows == (16 if cap < 2_000_000_000 else 32)
+
+
+def test_empty_selection_still_needs_owner_space():
+    n = 2500
+    first = local_stage._BLOCK_ROOM
+    room = 40_000_000
+    offered = local_stage._block_room(first, n, (), 3, room, lambda _: 0)
+    assert offered == first
+    assert local_stage._space(n, 0, offered)[0] < room < local_stage._space(n, 0, 32)[0]
+
+
 def test_retaining_more_candidates_does_not_expand_diploid_scratch():
     local = local_stage.local
     first, second = [], []
@@ -235,6 +284,8 @@ def test_running_child_borrows_from_a_finished_peer_and_returns_its_scratch(monk
         assert team.reserve_pool(1, local_stage._INTERPRETER, work)
         team.rows = 32
         team.slots, team.progress, team.helpers = [0], [0], [0]
+        team.guard = Lock()
+        monkeypatch.setattr(local_stage, "_guard", team.guard, raising=False)
         monkeypatch.setattr(local_stage, "_progress", team.progress, raising=False)
         monkeypatch.setattr(local_stage, "_helpers", team.helpers, raising=False)
         team.widths = [0]
@@ -278,6 +329,7 @@ def test_simultaneous_blocks_share_lanes_then_join_before_giving_them_back():
     with (_workload(node, 4, node.capacity, 5) as team, _workload(node, 4, node.capacity, 5) as owner,
           ThreadPoolExecutor(2) as main, ThreadPoolExecutor(2) as worker):
         team.rows = 32
+        team.guard = Lock()
         team.slots, team.progress, team.helpers, team.widths = [0, 1], [0, 0], [0, 0], [0, 0]
         assert team.reserve_pool(2, local_stage._INTERPRETER, 2*work)
         with owner.setup(workspace=work):
@@ -302,6 +354,7 @@ def test_simultaneous_blocks_share_lanes_then_join_before_giving_them_back():
 def test_pair_loan_ends_before_the_next_sample_sweep(monkeypatch):
     # A completed phase wave has no reason to retain a larger grant.
     helpers = [3]
+    monkeypatch.setattr(local_stage, "_guard", Lock(), raising=False)
     demand = [0]
     monkeypatch.setattr(local_stage, "_helpers", helpers, raising=False)
     monkeypatch.setattr(local_stage, "_progress", [0], raising=False)
@@ -311,6 +364,76 @@ def test_pair_loan_ends_before_the_next_sample_sweep(monkeypatch):
         local_stage._samples(None, pool, 0, visits.append, range(12), slot=0, batches=2)
     assert sorted(visits) == list(range(12))
     assert demand == [1] and helpers == [0]
+
+
+@pytest.mark.parametrize("give", [False, True])
+def test_returned_helpers_survive_a_late_loan_reply(monkeypatch, give):
+    """Finish the worker's last wave while the parent is pricing a larger loan."""
+    from haploom.local import LocalBlock
+
+    n, sites = local_stage._BATCH, 16
+    data = np.zeros((n, sites, 3))
+    block = LocalBlock(data, data, np.ones((n, sites), bool), np.zeros(sites-1))
+    node = NodeBudget(4, 2 << 30, resident_bytes=0)
+    ready, proceed, done, finish = [Event() for _ in range(4)]
+
+    def fit(view):
+        def visit(i):
+            if i == 0:
+                ready.set()
+                assert proceed.wait(3)
+        view.map_work(visit, range(7))
+        done.set()
+        assert finish.wait(3)
+
+    with (_workload(node, 4, node.capacity, 5.) as team,
+          _workload(node, 4, node.capacity, 5.) as owner,
+          owner.setup(), ThreadPoolExecutor(1) as worker):
+        team.rows = 32
+        team.slots, team.helpers, team.widths, team.progress = [0], [0], [0], [0]
+        team.guard = Lock()
+        for name, target in (("_helpers", team.helpers), ("_demand", team.widths),
+                             ("_progress", team.progress), ("_guard", team.guard)):
+            monkeypatch.setattr(local_stage, name, target, raising=False)
+        assert team.reserve_pool(1, local_stage._INTERPRETER, 0)
+        base = node.snapshot().reserved_bytes
+        acquire = team.borrow_idle
+        calls = 0
+
+        def borrow(amount, count):
+            nonlocal calls
+            if not count:
+                return 0
+            calls += 1
+            acquired = acquire(amount, 1) if calls == 1 or give else 0
+            if calls == 2:
+                proceed.set()
+                assert done.wait(3)
+            return acquired
+
+        def observe(future, *, progress):
+            try:
+                assert ready.wait(3)
+                progress()
+                assert team.helpers[0] == 1
+                progress()
+                assert calls == 2 and team.widths[0] == 0
+                progress()
+                # The block's owner is still live, doing serial work.
+                # Its returned helpers must already be free for a peer.
+                assert team.helpers[0] == 0
+                assert node.snapshot().cpus == 1
+                assert node.snapshot().reserved_bytes == base
+            finally:
+                proceed.set()
+                finish.set()
+            return future.result(timeout=3)
+
+        monkeypatch.setattr(team, "result", observe)
+        monkeypatch.setattr(team, "borrow_idle", borrow)
+        local_stage._submit(worker, team, fit, block, block=True)
+        team.retire_pool(local_stage._INTERPRETER)
+    assert node.snapshot().cpus == node.snapshot().reserved_bytes == 0
 
 
 def test_remote_helpers_return_only_after_the_current_batch(monkeypatch):
@@ -349,6 +472,8 @@ def test_remote_helpers_return_only_after_the_current_batch(monkeypatch):
           ThreadPoolExecutor(1) as worker):
         team.rows = 32
         team.slots, team.progress, team.helpers = [0], [0], [0]
+        team.guard = Lock()
+        monkeypatch.setattr(local_stage, "_guard", team.guard, raising=False)
         monkeypatch.setattr(local_stage, "_progress", team.progress, raising=False)
         monkeypatch.setattr(local_stage, "_helpers", team.helpers, raising=False)
         team.widths = [0]
@@ -460,6 +585,82 @@ def test_uneven_blocks_borrow_exact_width_and_return_each_grant(rows):
             assert list(blocks(fit, range(3), width=widths.__getitem__)) == [0, 1, 2]
             assert borrowed == [(i, 2, base + sizes[i], base + sizes[i]) for i in (2, 1)]
             assert node.snapshot().cpus == 1 and node.snapshot().reserved_bytes == base
+    assert node.snapshot().cpus == 0 and node.snapshot().reserved_bytes == 0
+
+
+def test_extra_blocks_share_interpreters_and_leave_slots_for_sample_work():
+    # 44 four-site fits with three sample vectors buy two interpreters.
+    # One chromosome owner and these two additional fits should leave
+    # one of the four CPUs available for the ongoing sample calculation.
+    node = NodeBudget(4, 2 << 30, resident_bytes=0)
+    room = local_stage._space(96, 4, 16)[0]
+    lock = Lock()
+    ready, resume = Event(), Event()
+    entered = []
+
+    with (_workload(node, 4, node.capacity, 5) as client,
+          local_stage._operators(node, 5, None, 96, [4]*44, room, rows=16, owner=client) as execute,
+          local_stage._jobs(client, 0, 96, 4, 16) as (blocks, _)):
+        team = execute.args[1]
+        assert len(team.slots) == 2
+
+        def run(i):
+            if i:
+                with lock:
+                    entered.append(i)
+                    if len(entered) == 2:
+                        ready.set()
+                assert resume.wait(3)
+            else:
+                try:
+                    assert ready.wait(3)
+                    assert node.snapshot().cpus == 3
+                    with client.expand(4, 1024) as lanes:
+                        assert lanes == 2
+                finally:
+                    resume.set()
+            return i
+
+        assert list(blocks(run, range(44), execute=execute)) == list(range(44))
+        # Another chromosome can hold every extra slot. Progress never
+        # depends on a worker whose grant belongs to the other owner.
+        with team.extra_blocks, team.extra_blocks:
+            assert list(blocks(lambda _: node.snapshot().cpus, range(4), execute=execute)) == [1]*4
+    assert node.snapshot().cpus == 0 and node.snapshot().reserved_bytes == 0
+
+
+@pytest.mark.parametrize("stop", ["error", "close", "room"])
+def test_extra_block_capacity_returns_after_partial_work(stop):
+    node = NodeBudget(4, 2 << 30, resident_bytes=0)
+    room = local_stage._space(96, 4, 16)[0]
+    with (_workload(node, 4, node.capacity, 5) as client,
+          local_stage._operators(node, 5, None, 96, [4]*44, room, rows=16, owner=client) as execute,
+          local_stage._jobs(client, 0, 96, 4, 16) as (blocks, _)):
+        capacity = execute.args[1].extra_blocks
+
+        def run(i):
+            if i == 1 and stop == "error":
+                raise ValueError("failed block")
+            return i
+
+        def work():
+            return blocks(run, range(8), execute=execute)
+
+        if stop == "error":
+            with pytest.raises(ValueError, match="failed block"):
+                list(work())
+        elif stop == "close":
+            steps = work()
+            assert next(steps) == 0
+            steps.close()
+        else:
+            # An actual RAM refusal after the attempt to borrow.
+            with _workload(node, 4, room, 5) as other, local_stage._jobs(other, 0, 96, 4, 16) as (limited, _):
+                assert list(limited(run, range(4), execute=execute)) == list(range(4))
+        assert capacity.acquire(False) and capacity.acquire(False)
+        assert not capacity.acquire(False)
+        capacity.release()
+        capacity.release()
     assert node.snapshot().cpus == 0 and node.snapshot().reserved_bytes == 0
 
 
@@ -838,7 +1039,12 @@ def test_selective_copy_repair_and_resume_on_one_slot(tmp_path):
     runs.report(copy, out, stage="discovery", contigs=["chr1"], budget=node)
     # Both renders use unchanged stored arrays.
     assert (folder/"alleles.tsv").read_bytes() == expect
-    assert {p.name for p, t in _stamps(folder).items() if t != intact[p]} == {"alleles.tsv", "tables.json"}
+    # The writer pulses its own lock during a long render. Compare
+    # every product and check the lock inode separately from its mtime.
+    lock = folder / runs._LOCK
+    assert runs._stamp(lock)[:3] == intact[Path(runs._LOCK)][:3]
+    assert {p.name for p, t in _stamps(folder).items()
+            if p.name != runs._LOCK and t != intact[p]} == {"alleles.tsv", "tables.json"}
     assert before == _stamps(copy/"checkpoints")
     restored = runs.run(copy, stop_after="discovery", cores=1, memory_limit="2GiB")
     assert restored["relatedness"]["reused"]
@@ -977,6 +1183,51 @@ def test_rate_change_only_reprojects_uncovered_intervals(tmp_path, monkeypatch, 
         np.testing.assert_allclose(gaps, expected, rtol=1.e-9, atol=1.e-10)
 
 
+def test_mixed_map_preprices_the_unchanged_wide_pilot_only(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from haploom import local_store
+
+    names = ("mapped", "free")
+    knots = tmp_path/"map.tsv"
+    knots.write_text("chromosome position_bp map_cm\nmapped 1 0\nmapped 10001 0.05\n")
+    settings = {"input": {"contigs": names}, "genetic_map": {"file": str(knots), "rate_cm_per_mb": 5.}}
+    original = runs._map(settings)
+    state = dict(samples=range(100), bounds=dict.fromkeys(names, 10001))
+    at = np.arange(6)
+    bp = at*1000+1
+    files, assessments = {}, {}
+    path, binding = tmp_path/"pilot", ("test", None, "both")
+    jobs = [(c, 0) for c in names]
+    with local_store.pilot_progress(path, binding, jobs) as stream:
+        for c, rows in zip(names, (20, 30), strict=True):
+            axis = original.project(c, bp)
+            assessments[c] = SimpleNamespace(
+                kept=at, positions_bp=bp, contig=c, discovery=np.ones(len(bp), bool),
+                intervals_morgans=axis.intervals_morgans, fallback_bp=axis.fallback_bp,
+                information=np.ones(len(bp)))
+            files[c] = tmp_path/c, c, c, tmp_path
+            words = np.arange(rows, dtype=np.int8)[:, None] >> np.arange(len(bp), dtype=np.int8) & 1
+            stream.append(((c, 0), (None, (c, at, axis.intervals_morgans, ((words,),)))))
+
+    monkeypatch.setattr(local_stage, "read_assessment", lambda path, key: assessments[key])
+    monkeypatch.setattr(local_stage.records, "index_plan", lambda path: (0, 100, len(bp)))
+
+    def price(plans, previous, room):
+        assert previous.required is not None and previous.required.rows == 20
+        return local_stage._BLOCK_ROOM.merged(previous.required), 1
+
+    node = NodeBudget(2, 1 << 30, resident_bytes=0)
+    with _workload(node, 2, node.capacity, 10) as client, local_stage._plans(
+            client, state, files, .25, price, settings=settings, rate=3.,
+            pilot=(path, binding)) as (plans, working, read, room):
+        assert room.rows == 20
+        for c in names:
+            _, gaps = local_stage._evidence(files[c], working)
+            saved = read(c, at, SimpleNamespace(rows=room, gaps=gaps))
+            assert (saved is not None) == (c == "mapped")
+    assert node.snapshot().reserved_bytes == 0
+
+
 def test_managed_fold_reuse_follows_actual_map_and_training_revision(tmp_path, monkeypatch):
     """Changing one pilot worker's reservation never restricts discovery on its peer."""
     from dataclasses import replace
@@ -1059,8 +1310,8 @@ def test_managed_fold_reuse_follows_actual_map_and_training_revision(tmp_path, m
     working, evidence = local_stage._working_map, local_stage._evidence
     spans = []
 
-    def adopt(owner, rate, settings):
-        return working(owner, 3., settings)
+    def adopt(rate, settings):
+        return working(3., settings)
 
     def capture(row, current):
         assessment, gaps = evidence(row, current)
@@ -1101,7 +1352,7 @@ def test_report_work_uses_the_callers_grant_when_all_interpreters_are_busy():
         team.retired(local_stage._INTERPRETER)
 
 
-def test_touched_tie_inputs_remain_valid_without_refitting(tmp_path):
+def test_touched_tie_inputs_remain_valid_without_refitting(tmp_path, monkeypatch):
     root = tmp_path/"job"
     node = NodeBudget.application(2, "2GiB")
     first = runs.run(SOURCE, output=root, stop_after="discovery", budget=node)
@@ -1112,11 +1363,16 @@ def test_touched_tie_inputs_remain_valid_without_refitting(tmp_path):
         path.touch()
         runs.run(root, stop_after="quality", budget=node)
         assert (root/"ties/summary.json").read_bytes() == expected
-    # Even a same-size content change must remain detectable.
+    # Coarse file timestamps can repeat across a same-size edit. Recreate
+    # that storage behavior even on hosts with subsecond timestamps.
     raw = family.read_bytes()
+    recorded = runs._read(family.parent/"tables.json")["files"][family.name]
+    stamp = runs._stamp
     family.write_bytes(b"!" + raw[1:])
-    with pytest.raises(ValueError, match="stale relatedness tables"):
-        runs.run(root, stop_after="quality", budget=node)
+    with monkeypatch.context() as scope:
+        scope.setattr(runs, "_stamp", lambda path: recorded if path == family else stamp(path))
+        with pytest.raises(ValueError, match="stale relatedness tables"):
+            runs.run(root, stop_after="quality", budget=node)
     runs.run(root, stop_after="relatedness", budget=node)
     assert family.read_bytes() == raw
 

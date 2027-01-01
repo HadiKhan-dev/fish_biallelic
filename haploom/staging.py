@@ -32,13 +32,27 @@ class _Reader:
         self.genetic_map = genetic_map
         self.width = width
         self.ahead = ahead
-        self.blocks = None
+        self.blocks = self.cursor = self.head = self.continuation = None
+
+    def _starts(self, name, first, end):
+        """Use one physical cursor across adjacent checkpoint intervals.
+
+        Seek only on a discontinuity. One lookahead record belongs
+        to the next region, including in the exclusion counts.
+        """
+        if self.continuation != (name, first):
+            self.cursor = _window(self.source, name, first, None)
+            self.head = next(self.cursor, None)
+        while self.head is not None and self.head.start < end:
+            yield self.head
+            self.head = next(self.cursor, None)
+        self.continuation = name, end + 1
 
     def read(self, name, first, end):
         """Retain one live cursor for the region until its last reply."""
         if self.blocks is None:
             self.counts = Exclusions()
-            rows = _window(self.source, name, first, end)
+            rows = self._starts(name, first, end)
             self.blocks = _blocks(name, rows, self.samples, self.genetic_map, self.width, drops=self.counts)
         block = next(self.blocks, None)
         packet = pack_block(block) if block is not None else None
@@ -67,7 +81,7 @@ class _Reader:
         return packets
 
     def close(self):
-        self.blocks = None
+        self.blocks = self.cursor = self.head = None
         self.stack.close()
 
 
@@ -345,22 +359,22 @@ def _readers(stack, client, path, genetic_map, width, transient, requested, buff
     worker, wide, ahead, cost = buffered
     # Do not park idle interpreters at the expense of their packets.
     # Every reader may own a continuation at the same time.
-    active = min(client.maximum, requested, (client.limit - client.held) // (worker + cost))
+    maximum = min(client.maximum, requested)
     # Eight file descriptors per executor plus forkserver and tracker.
-    with client.file_capacity() as free:
-        active = min(active, max(0, free - 2) // 8)
-        while active > 1 and not client.reserve_pool(active, worker, active * cost):
-            active //= 2
-        if active > 1:
+    with client.pool_capacity(maximum, worker, cost, extra=cost, descriptors=(2, 8)) as active:
+        if active:
+            stack.callback(client.retire_pool, active*worker)
             width, transient = wide, cost
             # Pin each cursor to its own process. Every lane still draws
             # its CPU, interpreter and packet from the one caller budget.
             args = path, genetic_map, width, ahead, os.sched_getaffinity(0), tasks, report["directory"]
             context = mp.get_context("forkserver")
-            readers = [ProcessPoolExecutor(1, mp_context=context, initializer=_start, initargs=args)
-                       for _ in range(active)]
-            return stack.enter_context(_workers(client, readers)), active, width, transient
-    client.clear_request()
+            # Own each executor as soon as its pipes exist. A later
+            # constructor can fail before the first request is sent.
+            readers = stack.enter_context(_workers(client, []))
+            for _ in range(active):
+                readers.append(ProcessPoolExecutor(1, mp_context=context, initializer=_start, initargs=args))
+            return readers, active, width, transient
     with client.setup():
         return [stack.enter_context(closing(_Reader(path, genetic_map, width)))], 1, width, transient
 

@@ -5,6 +5,7 @@ import os
 import re
 import resource
 import shutil
+import sys
 from collections import OrderedDict, deque
 from concurrent.futures import CancelledError, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -13,6 +14,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from itertools import count
 from numbers import Integral, Real
+from operator import length_hint
 from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
 from threading import Condition, get_native_id
@@ -695,8 +697,7 @@ def _formatters(client, width, scratch, *, shared=None):
                 while width >= 2 and not client.reserve_pool(width, runtime, 0, shared=scratch):
                     width //= 2
             if width >= 2:
-                life.callback(client.retired, width*runtime + scratch)
-                life.callback(setattr, client, "starting", 0)
+                life.callback(client.retire_pool, width*runtime + scratch)
                 pool = life.enter_context(_workers(client, ProcessPoolExecutor(
                     width, mp_context=mp.get_context("forkserver"), initializer=os.sched_setaffinity,
                     initargs=(0, os.sched_getaffinity(0)))))
@@ -859,20 +860,27 @@ def _ordered(pool, client, work, items, scratch, *, owner_bytes=None, window=Non
             client.check()
             while not exhausted and len(pending) < width:
                 borrow = not owner or bool(pending)
+                count = 1
                 if borrow:
-                    if not client.take(scratch):
+                    # A single live headroom check can price several equal
+                    # workspaces. Never rely on the hint for correctness.
+                    offer = min(width-len(pending), max(1, length_hint(jobs)))
+                    count = client.take(scratch, width=offer)
+                    if not count:
                         break
-                    borrowed += 1
-                task = next(jobs, None)
-                if task is None:
-                    if borrow:
-                        client.release(scratch)
-                        borrowed -= 1
-                    exhausted = True
-                    break
-                future = replies.submit(pool, work, task, tiled=tiled)
-                pending.append(future)
-                del task, future
+                    borrowed += count
+                for i in range(count):
+                    task = next(jobs, None)
+                    if task is None:
+                        if borrow:
+                            spare = count-i
+                            client.release(spare*scratch, slots=spare)
+                            borrowed -= spare
+                        exhausted = True
+                        break
+                    future = replies.submit(pool, work, task, tiled=tiled)
+                    pending.append(future)
+                    del task, future
             if pending:
                 client.clear_request()
                 yield replies.result(pending[0])
@@ -944,11 +952,17 @@ _owner = ContextVar("haploom_owner", default=None)
 
 
 @contextmanager
-def _workload(budget, cpus, limit, timeout_s, *, cancelled=None, group=None):
+def _workload(budget, cpus, limit, timeout_s, *, cancelled=None, group=None, independent=False):
     if not isinstance(timeout_s, Real) or isinstance(timeout_s, bool) or not 0 < timeout_s < math.inf:
         raise ValueError("timeout_s must be positive and finite")
     if budget is None:
         budget = NodeBudget(cpus, limit, resident_bytes=0)
+    if group is not None:
+        # The group owner keeps its data and any process pool parked
+        # until the children return. A peer can eventually free memory,
+        # but waiting for this parent can never enlarge a child's grant.
+        with budget._change:
+            limit = min(limit, group.limit - group.parked)
     client = _Client(budget, min(budget.cpus, resolve_cpus(cpus)), min(limit, budget.capacity),
                      float(timeout_s), cancelled)
     parent = _owner.get()
@@ -956,6 +970,12 @@ def _workload(budget, cpus, limit, timeout_s, *, cancelled=None, group=None):
         client.pulse = parent.pulse
     with budget._change:
         client.group = group
+        # A synchronous caller or delivery callback can be waiting for
+        # the current job. Only independent numerical batches can offer
+        # the next admission a share of the memory they will release.
+        caller = group or parent
+        client.origin = caller.origin if caller is not None and caller.node is budget else id(client)
+        client.independent = independent
         budget._calls.add(client)
     token = _owner.set(client)
     try:
@@ -1246,9 +1266,10 @@ class _Client(_Slots):
         """Size and open a group of handles atomically across cooperating callers."""
         with self.node._change:
             limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+            # Callers use integer division to count workers and writers.
+            # Preserve writer registration when the OS has no lower cap.
             if limit == resource.RLIM_INFINITY:
-                yield math.inf
-                return
+                limit = sys.maxsize
             # A forkserver worker retains two parent handles after startup.
             # Outstanding launches need those even if all CPU slots are busy.
             pending = sum(c.starting // c.worker_bytes for c in self.node._calls if c.starting)
@@ -1264,6 +1285,64 @@ class _Client(_Slots):
                 # Seeing capacity or waiting on a peer owns no handles.
                 self.writers = writers
             yield free
+
+    @contextmanager
+    def pool_capacity(self, maximum, worker_bytes, workspace, *, extra=0, minimum=0, descriptors):
+        """Size and reserve a lazy team and leave room for productive work.
+
+        A busy neighbour may temporarily hold most of the budget in
+        parallel jobs. Do not size a whole stage on that one snapshot.
+        Queue the affordable share of the next wave, under the normal
+        turn rules. Neither fixed inputs nor core workspace will drain
+        between batches. Never wait for them to fund optional workers.
+        The caller owns the reservation until the interpreters exit.
+        """
+        node = self.node
+        fixed, handles = descriptors
+        cost = worker_bytes + extra
+        start = workspace - extra
+        deadline = monotonic() + self.timeout
+        while maximum >= 2:
+            with self.file_capacity() as free:
+                cap = min(node.cpus, maximum, (free-fixed)//handles)
+                if cap < 2:
+                    break
+                used = node.snapshot()
+                unused = min(node.memory_bytes-used.reserved_bytes, node._measure()-used.active_bytes)
+                remaining = deadline-monotonic()
+                origins = set()
+                returning = 0
+                if remaining > 0. and not self.cpus:
+                    for peer in node._calls:
+                        if not peer.independent or peer.origin == self.origin or not peer.cpus:
+                            continue
+                        # Reused rows occupy a parked buffer. Their active
+                        # spike can end without freeing any reserved bytes.
+                        wave = min(peer.active, peer.held-peer.parked)-peer.workspace
+                        if wave > 0:
+                            returning += wave
+                            origins.add(peer.origin)
+
+                def slots(room):
+                    free_bytes = min(self.limit-self.held, room)
+                    return min(cap, (free_bytes-minimum)//worker_bytes, (free_bytes-start)//cost)
+
+                live = slots(unused)
+                possible = slots(unused+returning)
+                if possible < 2:
+                    break
+                count = int(max(live, 2, possible//(1+len(origins))))
+                if self.reserve_pool(count, worker_bytes, max(minimum, start+count*extra)):
+                    yield count
+                    return
+                if not returning or (self.short and count <= live):
+                    break
+                # No CPU or lock is held during the wait. At the deadline
+                # only the live offer is eligible. A missed opportunity to
+                # use extra interpreters must not time out the calculation.
+                node._change.wait(remaining)
+        self.clear_request()
+        yield 0
 
     def reserve_pool(self, count, worker_bytes, workspace, *, shared=0):
         """Keep interpreters charged until exit, including lazy startup.
@@ -1285,6 +1364,12 @@ class _Client(_Slots):
             self.started = set()
             return True
 
+    def retire_pool(self, size):
+        """Return the whole interpreter lease, including workers never launched."""
+        with self.node._change:
+            self.starting = 0
+            self.retired(size)
+
     def worker_ready(self, pid):
         """After a worker replies, Linux headroom already counts its resident pages."""
         with self.node._change:
@@ -1296,6 +1381,35 @@ class _Client(_Slots):
         """Capacity above all parked data once current worker buffers retire."""
         with self.node._change:
             return self.node.capacity - sum(c.parked for c in self.node._calls)
+
+    @contextmanager
+    def prepared(self, workspace, load):
+        """Hold metadata only if at least one mandatory job can drain it.
+
+        The first load reports the retained size and the largest next
+        request. If competing parents already occupy that space, close
+        this input before re-admitting it with the now known requirement.
+        Only metadata is reloaded. A fit never starts before admission.
+        """
+        charge = workspace
+        while True:
+            held = 0
+            try:
+                with ExitStack() as lifetime:
+                    with self.setup(workspace=charge, retain=charge):
+                        value, fixed, needed = load(lifetime)
+                    self.retired(charge-fixed)
+                    held = fixed
+                    if not fixed or fixed+needed <= charge or self.fits_after_drain(needed):
+                        yield value
+                        return
+                    # The second acquisition prices at least one child,
+                    # then releases its working bytes for ordinary loans.
+                    charge = fixed+needed
+                    del value
+            finally:
+                if held:
+                    self.retired(held)
 
     def fits_after_drain(self, size):
         """Can a retained input make progress once active work finishes?"""
@@ -1387,15 +1501,18 @@ class _Client(_Slots):
         workspace = self.held - before
         with self.node._change:
             self.workspace += workspace
+        saved = 0
         try:
             with self.expand(width, extra_slot_bytes, retiring=retiring) as slots:
                 yield slots
+            # Only a completed setup can leave a retained input behind.
+            saved = retain
         finally:
             with self.node._change:
                 self.workspace -= workspace
-                self.release(workspace, keep=bool(retain))
-                if retain:
-                    self.retired(workspace - retain)
+                self.release(workspace, keep=bool(saved))
+                if saved:
+                    self.retired(workspace - saved)
 
     @contextmanager
     def expand(self, width, extra_slot_bytes, *, retiring=False):

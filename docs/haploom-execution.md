@@ -312,6 +312,15 @@ read their counts and combines the returned statistics in marker order.
 A chromosome awaiting RAM can wait while another makes progress. A
 stalled reader still has its own timeout.
 
+The first QC job compares each library's signed counts across all
+configured chromosomes. It reads staged observations for the chromosomes
+in that job and the frozen VCF or BCF for the others. It tests the first
+stripe before requesting more workers. Distinct columns cannot become
+identical later. Possible copies must still match at every marker,
+even when the evidence for copying is strong. Every library contributes
+to the depth comparison while any possible copy needs that evidence.
+See [how copies are weighted](haploom-discovery.md#estimating-overlap).
+
 The observation header records how many complete allele-depth pairs
 exceed 32 reads. This bounds extra storage for sparse histogram entries.
 The controller subsequently uses the number of distinct deep count
@@ -368,6 +377,24 @@ count model. Failed or unsupported fits have a stated reason. The fixed
 law, also used with calibration off, is binomial with 2% error and equal
 heterozygote fractions. Only complete positive-depth pairs provide
 genotype evidence. Missing components stay missing in the raw data.
+
+The fit uses counts folded over the two possible allele orientations.
+Haploom first fits the binomial models. Where possible a model with
+dispersion starts at the fit with the same balance and library
+assumptions. A model with an incorrect balance can otherwise explain
+the discrepancy as extra variation. To check for a second peak away
+from zero dispersion, the initializer doubles the excess variance
+in steps and compares the same penalized likelihood. For depth d and
+dispersion ρ, the variance multiplier is 1 + (d−1)ρ. The trial values
+only choose a starting point.
+
+A damped Newton solve updates continuous parameters. It solves the
+small system for each library conditional on the shared parameters,
+combines the resulting shared equations and substitutes the solution
+back into each library. This avoids a dense matrix over samples.
+A proposed step must pass a likelihood check, including at termination.
+Several local maxima can still exist. Inspect the held-out predictions,
+call coverage and convergence together when comparing fits.
 
 Each per-chromosome directory contains eight UTF-8 tab-separated tables.
 Indices are zero-based on the named axis and positions are one-based bp.
@@ -536,6 +563,59 @@ while physical positions and map distances stay fixed. A single long-read
 library therefore leaves shorter reads in other libraries available.
 `assessed` is false when no eligible marker survives selection.
 
+### Family profiles
+
+A technical repeat cannot demonstrate an extra sibling or an additional
+meiosis. Fit one role per supported [measurement](haploom-discovery.md#repeated-observations-across-libraries)
+before searching either population model or fitting the working rate.
+Recover the original ID axis for inspection. Names, generations and the
+generating pedigree do not enter the calculation.
+
+Some columns share only part of an assay. A pair can be considered for
+one unresolved role when its complete signed counts agree, or the QC
+overlap component agrees at a strict majority of the family markers.
+The majority describes typical exposure over the panel. A single
+incidental overlap on a small chromosome need not group whole genomes.
+
+For N measured profiles, require more than log[1 + N(N−1)/2] nats of
+support for shared dosage against a full-sibling alternative. At each
+marker sum the likelihoods over zero, one or two shared parental copies,
+with full-sibling weights ¼, ½ and ¼. Use the same empirical allele
+frequency for each alternative. This composite comparison sets the
+resolution of the observation axis. Its score never enters the subsequent
+family search. In a chain of compatible pairs, group only profiles that
+have the same set of compatible partners including themselves.
+
+Challenge provisional groups with unequal counts on **all retained
+markers**, including those absent from the family grid. Compare each
+measurement with its peers. Compute the read-pair counts inside
+each measurement before taking the peer average at each marker.
+Combining the reads first would count pairs between repeated copies
+and make the heterozygosity estimate depend on the number of copies.
+For equalized library exposures and allele fractions, common Poisson
+draws cancel in expectation
+from the negative product of REF and ALT count differences. Positive
+opposition supports different contributors. Also test for a change in
+REF × ALT counts per within-library read pair. Project the opposition
+contrast off the latter to account for correlated evidence. Use the sum
+of squared standardized contrasts, counting opposition only in the
+positive direction. A score above 2 log N, one working comparison per
+measured input, prevents pooling the group. The score uses empirical
+second moments. It is a diagnostic under a sampling approximation.
+Read linkage, low depth and fixed or capped depth can affect its power.
+
+A shared role takes a precision-weighted mean of the log likelihoods
+with combined weight at most one. Count the role once for membership,
+support, source fitting, linkage and pair denominators. The separate
+chromosome-level library precision still governs local discovery.
+A shared role means the measurements did not resolve separate
+transmissions. Distinct contributors can remain inseparable, especially
+in heavily mixed low-depth libraries. Conversely, separate sequencing
+of the same individual can create apparently separate relatives without
+a measurable overlap of reads.
+
+### Familial evidence and reports
+
 The one-source fit estimates how strongly the sample allele frequencies
 should influence the founder prior. It compares the typical and average
 agreement of different samples over jointly informative markers. Close
@@ -549,8 +629,8 @@ Use the returned `output` directory for these results.
 | File | Interpretation |
 | --- | --- |
 | `summary.json` | Pilot source, rate and available support, fit, convergence, difference between the two search orders, source warnings and map decision |
-| `members.tsv`, `families.tsv` | Family membership, sample-level support and within-family rate diagnostics |
-| `slots.tsv` | Two slots per family. An empty sample field means no sampled relative was assigned, including cases of ambiguity or insufficient evidence |
+| `members.tsv`, `families.tsv` | One member row per ID. The family `profile_index` identifies its role. Family sizes and pair counts use distinct roles. |
+| `slots.tsv` | Two slots per family. A `sampled` slot names one ID. A `shared_profile` slot lists a role and leaves the ID blank. A `latent` slot has no sampled role. |
 | `half_sib_links.tsv` | Evidence for sharing one unobserved parent across two otherwise separate families |
 | `support_units.tsv` | Support intervals on the pooled working map, indexed from zero with an exclusive upper bound |
 | `chromosomes.tsv`, `sites.tsv` | Marker counts, read spacing, selected positions, selection-map distances and frequencies |
@@ -558,7 +638,7 @@ Use the returned `output` directory for these results.
 A sampled relative filling a slot can also be a child, a sibling or a
 different close relative. Sharing a suggested relative does not prove
 shared parentage. Family evidence is a conditional composite likelihood.
-For N samples, the search uses the Ewens partition prior with concentration
+For N profiles, the search uses the Ewens partition prior with concentration
 N. For G groups with sizes s, its weight is proportional to N raised to G times the
 product of (s − 1)! over groups. The prior odds for
 a particular pair belonging to the same group are 1 to N. Joining one
@@ -596,12 +676,25 @@ on the working map before dividing them into blocks.
 The early rate describes informative transmissions within the fitted
 families. When little genetic material is available, an uncertain parental
 genotype can resemble a crossover. The rate fit considers every sibling
-pair in families of up to 65 members. Larger families use a balanced
-approximation with 64 partners for every member in a reproducible circular
-ordering. `families.tsv` records the actual number in `rate_pairs`. Keeping
-the degree bounded limits pair work in large families. All members still
-inform parental dosage. For each included pair, Haploom checks
-how strongly the other siblings support the same informative parental
+pair among up to 65 children with dosage evidence on the chromosomes
+used to fit the rate. A child with no such evidence remains in the
+family report. It cannot displace an observed sibling from a pair.
+
+For a larger family, Haploom first takes all pairs among the 65 most
+informative children. It orders children by the summed log likelihood
+range over eligible sites, treating amounts above numerical resolution
+as tied once the product of the common likelihood fractions falls below
+machine precision. A reproducible shuffle of the observation content
+orders ties. Each additional child contributes 32 pairs with earlier
+children. These include the 32 most recent additions when available.
+The first additions spread their remaining partners evenly over the
+original 65. This keeps all earlier pairs when weaker children enter.
+There are 64 partners on average and at most 73 for one child.
+Changing the order can change the sampled pairs. `families.tsv` records
+the number of pairs actually evaluated in `rate_pairs`.
+
+All measured siblings inform parental dosage. For each included pair,
+Haploom checks how strongly the other siblings support the same informative parental
 dosages with and without the fitted parent information. It discounts
 unstable evidence most when supported transmissions span little
 genetic material. For each possible sharing state it sums the inheritance
@@ -616,6 +709,20 @@ Support changes continuously with the likelihoods. The working
 approximation uses the strongest of these three correlated signals per
 gap. A marker observed only in parents or a single child cannot add map
 exposure by extending the chromosome.
+
+The denominator also reflects how well children inform the rate.
+For each child, take the square root of the strongest support for
+a gap on any of its sampled pairs, before applying the uncertainty
+discount. This bounds each pair's support by the product of its two
+child weights. Divide the total pair log likelihood and the total gap
+support by the same mean partner weight for that family. This is twice
+the sum of weight products over sampled pairs divided by the sum of
+child weights, with a minimum divisor of one. For the physical span,
+average both ends of each pair over the sum of child weights across
+families, counting at least two. A family without observable linkage
+adds neither distance nor weight. Adding many very weak observations
+can still affect the estimate. Membership, sampled pairs and the
+number of units used to assess uncertainty are discrete decisions.
 
 The approximate 95% interval spans the supported parts of the common
 rate profile from 0 to 80 cM/Mb. It can include gaps between two plausible
@@ -863,7 +970,11 @@ packets on one open cursor. It accepts starts
 only in its assigned range, even if a deletion crosses several ranges.
 An interval may still require reading earlier compressed blocks. For P
 readers and an inclusive positive 64-bit endpoint E there are at most
-P × bit_length(E) queries per contig per staging attempt. On restart the
+P × bit_length(E) queries per contig per staging attempt. Adjacent
+ranges assigned to the same reader share a forward cursor and one
+lookahead record. The reader counts an excluded record only in the
+range that owns its start. A checkpoint still includes scanned
+positions beyond the last retained site. On restart the
 remaining ranges start after the last committed scan. One owner publishes
 the packets in genomic order. When the memory grant allows, a parallel
 reader buffers compressed packets on the same cursor up to one extra
@@ -887,10 +998,50 @@ silent neighbour's lease. When a caller stops consuming work, running
 siblings can stop between tiles. Their CPU and memory stay reserved
 until the workers finish or a failed shutdown disables the grant.
 
+QC counts supported overlap candidates before allocating their graph.
+Only rows with candidates need a second sweep to populate it. A dense
+group can still require quadratic memory, with 32 bytes per candidate
+pair during fitting. Keeping those edges avoids repeating the measurement
+test for every step of the weight solver. A mixed resume must leave room
+for the largest saved or new assessment alongside optional interpreters.
+
+The controller charges each process until it exits. When sizing
+an optional team, it can wait for temporary work in another run
+sharing this budget to finish. It excludes fixed inputs, memory
+parked for reuse, the caller's own work and results whose release
+depends on the caller. A smaller active team can keep working when
+there is little memory for additional interpreters.
+
+The controller deducts a parent's fixed data from the child limit. Before
+holding a discovery plan it checks that a mandatory block can run. If
+other plans occupy that space, it releases the provisional plan and
+admits its reload with the measured block requirement. A newer checkpoint
+can change the decoder size. The writer checks the size under its claim
+and reschedules an enlarged input after releasing the previous worker
+team. Finished chromosomes keep their results. Evaluation releases the
+verified simulation manifest before scheduling its chromosome readers.
+
 Discovery reserves space for its worker interpreters and a typical
 active block per worker before admitting additional chromosome archives.
+It prices the first wave using the actual widths of its blocks. It
+initially reserves 32 live rows if the largest private block and a
+worker would fit for each occupied slot. Otherwise it starts with
+16 live rows. Both estimates allow the same space for retained
+alternatives. These numbers only size memory. A request for more
+rows widens the reservation and keeps the same scientific search.
 The controller grants actual block, sample and chromosome workspace
-from that same budget. Under memory pressure only one chromosome may
+from that same budget.
+
+When worker processes are available, every active chromosome can run
+one block. The number of additional blocks in progress across all
+chromosomes cannot exceed the number of worker processes. This leaves
+room for the workers to borrow CPUs for parallel sample calculations.
+A finished sample wave returns surplus CPU slots together with their
+workspace. An out-of-date loan cannot override the worker's return.
+The same scheduling rule applies to the pilot, discovery, selection
+and feedback. A block does not wait for a process to become available.
+
+Under memory pressure only one chromosome may
 be active while many of its blocks run in parallel. Storage for retained
 candidates can grow independently of the live copying matrix. Feedback
 and its saved progress preserve both capacities, including on restart. If a larger

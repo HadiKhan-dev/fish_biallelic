@@ -49,9 +49,22 @@ def test_probe_collision_does_not_collapse_a_chromosome_or_lose_missing_masks():
     ad[1, skipped[0]] = (0, 2)
     ad[2, skipped[-1]] = (-1, 2)
     ad[3, skipped[-1]] = (0, 2)
-    rows = overlap.representatives(ad[:, markers], (
-        lambda i: ad[i, :1000], lambda i: ad[i, 1000:]))
+    rows, _ = overlap.representatives(len(ad), (ad[:, :1000], ad[:, 1000:]))
     np.testing.assert_array_equal(rows, [0, 1, 2, 3, 0])
+
+
+def test_priced_pairs_keep_distinct_depth_peers_after_their_ad_separates():
+    # Rows 0 and 1 match at the same depths as many distinct profiles.
+    # A split of the other strong cluster leaves one repeated class.
+    data = np.zeros((9, 110, 2), np.int32)
+    data[:6, :, 0] = 5
+    for j in range(2, 6):
+        data[j, j] = [4, 1]
+    data[6:] = [2, 3]
+    data[6, -1] = [-1, 2]
+    source, identical = overlap.representatives(9, np.array_split(data, 7, axis=1))
+    np.testing.assert_array_equal(source, [0, 1, 2, 3, 4, 5, 6, 7, 7])
+    np.testing.assert_array_equal(identical, [0, 0, 2, 3, 4, 5, 6, 7, 7])
 
 
 def test_no_common_reads_independent_technical_draws_and_mixed_sharing():

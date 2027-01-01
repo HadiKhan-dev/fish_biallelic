@@ -79,7 +79,9 @@ def _space(plan, contig, length, *, collapsed=0):
     # A file panel may hold two 64-bit masses plus comparison scratch.
     # Account for that peak without keeping it alive during readout.
     template = plan.template_bytes.get(contig, 0)
-    shared = length * (max(template, 8 * n + 12 * m + 4 * sources) + 96)
+    # Two int64 endpoints per site per reusable long-read window.
+    bounds = 16*len(plan.reads.shared_radii)
+    shared = length * (max(template, 8 * n + 12 * m + 4 * sources) + 96 + bounds)
     # The generating axis can be much denser than the sampled markers.
     # Its int64 knots, intervals, float64 output and long-double scan
     # buffers coexist during construction before either read path starts.
@@ -173,6 +175,11 @@ class _Progress:
         changed = current != self.seen
         self.seen = current
         return changed
+
+
+def _body_parts(samples, sites, maximum):
+    cells = samples*sites
+    return min(maximum, sites, cells >> 20) if cells >= 4 << 20 else 0
 
 
 def _schedule(client, plan, todo, pool, emit, directory=None, parts=None, counters=None):
@@ -324,8 +331,8 @@ def _schedule(client, plan, todo, pool, emit, directory=None, parts=None, counte
                         # Keep short saves together. For longer saves aim
                         # for ~2 MiB of ordinary byte-depth data per job.
                         cells = n * block.state.sites
-                        if cells >= 4 << 20:
-                            block.pieces = min(client.maximum, block.state.sites, cells >> 20)
+                        block.pieces = _body_parts(n, block.state.sites, client.maximum)
+                        if block.pieces:
                             block.start = 0
                             block.inflight = 1  # the independent truth writer
                             block.scratch = 4 << 20  # 1 MiB tile, copy and compression buffers
@@ -370,7 +377,8 @@ def _distributed(plan, names, client, emit, parts, cache_directory):
     work = len(plan.samples) * sum(plan.markers[c] + 1024 for c in names)
     if work < 1_000_000:
         return False
-    largest = 2 * max(_reservation(plan, name)[0] for name in names)
+    costs = [_reservation(plan, name) for name in names]
+    largest = 2 * max(full for full, _ in costs)
     # The pilot worker reached 170 MiB including libraries. Keep loaded
     # interpreters charged until termination, including while parked.
     maps = plan.genetic_map.storage_bytes
@@ -382,19 +390,41 @@ def _distributed(plan, names, client, emit, parts, cache_directory):
     # marker list and private pedigree at worker startup.
     interpreter = ((192 << 20) + 2*(maps + stock + listed) + 512*len(plan.populations)
                    + 2048*(len(plan.individuals) + len(plan.contigs)))
-    width = min(client.maximum, (client.limit - largest) // interpreter)
-    if width < 2:
+    # One prepared chromosome already feeds a team. Its charge includes
+    # the first reader. Further readers need only their row scratch.
+    # Preparation holds a second copy briefly, independently of reads.
+    n = len(plan.samples)
+    useful = max(n, 1)*len(names)
+    if parts:
+        useful = sum(max(n, 1+_body_parts(n, plan.markers[name], client.maximum)) for name in names)
+    full = largest//2
+    scratch = max(row for _, row in costs)
+    maximum = min(client.maximum, useful, (client.limit-largest)//interpreter,
+                  (client.limit-full+scratch)//(interpreter+scratch))
+    if len(costs) > 1:
+        # Overlap production of the next chromosome with reading the
+        # current one. A second stage can at best double throughput,
+        # so do not give up more than half the readers to achieve it.
+        from heapq import nlargest
+
+        second = nlargest(2, (held for held, _ in costs))[1]
+        concurrent = (client.limit-largest-second)//interpreter
+        if concurrent >= 2 and 2*concurrent >= maximum:
+            maximum = min(maximum, concurrent)
+    if maximum < 2:
         return False
-    held = width * interpreter
-    with client.node.mapped_files(reserve=largest, maximum=client.limit-held) as grant:
+    with client.node.mapped_files(reserve=largest, maximum=client.limit-maximum*interpreter) as grant:
         if grant is None:
             import warnings
             warnings.warn(f"cannot reserve {largest} scratch bytes for simulation, using threads", stacklevel=2)
             return False
         tmp, shared = grant
-        if not client.reserve_pool(width, interpreter, largest):
-            client.clear_request()
-            return False
+        maximum = min(maximum, 1+(shared-full)//scratch)
+        with client.pool_capacity(maximum, interpreter, full, extra=scratch, minimum=largest,
+                                  descriptors=(10, 2)) as width:
+            if not width:
+                return False
+        held = width * interpreter
         try:
             # Mapped state stays under the shared scratch grant. Write the
             # truth and BCF parts on the destination filesystem, preserving
@@ -411,8 +441,7 @@ def _distributed(plan, names, client, emit, parts, cache_directory):
                         width, mp_context=context, initializer=draw_workers.start, initargs=args)) as pool:
                     _schedule(client, plan, deque(names), pool, emit, tmp, parts, counters)
         finally:
-            client.starting = 0
-            client.retired(held)
+            client.retire_pool(held)
     return True
 
 

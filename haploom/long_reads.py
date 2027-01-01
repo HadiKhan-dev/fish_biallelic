@@ -315,12 +315,14 @@ def _kernel():
     return njit(cache=True, nogil=True)(_sample)
 
 
-def _mapping(bp, model, own, alleles, present, row, donor, bleed, prefix):
+def _mapping(bp, model, own, alleles, present, row, donor, bleed, prefix, bounds):
     bias, power = model.reference_bias, model.reference_bias_power
-    bounds = np.empty((0, 2), np.int64)
     own_align = donor_align = np.empty((0, 2))
-    if bias:
-        bounds = bias_bounds(bp, model.reference_bias_window_bp)
+    if not bias:
+        bounds = np.empty((0, 2), np.int64)
+    else:
+        if bounds is None:
+            bounds = bias_bounds(bp, model.reference_bias_window_bp)
         own_align = _alignment(bounds, own, present, row, bias, power)
         if donor >= 0:
             donor_align = _alignment(bounds, alleles[donor], present, donor, bias, power)
@@ -342,7 +344,8 @@ def present_alt_fraction(bases, present):
 
 
 def long_reads(bp, depth, target, model: ReadModel, rng, *, own, alleles, present, row, n, donor, share,
-               context_allele, context_strength, bias_prefix=None, envelope_target=None, donor_fractions=None):
+               context_allele, context_strength, bias_prefix=None, envelope_target=None, donor_fractions=None,
+               bounds=None):
     """Return primary int64 REF and ALT counts [L,2] for recipient row.
 
     bp is sorted int64. target multiplies the sample depth at each site,
@@ -353,7 +356,8 @@ def long_reads(bp, depth, target, model: ReadModel, rng, *, own, alleles, presen
     Uniform bleed uses other rows among the first n sequenced individuals.
     A positive share replaces those molecules or own reads with donor.
     For repeated calls with bleed and mapping bias, share bias_prefix
-    across the contig. The caller owns the sample-specific NumPy Generator.
+    across the contig. A shared bounds array belongs to this bp axis
+    and radius. The caller owns the sample-specific NumPy Generator.
     """
     counts = np.zeros((len(bp), 2), np.int64)
     if not len(bp) or not depth:
@@ -366,7 +370,7 @@ def long_reads(bp, depth, target, model: ReadModel, rng, *, own, alleles, presen
     windows = _proposals(rng, bp, envelope_target, geometry, depth, model)
     bleed = model.foreign_read_share if n > 1 else 0.0
     donor = int(donor) if share else -1
-    mapping = _mapping(bp, model, own, alleles, present, row, donor, bleed, bias_prefix)
+    mapping = _mapping(bp, model, own, alleles, present, row, donor, bleed, bias_prefix, bounds)
     if present is None:
         present = np.empty((0, 0, 2), bool)
     own_fraction = np.empty(0)

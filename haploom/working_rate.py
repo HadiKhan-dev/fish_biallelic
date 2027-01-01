@@ -5,8 +5,8 @@ This is a single scalar in cM/Mb. The final family map is a separate fit.
 
 import math
 from dataclasses import dataclass, replace
-from functools import cache
-from itertools import groupby, product
+from functools import cache, partial
+from itertools import compress, groupby, product
 from threading import Lock
 
 import numpy as np
@@ -183,48 +183,68 @@ def _damage(clean, tract, enter, leave):
     return (1.-enter)*clean + leave*tract, enter*clean + (1.-leave)*tract
 
 
-# Balanced incomplete pair average. 64 partners kept the largest
-# working-rate displacement below .06 cM/Mb in 196 transmission trials.
-# At 32 it reached .16, and eight partners lost power with latent parents.
+# Incomplete pair average. Earlier 32-partner trials lost power with
+# latent parents. Keep a mean of 64 and spread the first additions
+# around the full graph to bound the largest individual degree at 73.
 _PARTNERS = 64
 
 
 @njit(inline="always")
 def _siblings(rank, size):
-    """Cycle offsets 1, 2, ... cover each chosen edge exactly once.
+    """Every edge once. Adding a weaker child preserves all earlier pairs.
 
-    When all pairs are used at even n the final n/2 antipodal edges
-    occupy half an offset. Otherwise every offset has n edges.
+    Take the complete graph on the first 65, visiting its cyclic
+    diagonals. At even sizes just half the antipodal diagonal is needed.
+    Each later child takes 32 predecessors. If fewer than 32 children
+    have joined since the complete graph, allocate the remaining edges
+    round-robin over its vertices, continuing at the last unused slot.
     """
-    i = rank % size
-    return i, (i + 1 + rank//size) % size
+    half = _PARTNERS//2
+    core = min(size, _PARTNERS+1)
+    if rank < core*half:
+        i = rank % core
+        return i, (i + 1 + rank//core) % core
+    j, offset = divmod(rank, half)
+    i = j-1-offset
+    if i < core:
+        k = j-core
+        # sum(half-t for t in range(k)) slots already used.
+        i = (k*(core-k)//2 + offset-k) % core
+    return i, j
 
 
 def _pairs(n):
     return n * min(n-1, _PARTNERS) // 2
 
 
-def _members(rows, raw, flip):
-    """Use the whole sibship for parental inference, including unsampled edges.
+def _members(rows, raw, flip, axis=slice(None)):
+    """Keep all siblings with dosage evidence on the fitted chromosomes.
 
-    The cyclic order is a reproducible shuffle by oriented observation
-    content. Tied copies get separate positions in the shuffle. Exchanging
-    exactly identical copies cannot affect the sum.
+    A neutral likelihood contributes no parent term and cannot occupy
+    a sampled partner slot. Above the degree limit, put readable siblings
+    near one another. Once the product of the common likelihood fractions
+    is below machine precision the content shuffle alone orders the ties.
     """
+    rows = np.asarray([i for i in rows if np.any(np.ptp(raw[i, axis], axis=1) > 0.)], np.int64)
     if len(rows)-1 <= _PARTNERS:
-        return np.asarray(rows, np.int64)
+        return rows
     from hashlib import blake2b
 
     copies = {}
+    orientation = None if flip is None else flip[axis]
     tags = np.empty((len(rows), 4), np.uint64)
+    strength = np.empty(len(rows))
+    limit = -math.log(np.finfo(float).eps)
     for j, row in enumerate(rows):
-        _, key, direct = profile_key(raw[row], flip)
+        amount, key, direct = profile_key(raw[row, axis], orientation)
+        strength[j] = min(amount, limit)
         occurrence = copies.get((key, direct), 0)
         copies[key, direct] = occurrence+1
         if occurrence:
             key = blake2b(key + occurrence.to_bytes(8, "little"), digest_size=16).digest()
         tags[j] = np.frombuffer(key+direct, ">u8")
-    return np.asarray(rows, np.int64)[integer_order(*tags.T)]
+    # Nonnegative IEEE-754 values have the same unsigned bit ordering.
+    return rows[integer_order(~strength.view(np.uint64), *tags.T)]
 
 
 @njit(cache=True, nogil=True, fastmath={"contract"})
@@ -343,7 +363,7 @@ def _pair_scores(coeff, post, delta, units, rates, nuisance, first, stop, direct
                                 good[d, k] *= inv
                                 bad[d, k] *= inv
                         table[positions[s], k, r] += increment
-    return table / (directions * min(len(coeff)-1, _PARTNERS)), np.array([support, slot_a, slot_b, joint])
+    return table / directions, np.array([support, slot_a, slot_b, joint])
 
 
 # Biological scale and uncertainty in nuisance settings. A continuous
@@ -400,7 +420,7 @@ class _Projection:
 
 def _chains(raw, groups, regions, slot_law, by_contig):
     """Batch only the parent projections. Reset both chains at every contig."""
-    families = list(enumerate(groups.items()))
+    families = [(i, item) for i, item in enumerate(groups.items()) if len(item[1]) >= 2]
     # Per member, 48 bytes of sibling evidence and at most half a
     # 21-double family vector. Bound a shared slab and a worker's
     # in-progress parent projection, even with one small sibship.
@@ -480,8 +500,8 @@ def _tiles(raw, groups, regions, rates, unit, slot_law, by_contig):
 def _tile_cells(samples, markers):
     """Charge a complete chain to its own consecutive jobs.
 
-    Small sibships fit in (degree+1) rows. Above that every member
-    contributes degree/2 distinct pairs. Even the lightest pass,
+    Small sibships fit in (degree+1) rows. Above that the mean
+    cost is degree/2 distinct pairs per member. Even the lightest pass,
     exposure, assigns at most max(m, grain / nuisance) pair-sites
     per job. A whole chain therefore fits the sum of its job claims.
     """
@@ -502,7 +522,10 @@ def rate_shared(samples, markers, total=None):
         slab = 0
     # Other chromosomes in a diagnostic batch share at most one tile.
     grid = _TILE_BYTES if total is None else min(_TILE_BYTES, _grid_bytes(samples)*(total-markers))
-    return grid + 2*max(slab, 80*(samples*markers - _tile_cells(samples, markers)))
+    # Peak bracket per sampled pair for one sibship, participation
+    # weights, and a local and global two-row marker accumulator.
+    opportunity = 8*(_pairs(samples) + 4*samples) + 32*(markers if total is None else total)
+    return opportunity + grid + 2*max(slab, 80*(samples*markers - _tile_cells(samples, markers)))
 
 
 def _grid_bytes(samples):
@@ -550,7 +573,8 @@ def _tables(raw, groups, regions, rates, slot_law, map_jobs, unresolved, unit=No
         total[:, k:k+tile.shape[1], r:r+tile.shape[2]] += tile
         if k == 0 and r == 0:
             support += sites
-    yield (*previous, total, support)
+    if previous is not None:
+        yield (*previous, total, support)
 
 
 @njit(cache=True, nogil=True)
@@ -659,7 +683,7 @@ def _cluster(scores, info):
     return float((residual @ residual)/(1-leverage)), 1/leverage
 
 
-def _uncertainty(estimate, alternative, coordinate, tables_at, nuisance, active):
+def _uncertainty(estimate, alternative, coordinate, tables_at, nuisance, indices):
     """Two-way sandwich for the family mixture under one assay-wide error law.
 
     Accumulate derivatives within each nuisance component, reducing
@@ -675,9 +699,8 @@ def _uncertainty(estimate, alternative, coordinate, tables_at, nuisance, active)
     common = np.zeros((len(_NUISANCE), len(_NUISANCE)))
     step = .01  # 1% log step resolves the score without cancellation in curvature
     local = estimate*np.exp(np.array([-step, 0., step]))
-    for f, records in groupby(tables_at(local, unit), key=lambda row: row[0]):
-        if not active[f]:
-            continue
+    for i, records in groupby(tables_at(local, unit), key=lambda row: row[0]):
+        f = indices[i]
         table = np.zeros((len(ranges), len(_NUISANCE), 3))
         for _, _, start, values, _ in records:
             table[start:start+len(values)] += values
@@ -829,6 +852,7 @@ def _links(coeff, post, delta, first, stop):
     before = np.empty(m)
     exposure = np.zeros((2, m))
     pair = np.empty_like(exposure)
+    peaks = np.zeros(stop-first)
     for rank in range(first, stop):
         i, j = _siblings(rank, len(coeff))
         for s in range(m):
@@ -848,50 +872,92 @@ def _links(coeff, post, delta, first, stop):
                 # it on the right of the preceding physical interval.
                 pair[0,s] = max(pair[0,s], prob*(left+right-left*right))
                 right += (1.-right)*prob
-                pair[1,s] = max(pair[1,s], left*right*delta[s])
+                bracket = left*right
+                peaks[rank-first] = max(peaks[rank-first], bracket)
+                pair[1,s] = max(pair[1,s], bracket*delta[s])
         exposure += pair
-    # The composite counts n/2 independent pairs, each with two signs.
-    return exposure * (2. / min(len(coeff)-1, _PARTNERS))
+    return exposure, peaks
+
+
+@njit(cache=True, nogil=True)
+def _participation(brackets, n):
+    """Mass of observable siblings and their mean sampled partner mass.
+
+    A gap bracket p on edge ij is at most w_i w_j when each endpoint
+    takes the square root of its strongest bracket. Do not multiply
+    overlapping gaps as independent opportunities. Across the sampled
+    graph 2 sum(p) <= sum(w) * degree. This preserves physical length
+    even with uneven coverage and a cap on the number of partners.
+    """
+    weight = np.zeros(n)
+    for rank, p in enumerate(brackets):
+        i, j = _siblings(rank, n)
+        weight[i] = max(weight[i], p)
+        weight[j] = max(weight[j], p)
+    mass = 0.
+    for i in range(n):
+        weight[i] = math.sqrt(weight[i])
+        mass += weight[i]
+    edges = 0.
+    for rank in range(len(brackets)):
+        i, j = _siblings(rank, n)
+        edges += weight[i]*weight[j]
+    # Never amplify a single observed pair above its own likelihood.
+    return mass, max(1., 2.*edges/mass) if mass > 0. else 1.
 
 
 def _exposure(raw, groups, regions, slot_law, map_jobs):
-    """Average opportunities over member transmissions, before choosing the rate."""
-    members = sum(map(len, groups.values()))
-    steps = np.zeros(raw.shape[1])
-    material = 0.
+    """Measure linkage before fitting. The same pair divisor scales every grid."""
+    degrees = np.ones(len(groups))
+    total = np.zeros((2, raw.shape[1]))
     if not groups or not regions:
-        return steps, material
+        return total[1], 0., degrees
 
     def work():
-        for _, c, lo, delta, pairs, projection in _chains(raw, groups, regions, slot_law, True):
-            # A site needs one sharing projection, no rate or nuisance grid.
-            chunk = max(1, _GRAIN//(len(_NUISANCE)*len(delta)))
+        for f, _, lo, delta, pairs, projection in _chains(raw, groups, regions, slot_law, False):
+            chunk = min(_PACK//16, max(1, _GRAIN//(len(_NUISANCE)*len(delta))))
             for i in range(0, pairs, chunk):
                 stop = min(i+chunk, pairs)
                 cost = len(_NUISANCE)*len(delta)*(stop-i)
-                yield cost, 16*len(delta), (c, lo), projection, lo, (delta, i, stop)
+                size = 16*len(delta) + 8*(stop-i)
+                yield cost, size, (f, lo, i), projection, lo, (delta, i, stop)
 
     def evaluate(key, terms, args):
         return key, _links(*terms, *args)
 
     scratch = rate_scratch(max(map(len, groups.values())), max(len(row[3]) for row in regions), 0)
     packets = _dispatch(work(), evaluate, map_jobs, scratch)
-    for (_, lo), parts in groupby(packets, key=lambda x: x[0]):
-        _, total = next(parts)
-        for _, tile in parts:
-            total += tile
-        mass, increments = total
-        increments /= members
-        steps[lo:lo+len(mass)] = increments
+    sizes = list(map(len, groups.values()))
+    local = np.empty_like(total)
+    members = 0.
+    for f, parts in groupby(packets, key=lambda x: x[0][0]):
+        local.fill(0.)
+        peaks = np.zeros(_pairs(sizes[f]))
+        for (_, lo, i), (tile, peak) in parts:
+            local[:, lo:lo+tile.shape[1]] += tile
+            view = peaks[i:i+len(peak)]
+            np.maximum(view, peak, out=view)
+        amount, degrees[f] = _participation(peaks, sizes[f])
+        members += amount
+        local *= 2./degrees[f]
+        total += local
+
+    # An observable gap requires two siblings. A collection of very
+    # weak pairs must not turn into a full chromosome of evidence.
+    markers, steps = total
+    steps /= max(2., members)
+    material = 0.
+    for _, lo, hi, _ in regions:
+        mass = markers[lo:hi]
         # Cap the observed span at twice the weighted interquartile
         # distance so one distant marker cannot supply replication.
         at = mass > 0.
         if at.any():
-            axis = np.cumsum(increments)
+            axis = np.cumsum(steps[lo:hi])
             ticks = np.cumsum(mass[at])-.5*mass[at]
             q = np.interp(np.array([.25, .75])*mass.sum(), ticks, axis[at])
             material += min(axis[-1], 2.*(q[1]-q[0]))
-    return steps, material
+    return steps, material, degrees
 
 
 def _common(full):
@@ -928,7 +994,7 @@ def estimate_rate(positions_bp, lengths, log_likelihood, families, parents, cont
     others have no chromosome estimate. With full map coverage the estimate
     is diagnostic on all contigs. Only "adopt" can change the fallback.
     map_jobs maps bounded independent tiles in order with a per-job scratch
-    reservation. The same regular graph serves exposure, likelihood
+    reservation. The same nested graph serves exposure, likelihood
     and uncertainty. Work is O(markers × sum_f n_f min(n_f-1,64)).
     No matrix of pairs or grid per genomic unit is retained.
     """
@@ -956,22 +1022,30 @@ def estimate_rate(positions_bp, lengths, log_likelihood, families, parents, cont
     flip = None if allele_flip is None else np.asarray(allele_flip, bool)
     if flip is not None and flip.shape != (raw.shape[1],):
         raise ValueError("expected one allele orientation per family site")
-    groups = {f: _members(rows, raw, flip) for f, rows in enumerate(lists) if len(rows) >= 2}
+    axis = np.zeros(raw.shape[1], bool)
+    for _, lo, hi, _ in regions:
+        axis[lo:hi] = True
+    axis = slice(None) if axis.all() else np.flatnonzero(axis)
+    groups = {f: _members(rows, raw, flip, axis) for f, rows in enumerate(lists) if len(rows) >= 2}
 
     # Reference opportunity only, never the unknown or supplied rate.
     # Four gametes from one sibling pair must distinguish a trajectory
     # from a single confounded event. Use the positive grid median as
     # the typical clock and the probability of fewer than two events.
-    coordinate, material = _exposure(raw, groups, regions, slot_law, map_jobs)
+    coordinate, material, degrees = _exposure(raw, groups, regions, slot_law, map_jobs)
+    degree = dict(zip(groups, degrees, strict=True))
     expected = 4.e-8 * float(np.median(_RATES[1:])) * material
     unresolved = float(1.-gammainc(2., expected))
 
-    def tables_at(grid, unit=None, spans=regions):
+    def tables_at(grid, unit=None, spans=regions, selected=groups):
         # Grid and interval derivatives use the same positive pair law.
-        return _tables(raw, groups, spans, grid, slot_law, map_jobs, unresolved, unit)
+        divisors = [degree[f] for f in selected]
+        for i, c, start, values, sites in _tables(raw, selected, spans, grid, slot_law, map_jobs, unresolved, unit):
+            values /= divisors[i]
+            yield i, c, start, values, sites
 
-    # Composite likelihood. Every member has the same degree. Give
-    # the pairs total weight n_f/2, never quadratic effective replication.
+    # A fully observed family still has composite weight n_f/2. Keep
+    # inactive rows in the output without allocating their pair jobs.
     full = np.zeros((len(groups), len(_NUISANCE), len(_RATES)))
     per_contig = [None]*len(contigs)
     contrast = np.zeros((len(groups), 4))
@@ -988,7 +1062,7 @@ def estimate_rate(positions_bp, lengths, log_likelihood, families, parents, cont
         packets = []
         tables = tables_at(_RATES, spans=regions[lo:lo+batch])
         for c, records in groupby(tables, key=lambda row: row[1]):
-            chromosome = np.empty_like(full)
+            chromosome = np.zeros_like(full)
             for i, _, _, values, sites in records:
                 chromosome[i] = values[0]
                 contrast[i] += sites
@@ -1003,7 +1077,8 @@ def estimate_rate(positions_bp, lengths, log_likelihood, families, parents, cont
     # Estimate the all-pair support mass for boundary diagnostics,
     # keeping the pair-average support and actual work distinct.
     counts = np.array([len(rows) for rows in groups.values()], np.int64)
-    support = contrast[:, 0] * ((counts-1) / np.minimum(counts-1, _PARTNERS))
+    possible = np.maximum(1, counts-1)
+    support = contrast[:, 0] * (possible / np.minimum(possible, _PARTNERS))
     estimate, peak, profile, alternative, active, profiles = _common(full)
     start = 0 if estimate is None else int(np.searchsorted(_RATES, estimate))
     nuisance = full[:, :, start].copy()
@@ -1012,8 +1087,12 @@ def estimate_rate(positions_bp, lengths, log_likelihood, families, parents, cont
     critical = float(ndtri(.975))
     interior = estimate is not None and _RATES[1] < estimate < _RATES[-1]
     if interior:
+        # Flat profiles have zero derivatives. Keep the family IDs used
+        # by slot_law and the original row indices of the assay mixture.
+        selected = dict(compress(groups.items(), active))
         nf, nu, critical, information = _uncertainty(
-            estimate, alternative, coordinate, tables_at, nuisance, active)
+            estimate, alternative, coordinate, partial(tables_at, selected=selected),
+            nuisance, np.flatnonzero(active))
     assay = _assay(nuisance, alternative)
     weights = expit(nuisance-alternative)@assay
     weights[~active] = 0.
@@ -1029,9 +1108,8 @@ def estimate_rate(positions_bp, lengths, log_likelihood, families, parents, cont
         interval = _interval(grid, profile, peak, critical)
     rows = []
     for i, (f, members) in enumerate(groups.items()):
-        n = len(members)
-        pairs = _pairs(n)
-        support[i] = contrast[i, 0] / pairs
+        pairs = _pairs(len(members))
+        support[i] = contrast[i, 0] / max(1, pairs)
         local, height = _maximum(profiles[i])
         discrepancy = None
         if local is None:
@@ -1041,7 +1119,7 @@ def estimate_rate(positions_bp, lengths, log_likelihood, families, parents, cont
                 discrepancy = max(0., height-float(_marginal(nuisance[i, :, None])[0]))
             status = "inconsistent" if weights[i] < .5 else "used"
         sampled = int(np.count_nonzero(np.asarray(parents[f]) >= 0))
-        rows.append(FamilyRate(f, n, sampled, pairs, float(support[i]), local,
+        rows.append(FamilyRate(f, len(lists[f]), sampled, pairs, float(support[i]), local,
                                discrepancy, float(weights[i]), status))
 
     meioses = sum(2*r.members for r in rows if r.status == "used")

@@ -5,6 +5,7 @@ from itertools import product
 from math import pi
 
 import numpy as np
+import pytest
 from scipy.special import beta
 
 from haploom import evidence, site_quality
@@ -32,6 +33,28 @@ def _moments(clean, unknown):
         total += weight*beta(a, b)/pi
         first += weight*beta(a+1, b)/pi
     return total, first
+
+
+def test_unlinked_projection_skips_only_the_founder_adjustment(monkeypatch):
+    n = 5
+    calls = np.array([[6, 0], [4, 3], [5, 10], [2, 11], [0, 0]], np.int32)
+    ad = np.repeat(calls[:, None, :], 2, axis=1)
+    inputs = evidence._TileReads(np.arange(2), ad, np.ones(2, dtype=int),
+                                 replace(_fit(n), marker_incidence=.35),
+                                 np.array([1., 1., .2, .7, 1.]), None)
+    full, basis = inputs.project(False)
+    assert basis is not None
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a family request performed an unused marker integration")
+
+    monkeypatch.setattr(evidence._MarkerBasis, "apply", unexpected)
+    direct, basis = inputs.project(False, adjust=False)
+    assert basis is None
+    np.testing.assert_array_equal(full.observed, direct.observed)
+    _close(full.log_likelihoods, direct.log_likelihoods)
+    _close(full.background, direct.background)
+    assert np.max(abs(direct.founder-full.founder)) > .01
 
 
 def test_founder_response_against_exact_read_mixture():

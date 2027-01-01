@@ -25,7 +25,7 @@ from .observations import read_inference
 from .quality_store import read_assessment
 from ._arrays import largest_first
 from .resources import NodeBudget, _ordered, _Replies, _workers, _workload
-from .simulator import VerifiedSimulation, manifest_bytes
+from .simulator import VerifiedSimulation, _checked_truth, manifest_bytes
 from .truth import founder_alleles, founder_copies
 
 _LOCAL_STAGES = ("initial", "selected")
@@ -396,15 +396,14 @@ def _evaluate_stage(client, team, scratch, name, stage, units, extract, data, tr
     return dict(contig=name, stage=stage, **total)
 
 
-def _private_size(package, name, *, sources=False):
+def _private_size(path, founders, samples, *, sources=False):
     """Uncompressed bytes and marker count for the selected truth arrays."""
-    with ZipFile(package.truth_path(name)) as archive:
+    with ZipFile(path) as archive:
         sizes = {e.filename.removesuffix(".npy"): e.file_size for e in archive.infolist()}
     # The stored bp grid has 64-bit entries. The size includes its header.
     markers = sizes["positions_bp"] // 8
-    founders = 2 * len(package.manifest["founders"])
     total = (3*sum(sizes.get(k, 0) for k in (*_FIELDS, "samples", "contig"))
-             + (8*founders + 96)*markers + 96*len(package.manifest["samples"])
+             + (8*founders + 96)*markers + 96*len(samples)
              + 16*sizes["founder_copy"] + 10*sizes.get("founder_carries", 0)
              + 8*sizes.get("variant_start_bp", 0))
     # Expansion to window spans also needs indices for the source mosaics.
@@ -413,7 +412,7 @@ def _private_size(package, name, *, sources=False):
     return total, markers
 
 
-def _score_chromosome(client, team, name, stages, path, key, asm_spec, package, qc, temporary, *, rows):
+def _score_chromosome(client, team, name, stages, path, key, asm_spec, source, qc, temporary, *, rows):
     folder, qc_key = qc
     need_local = any(s in _LOCAL_STAGES for s in stages)
     need_asm = any(s in _ASSEMBLY_STAGES for s in stages)
@@ -427,8 +426,8 @@ def _score_chromosome(client, team, name, stages, path, key, asm_spec, package, 
         if need_asm:
             asm_space = (4 << 20) + 2*path_store.info(*asm_spec).decoded_bytes
         _, _, arrays = records.payload_info(folder/"assessment")
-        private, markers = _private_size(package, name, sources=need_asm)
-    founders = 2 * len(package.manifest["founders"])
+        truth_path, founders, samples = source
+        private, markers = _private_size(*source, sources=need_asm)
     # Reserve uncompressed payloads, column indices, founder alleles and
     # counts, difference arrays and matching scratch before any scoring.
     resident = local_space + asm_space + 2*arrays + private + (8 << 20)
@@ -456,7 +455,7 @@ def _score_chromosome(client, team, name, stages, path, key, asm_spec, package, 
         if widest > width:
             raise LargerPanel(widest)
 
-        data = package.truth(name, fields=_FIELDS)
+        data = _checked_truth(truth_path, name, samples, _FIELDS)
         retained = _columns(fit, data["positions_bp"])
         truth, copies = founder_alleles(data), founder_copies(data)
         window_truth = None
@@ -574,17 +573,25 @@ def evaluate(directory, output, *, truth=None, stages=None, contigs=None, budget
             runs._check_public(data, state["files"], state["stamps"])
             archive = truth if truth is not None else data
         retained = manifest_bytes(archive)
-        with owner.setup(workspace=(8 << 20) + retained, retain=retained):
+        # Resolve the checked paths while the manifest is charged. No
+        # chromosome worker needs the pedigree or full experiment plan.
+        with owner.setup(workspace=(8 << 20) + retained), ExitStack() as handles:
             from .records import _team
 
             with owner.expand(len(state["contigs"]), 1 << 20) as slots, _team(slots) as distribute:
-                package = stack.enter_context(VerifiedSimulation(archive, distribute=distribute))
+                package = handles.enter_context(VerifiedSimulation(archive, distribute=distribute))
             manifest = package.manifest
             if (state["files"].get("observations.bcf") != manifest["files"]["observations.bcf"]
                     or state["samples"] != manifest["samples"]
                     or any(c not in package.indices for c in state["contigs"])):
                 raise ValueError("simulation and fitted public observations differ")
 
+            founders = 2 * len(manifest["founders"])
+            truth_inputs = {c: (package.truth_path(c), founders, state["samples"]) for c in names}
+            seed, replicate, truth_id = manifest["seed"], manifest["replicate"], manifest["identity"]
+            del manifest
+        del package
+        with owner.setup():
             _, _, locations, expected = family_stage._inputs(home, state, None)
             asm_code = state["code"].get("assembly", state.get("pending_assembly"))
             if check_asm and asm_code is not None:
@@ -640,8 +647,7 @@ def evaluate(directory, output, *, truth=None, stages=None, contigs=None, budget
             report = dict(metric_version=1, stages=selected, requested=request,
                           contigs=list(by_contig), stages_by_contig=by_contig, skipped=skipped,
                           configured=state["contigs"], included=state["included"], samples=state["samples"],
-                          seed=manifest["seed"], replicate=manifest["replicate"],
-                          truth=manifest["identity"], public=state["public"],
+                          seed=seed, replicate=replicate, truth=truth_id, public=state["public"],
                           discovery=state["code"]["discovery"], family_fit=runs._key(identity),
                           switch_cost=SWITCH_COST,
                           interpretation="Matches are local to a component. Uncovered truth counts as missing.")
@@ -654,7 +660,7 @@ def evaluate(directory, output, *, truth=None, stages=None, contigs=None, budget
             parts = [tmp/str(i) for i in range(len(jobs))]
             for part in parts:
                 part.mkdir()
-            job_markers = [_private_size(package, c)[1] for c, *_ in jobs]
+            job_markers = [_private_size(*truth_inputs[c])[1] for c, *_ in jobs]
             # Schedule longest chromosomes first (ENG07), preserving configured output order.
             order = largest_first(range(len(jobs)), job_markers.__getitem__)
 
@@ -665,10 +671,10 @@ def evaluate(directory, output, *, truth=None, stages=None, contigs=None, budget
         ):
             def score(idx):
                 c, path, key, asm_spec, qc = jobs[idx]
-                with _workload(node, node.cpus, node.capacity, timeout_s, cancelled=owner.cancelled) as client:
+                with _workload(node, node.cpus, node.capacity, timeout_s, cancelled=owner.cancelled, group=owner) as client:
                     return local_stage._sized(
                         _score_chromosome, client, shared_team, c, by_contig[c], path, key,
-                        asm_spec, package, qc, parts[idx],
+                        asm_spec, truth_inputs[c], qc, parts[idx],
                     )
 
             replies = _Replies(owner)

@@ -85,15 +85,35 @@ accept the same `target_cm` keyword.
 
 ## Repeated observations across libraries
 
-Names identify input columns. They do not establish independence.
-Haploom looks for identical REF and ALT count profiles across the
-**entire input chromosome**, including the missingness mask. It checks
-every raw marker before representing such a group once in calibration
-and discovery. All original IDs and their read data remain available.
-The first matching index is just an address. Equality within one block
-is insufficient. On short or deterministic inputs, truly independent
-measurements can coincide everywhere. AD alone cannot distinguish that
-case from an exact copy.
+Haploom compares both signed allele depths, including missingness, on
+every admitted marker of every configured chromosome. The first stripe
+that separates all columns ends the comparison. Otherwise it continues
+to the last marker. A shard sees the same frozen public observations
+and the same profile decision as a joint run. The recorded index points
+to an observation, without assigning biological identity.
+
+Identical counts on a short scaffold can occur by chance. To decide
+whether to count a complete repeat once in QC and discovery, consider
+two independent Poisson counts that both equal x. Conditional on their
+total, the log evidence for an equal split is
+
+    I(x) = −log[choose(2x, x) / 4ˣ].
+
+Sum I(REF) + I(ALT) − I(depth) over complete cells for the allele
+contrast conditional on depth. Add the sum of I(depth), capped by the
+surprise of the entire depth pattern among other distinct profiles.
+With m distinct count profiles, if k of them share that depth pattern,
+the cap is log[(m−1)/(k−1)]. A unique pattern has no cap. This reduces
+the evidence from a common prescribed depth schedule.
+
+The working comparison price is log[1 + m(m+1)/(2 × 0.05)] nats.
+It counts possible profile pairs, including self matches, with the
+same risk budget as partial overlap. Adding copies leaves the price
+unchanged. This model assumes stochastic sampling. It cannot establish
+identity for an unobserved batch with both prescribed depths and
+prescribed alleles. When evidence is weak, QC retains separate columns.
+The [family fit](haploom-execution.md#family-profiles) also asks whether
+the observations distinguish independent transmissions.
 
 ### Estimating overlap
 
@@ -111,6 +131,10 @@ distributions shift the numerator downwards. Suppress weak coincidences
 using a working residual-variance deviance and a charge of log(1 + number
 of profile pairs) nats. The measured lag curve reduces the effective
 number of observations in both checks. A short probe has limited power.
+Partial overlap can also go undetected when independent reads
+come from a different capture design. The between-library contrast in
+capture can grow faster with depth than the covariance from shared
+reads. Additional depth need not resolve that ambiguity.
 
 Matching depths alone can occur by design. Condition on the two depths
 and pooled ALT count at each marker. At equal allele probabilities,
@@ -160,6 +184,9 @@ The copying model first sums over each library's possible histories.
 The cohort score uses the sum of wᵢ log Lᵢ for these marginal likelihoods.
 The same weights enter frequency updates, dosage frequencies, marker
 votes, depth evidence, carrier support, allele contrasts and calibration.
+Phase proposals weight marker contacts, conflicting-site votes, expected
+copies and each library's marginal score on that same scale. Local
+selection during assembly receives the measurement weights as well.
 Within-library posterior paths retain their original read likelihood.
 Libraries connected by supported overlap stay together in validation
 and leave the dosage background and bias prediction together. Read
@@ -1207,8 +1234,12 @@ combining the held observations. It averages these likelihoods across
 rows and tied panels. Other rows contribute through their marginal
 probabilities, an approximation when many carriers share several rows.
 
-The fitted rate is pooled across the chromosome. A block without an
-independent split supplies no calibration evidence. Its sites retain
+The fitted rate is pooled across the chromosome. As for the marker
+mixture in QC, a Beta(1,2) prior contributes one clean observation.
+With few validation sites this prevents a slight preference for redraw
+from setting its probability to one everywhere. It can pull a high true
+rate down. A block without an independent split supplies no calibration
+evidence. Its sites retain
 the chromosome rate, just like a site with equal likelihoods under
 both explanations. With no information anywhere on the chromosome
 the adjustment is zero. The per-marker

@@ -662,7 +662,9 @@ print(json.dumps([first["reused"], second["reused"], key]))
     assert not first and second
     view = api.open_results(directory, budget=node)
     state = runs._state(view.checkpoint_root)
-    assert state["assembly_options"]["feedback_rounds"] == rounds
+    assert state["assembly_options"]["feedback_rounds"] == (2 if rounds == "auto" else rounds)
+    if rounds == "auto":
+        assert runs._assembly_options(saved=state["assembly_options"], feedback_rounds=2) == state["assembly_options"]
     assert key and view.product_identity("assembly", "chr2") == key
     saved = path_store.path(view.checkpoint_root, state, "chr2")
     before = runs._stamp(saved)

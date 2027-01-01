@@ -46,7 +46,7 @@ def _normalize_feedback_rounds(value):
     if isinstance(value, str):
         text = value.strip().lower()
         if text == "auto":
-            return "auto"
+            return DEFAULT_FEEDBACK_ROUNDS
         if text in ("0", "1", "2"):
             return int(text)
     raise ValueError(f"feedback_rounds must be 0, 1, 2, or 'auto', got {value!r}")
